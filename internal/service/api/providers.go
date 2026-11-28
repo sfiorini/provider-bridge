@@ -145,43 +145,28 @@ func (r *Router) handleUpsertProvider(w http.ResponseWriter, req *http.Request) 
 	}
 	def, exists := cfg.ProviderDefs[key]
 
+	effectiveKey, err := r.effectiveProviderAPIKey(def, key)
+	if err != nil {
+		respondStageError(w, err)
+		return
+	}
+
 	apiKey := ""
+	apiKeyMasked := false
 	if body.APIKey != nil {
 		apiKey = *body.APIKey
-	}
-	if (body.APIKey == nil || apiKey == "******") && exists {
-		apiKey = def.APIKey
-	}
-
-	baseURL := body.BaseURL
-	if baseURL == "" && exists {
-		baseURL = def.BaseURL
-	}
-
-	version := body.Version
-	if version == "" && exists {
-		version = def.Version
-	}
-
-	protocol := body.Protocol
-	if protocol == "" && exists {
-		protocol = def.Protocol
-	}
-
-	userAgent := body.UserAgent
-	if userAgent == "" && exists {
-		userAgent = def.UserAgent
+		apiKeyMasked = isMaskedSecret(apiKey, effectiveKey)
 	}
 
 	action := "update"
 	if !exists {
 		action = "create"
-		if apiKey == "******" {
+		if apiKeyMasked {
 			respondError(w, http.StatusBadRequest, "validation_error", "a masked api_key cannot create a provider")
 			return
 		}
 		if req.Method == http.MethodPut {
-			if baseURL == "" {
+			if body.BaseURL == "" {
 				respondError(w, http.StatusBadRequest, "validation_error", "base_url must not be empty")
 				return
 			}
@@ -189,19 +174,34 @@ func (r *Router) handleUpsertProvider(w http.ResponseWriter, req *http.Request) 
 				respondError(w, http.StatusBadRequest, "validation_error", "api_key must not be empty")
 				return
 			}
-			if protocol == "" {
-				protocol = "anthropic"
+			if body.Protocol == "" {
+				body.Protocol = "anthropic"
 			}
 		}
 	}
 
-	afterJSON, _ := json.Marshal(map[string]any{
-		"base_url":   baseURL,
-		"api_key":    apiKey,
-		"version":    version,
-		"protocol":   protocol,
-		"user_agent": userAgent,
-	})
+	// Stage only the fields the request carries (and only a real new secret):
+	// apply writes just the presence-bearing fields, so rebuilding the omitted
+	// ones from the persisted row would revert an edit staged at the same
+	// revision - including a secret rotation a masked placeholder must keep.
+	after := map[string]any{}
+	if body.BaseURL != "" {
+		after["base_url"] = body.BaseURL
+	}
+	if body.APIKey != nil && !apiKeyMasked {
+		after["api_key"] = apiKey
+	}
+	if body.Version != "" {
+		after["version"] = body.Version
+	}
+	if body.Protocol != "" {
+		after["protocol"] = body.Protocol
+	}
+	if body.UserAgent != "" {
+		after["user_agent"] = body.UserAgent
+	}
+
+	afterJSON, _ := json.Marshal(after)
 
 	chID, err := r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
 		Action:    action,

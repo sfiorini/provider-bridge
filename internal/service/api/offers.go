@@ -91,7 +91,11 @@ func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Read the current offer to fill in omitted fields.
+	// Read the persisted revision for the CAS precondition and the persisted
+	// row only to tell create from update. Omitted fields are NOT reconstructed
+	// from it: apply writes just the fields present in the staged after payload,
+	// so rebuilding a full row here would silently restore values another edit
+	// staged at the same revision already changed.
 	cfg, revision, err := r.persistedStageBase()
 	if err != nil {
 		respondStageError(w, err)
@@ -106,50 +110,21 @@ func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
 
 	if body.UpstreamName != nil {
 		after["upstream_name"] = *body.UpstreamName
-	} else if currentOffer != nil {
-		after["upstream_name"] = currentOffer.UpstreamName
-	} else {
-		after["upstream_name"] = ""
 	}
-
 	if body.Priority != nil {
 		after["priority"] = *body.Priority
-	} else if currentOffer != nil {
-		after["priority"] = currentOffer.Priority
-	} else {
-		after["priority"] = 0
 	}
-
 	if body.InputPrice != nil {
 		after["input_price"] = *body.InputPrice
-	} else if currentOffer != nil {
-		after["input_price"] = currentOffer.Pricing.InputPrice
-	} else {
-		after["input_price"] = 0.0
 	}
-
 	if body.OutputPrice != nil {
 		after["output_price"] = *body.OutputPrice
-	} else if currentOffer != nil {
-		after["output_price"] = currentOffer.Pricing.OutputPrice
-	} else {
-		after["output_price"] = 0.0
 	}
-
 	if body.CacheWrite != nil {
 		after["cache_write"] = *body.CacheWrite
-	} else if currentOffer != nil {
-		after["cache_write"] = currentOffer.Pricing.CacheWritePrice
-	} else {
-		after["cache_write"] = 0.0
 	}
-
 	if body.CacheRead != nil {
 		after["cache_read"] = *body.CacheRead
-	} else if currentOffer != nil {
-		after["cache_read"] = currentOffer.Pricing.CacheReadPrice
-	} else {
-		after["cache_read"] = 0.0
 	}
 
 	afterJSON, _ := json.Marshal(after)

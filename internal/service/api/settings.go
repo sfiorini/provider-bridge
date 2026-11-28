@@ -92,19 +92,26 @@ func (r *Router) handlePutWebSearch(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// If masked, keep existing values.
+	// A masked secret means "unchanged", so it must resolve against the value
+	// the pending changes will produce - not the stale persisted row, which
+	// would revert a rotation another edit staged at the same revision.
 	cfg, revision, err := r.persistedStageBase()
 	if err != nil {
 		respondStageError(w, err)
 		return
 	}
+	effectiveTavily, effectiveFirecrawl, err := r.effectiveWebSearchSecrets(*cfg)
+	if err != nil {
+		respondStageError(w, err)
+		return
+	}
 	tavilyKey := body.TavilyAPIKey
-	if tavilyKey == "******" {
-		tavilyKey = cfg.TavilyAPIKey
+	if isMaskedSecret(tavilyKey, effectiveTavily) {
+		tavilyKey = effectiveTavily
 	}
 	firecrawlKey := body.FirecrawlAPIKey
-	if firecrawlKey == "******" {
-		firecrawlKey = cfg.FirecrawlAPIKey
+	if isMaskedSecret(firecrawlKey, effectiveFirecrawl) {
+		firecrawlKey = effectiveFirecrawl
 	}
 
 	wsJSON, _ := json.Marshal(map[string]any{
