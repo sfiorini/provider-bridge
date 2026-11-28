@@ -132,6 +132,17 @@ type OfferFileConfig struct {
 	Priority     int                    `yaml:"priority,omitempty" json:"priority,omitempty"`
 	Pricing      ModelPricingFileConfig `yaml:"pricing,omitempty" json:"pricing,omitempty"`
 	Overrides    *ModelDefFileConfig    `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	// Enabled disables an offer without removing it from the catalog. Absent
+	// means enabled, which keeps every pre-ordered-routing config serving
+	// exactly the offers it always served.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
+// RouteMemberFileConfig is one concrete provider/model offer pair in an
+// ordered route wrapper's membership list.
+type RouteMemberFileConfig struct {
+	Provider string `yaml:"provider" json:"provider"`
+	Model    string `yaml:"model" json:"model"`
 }
 
 type offerFileConfigWire struct {
@@ -140,6 +151,7 @@ type offerFileConfigWire struct {
 	Priority     int                     `yaml:"priority,omitempty" json:"priority,omitempty"`
 	Pricing      *ModelPricingFileConfig `yaml:"pricing,omitempty" json:"pricing,omitempty"`
 	Overrides    *ModelDefFileConfig     `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	Enabled      *bool                   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 }
 
 func (cfg OfferFileConfig) MarshalYAML() (any, error) {
@@ -162,6 +174,7 @@ func (cfg OfferFileConfig) toWire() offerFileConfigWire {
 		Priority:     cfg.Priority,
 		Pricing:      pricing,
 		Overrides:    cfg.Overrides,
+		Enabled:      cfg.Enabled,
 	}
 }
 
@@ -174,12 +187,26 @@ type ProviderDefFileConfig struct {
 	WebSearch  WebSearchFileConfig            `yaml:"web_search,omitempty" json:"web_search,omitempty"`
 	Extensions map[string]ExtensionFileConfig `yaml:"extensions,omitempty" json:"extensions,omitempty"`
 	Offers     []OfferFileConfig              `yaml:"offers,omitempty" json:"offers,omitempty"`
+	// Managed marks a provider whose direct references are restricted to
+	// AllowedOffers. Absent keeps the legacy behavior: every offer the
+	// provider lists is directly addressable.
+	Managed *bool `yaml:"managed,omitempty" json:"managed,omitempty"`
+	// AllowedOffers is the offer allowlist of a managed provider. It is only
+	// meaningful when Managed is true: a managed provider with no list allows
+	// nothing, while an unmanaged provider ignores the field entirely.
+	AllowedOffers []string `yaml:"allowed_offers,omitempty" json:"allowed_offers,omitempty"`
 }
 
+// RouteFileConfig is the file form of a route. Members (present) selects
+// ordered wrapper resolution; otherwise the legacy single-target fields apply.
 type RouteFileConfig struct {
-	To            string                         `yaml:"to,omitempty" json:"to,omitempty"` // backward compat "provider/model"
-	Model         string                         `yaml:"model,omitempty" json:"model,omitempty"`
-	Provider      string                         `yaml:"provider,omitempty" json:"provider,omitempty"`
+	To       string `yaml:"to,omitempty" json:"to,omitempty"` // backward compat "provider/model"
+	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	// Members turns this route into an ordered wrapper over concrete
+	// provider/model pairs. Absent keeps the legacy single-target route
+	// semantics; present membership must be non-empty.
+	Members       []RouteMemberFileConfig        `yaml:"members,omitempty" json:"members,omitempty"`
 	DisplayName   string                         `yaml:"display_name,omitempty" json:"display_name,omitempty"`
 	Description   string                         `yaml:"description,omitempty" json:"description,omitempty"`
 	ContextWindow int                            `yaml:"context_window,omitempty" json:"context_window,omitempty"`
@@ -574,6 +601,7 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 					CacheWritePrice: offer.Pricing.CacheWritePrice,
 					CacheReadPrice:  offer.Pricing.CacheReadPrice,
 				},
+				Disabled: offer.Enabled != nil && !*offer.Enabled,
 			}
 			// Handle overrides: merge model def with overrides.
 			if offer.Overrides != nil {
@@ -647,6 +675,13 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 			Extensions:       providerExtensions,
 			Models:           providerModels,
 			Offers:           offers,
+			Managed:          def.Managed != nil && *def.Managed,
+			AllowedOffers:    trimNonEmpty(def.AllowedOffers),
+		}
+		if pd.Managed && def.Managed == nil {
+			// Unreachable: Managed is only true when the pointer is set. Kept
+			// explicit so a future change cannot silently drop the allowlist.
+			pd.Managed = true
 		}
 		defs[trimmedKey] = pd
 	}
@@ -772,6 +807,15 @@ func buildRoutes(rawRoutes map[string]RouteFileConfig, providerDefs map[string]P
 			continue
 		}
 
+		if routeCfg.Members != nil {
+			entry, err := buildWrapperRoute(trimmedAlias, routeCfg, rawRoutes, providerDefs, models, specs)
+			if err != nil {
+				return nil, err
+			}
+			routes[trimmedAlias] = entry
+			continue
+		}
+
 		// Resolve model slug and provider key.
 		modelSlug := strings.TrimSpace(routeCfg.Model)
 		providerKey := strings.TrimSpace(routeCfg.Provider)
@@ -871,6 +915,205 @@ func buildRoutes(rawRoutes map[string]RouteFileConfig, providerDefs map[string]P
 		routes[trimmedAlias] = entry
 	}
 	return routes, nil
+}
+
+// buildWrapperRoute validates and resolves an ordered route wrapper. Membership
+// is concrete provider/model pairs in administrator-saved order: empty lists,
+// dangling references, duplicates and nested wrappers are rejected here so a
+// graph revision can never publish a wrapper that cannot resolve.
+func buildWrapperRoute(alias string, routeCfg RouteFileConfig, rawRoutes map[string]RouteFileConfig, providerDefs map[string]ProviderDef, models map[string]ModelDef, specs extensionSpecIndex) (RouteEntry, error) {
+	if strings.TrimSpace(routeCfg.Model) != "" || strings.TrimSpace(routeCfg.Provider) != "" || strings.TrimSpace(routeCfg.To) != "" {
+		return RouteEntry{}, fmt.Errorf("routes.%s: members cannot be combined with model, provider or to", alias)
+	}
+	if len(routeCfg.Members) == 0 {
+		return RouteEntry{}, fmt.Errorf("routes.%s: members must contain at least one provider/model pair", alias)
+	}
+
+	routeExtensions, err := decodeExtensionSettings("routes."+alias, ExtensionScopeRoute, routeCfg.Extensions, specs)
+	if err != nil {
+		return RouteEntry{}, err
+	}
+
+	members := make([]RouteMember, 0, len(routeCfg.Members))
+	seen := make(map[RouteMember]bool, len(routeCfg.Members))
+	for i, raw := range routeCfg.Members {
+		provider := strings.TrimSpace(raw.Provider)
+		modelSlug := strings.TrimSpace(raw.Model)
+		if provider == "" || modelSlug == "" {
+			return RouteEntry{}, fmt.Errorf("routes.%s.members[%d]: provider and model are required", alias, i)
+		}
+		if _, nested := rawRoutes[provider]; nested {
+			return RouteEntry{}, fmt.Errorf("routes.%s.members[%d]: provider %q is a route alias; wrappers cannot nest", alias, i, provider)
+		}
+		def, ok := providerDefs[provider]
+		if !ok {
+			return RouteEntry{}, fmt.Errorf("routes.%s.members[%d]: references unknown provider %q", alias, i, provider)
+		}
+		if _, ok := def.Offer(modelSlug); !ok {
+			return RouteEntry{}, fmt.Errorf("routes.%s.members[%d]: provider %q does not offer model %q", alias, i, provider, modelSlug)
+		}
+		member := RouteMember{Provider: provider, Model: modelSlug}
+		if seen[member] {
+			return RouteEntry{}, fmt.Errorf("routes.%s.members[%d]: duplicate member %q", alias, i, member.String())
+		}
+		seen[member] = true
+		members = append(members, member)
+	}
+
+	entry := RouteEntry{
+		Members:    members,
+		Extensions: routeExtensions,
+	}
+	applyWrapperMembership(&entry, members, providerDefs, models)
+
+	if routeCfg.DisplayName != "" {
+		entry.DisplayName = strings.TrimSpace(routeCfg.DisplayName)
+	}
+	if routeCfg.Description != "" {
+		entry.Description = strings.TrimSpace(routeCfg.Description)
+	}
+	if routeCfg.ContextWindow > 0 {
+		entry.ContextWindow = routeCfg.ContextWindow
+	}
+	if hasWebSearchFileConfig(routeCfg.WebSearch) {
+		wsSupport, _ := parseWebSearchSupport(routeCfg.WebSearch.Support)
+		entry.WebSearch = WebSearchConfig{
+			Support:         explicitWebSearchSupport(routeCfg.WebSearch.Support, wsSupport),
+			MaxUses:         routeCfg.WebSearch.MaxUses,
+			TavilyAPIKey:    strings.TrimSpace(routeCfg.WebSearch.TavilyAPIKey),
+			FirecrawlAPIKey: strings.TrimSpace(routeCfg.WebSearch.FirecrawlAPIKey),
+			SearchMaxRounds: routeCfg.WebSearch.SearchMaxRounds,
+			Extra:           cloneAnyMap(routeCfg.WebSearch.Extra),
+		}
+	}
+	return entry, nil
+}
+
+// applyWrapperMembership derives the wrapper's catalog metadata from its
+// membership. Advertised capabilities are the intersection over every enabled
+// member and the advertised limits are the smallest, so a wrapper never claims
+// more than any member it may route to. The first member supplies the legacy
+// Provider/Model pair and the advertised pricing.
+func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDefs map[string]ProviderDef, models map[string]ModelDef) {
+	var (
+		advertised    bool
+		priced        bool
+		contextWindow int
+		maxOutput     int
+		modalities    []string
+		supportReason bool
+		supportSumm   bool
+	)
+	for _, member := range members {
+		def := providerDefs[member.Provider]
+		offer, _ := def.Offer(member.Model)
+		meta := ModelDef{}
+		if modelDef, ok := models[member.Model]; ok {
+			meta = modelDef
+		}
+		if offer.Overrides != nil {
+			meta = mergeModelDefOverrides(meta, toModelDefFileConfig(*offer.Overrides))
+		}
+
+		if !advertised {
+			// The first member supplies the legacy single-target pair and the
+			// descriptive metadata, whatever its availability: it is the pair
+			// an unqualified read of this route will see.
+			entry.Provider = member.Provider
+			entry.Model = offer.UpstreamName
+			if entry.Model == "" {
+				entry.Model = member.Model
+			}
+			entry.ContextWindow = meta.ContextWindow
+			entry.MaxOutputTokens = meta.MaxOutputTokens
+			entry.Description = meta.Description
+			entry.BaseInstructions = meta.BaseInstructions
+			entry.InputModalities = append([]string(nil), meta.InputModalities...)
+			entry.SupportsReasoning = meta.SupportsReasoning
+			entry.SupportsReasoningSummaries = meta.SupportsReasoningSummaries
+			entry.DefaultReasoningLevel = meta.DefaultReasoningLevel
+			entry.SupportedReasoningLevels = meta.SupportedReasoningLevels
+			entry.DefaultReasoningSummary = meta.DefaultReasoningSummary
+			entry.SupportsImageDetailOriginal = meta.SupportsImageDetailOriginal
+			entry.WebSearch = meta.WebSearch
+			contextWindow, maxOutput = meta.ContextWindow, meta.MaxOutputTokens
+			modalities = append([]string(nil), meta.InputModalities...)
+			supportReason, supportSumm = meta.SupportsReasoning, meta.SupportsReasoningSummaries
+			advertised = true
+			if !priced && def.OfferAvailability(member.Model) == OfferAvailable {
+				entry.InputPrice = offer.Pricing.InputPrice
+				entry.OutputPrice = offer.Pricing.OutputPrice
+				entry.CacheWritePrice = offer.Pricing.CacheWritePrice
+				entry.CacheReadPrice = offer.Pricing.CacheReadPrice
+				priced = true
+			}
+			continue
+		}
+
+		if def.OfferAvailability(member.Model) != OfferAvailable {
+			// A disabled or disallowed member never narrows the advertised
+			// capabilities: it is skipped at resolution, not promised.
+			continue
+		}
+		if !priced {
+			// The advertised price belongs to the first member that can
+			// actually serve, so the catalog never shows a disabled offer's
+			// pricing as this wrapper's price.
+			entry.InputPrice = offer.Pricing.InputPrice
+			entry.OutputPrice = offer.Pricing.OutputPrice
+			entry.CacheWritePrice = offer.Pricing.CacheWritePrice
+			entry.CacheReadPrice = offer.Pricing.CacheReadPrice
+			priced = true
+		}
+		if meta.ContextWindow > 0 && (contextWindow == 0 || meta.ContextWindow < contextWindow) {
+			contextWindow = meta.ContextWindow
+		}
+		if meta.MaxOutputTokens > 0 && (maxOutput == 0 || meta.MaxOutputTokens < maxOutput) {
+			maxOutput = meta.MaxOutputTokens
+		}
+		modalities = intersectStrings(modalities, meta.InputModalities)
+		supportReason = supportReason && meta.SupportsReasoning
+		supportSumm = supportSumm && meta.SupportsReasoningSummaries
+	}
+
+	if !advertised {
+		return
+	}
+	entry.ContextWindow = contextWindow
+	entry.MaxOutputTokens = maxOutput
+	entry.InputModalities = modalities
+	entry.SupportsReasoning = supportReason
+	entry.SupportsReasoningSummaries = supportSumm
+}
+
+func intersectStrings(left, right []string) []string {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(right))
+	for _, v := range right {
+		set[v] = true
+	}
+	out := make([]string, 0, len(left))
+	for _, v := range left {
+		if set[v] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func trimNonEmpty(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func applyRouteModelDef(entry *RouteEntry, modelDef ModelDef) {

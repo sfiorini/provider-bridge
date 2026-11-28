@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +23,14 @@ type SQLiteConfigStore struct {
 	logger         *slog.Logger
 	applyMu        sync.Mutex
 	extensionSpecs []config.ExtensionConfigSpec
+
+	// mirrorPath, when set, is the YAML mirror written after every durable
+	// commit. mirrorMu guards the mirror state; a mirror failure never fails a
+	// committed save, it is recorded for diagnostics and retried on the next
+	// save.
+	mirrorMu   sync.Mutex
+	mirrorPath string
+	mirrorErr  error
 }
 
 const graphRevisionSettingKey = "__graph_revision"
@@ -55,13 +63,24 @@ func nowStr() string {
 // Clears existing data then writes settings, models, providers+offers, and routes.
 func (s *SQLiteConfigStore) SeedFromConfig(cfg *config.Config) error {
 	fc := cfg.ToFileConfig()
-	return s.db.WithTx(context.Background(), func(tx db.Tx) error {
-		revision, err := nextRevisionTx(context.Background(), tx)
+	err := s.db.WithTx(context.Background(), func(tx db.Tx) error {
+		settingsTable, err := tx.Table("settings")
 		if err != nil {
 			return err
 		}
-		return replaceConfigTx(context.Background(), tx, fc, revision)
+		next, err := bumpRevisionTx(context.Background(), tx, settingsTable, "")
+		if err != nil {
+			return err
+		}
+		return replaceConfigTx(context.Background(), tx, fc, next)
 	})
+	if err != nil {
+		return err
+	}
+	// Seeding imports a file; it must never rewrite it. The mirror is
+	// published for committed graph edits only, so a seed file keeps its
+	// comments and layout until an administrator edits the graph.
+	return nil
 }
 
 func (s *SQLiteConfigStore) SaveConfig(ctx context.Context, cfg *config.Config) (string, error) {
@@ -75,7 +94,11 @@ func (s *SQLiteConfigStore) SaveConfig(ctx context.Context, cfg *config.Config) 
 
 	var revision string
 	if err := s.db.WithTx(ctx, func(tx db.Tx) error {
-		next, err := nextRevisionTx(ctx, tx)
+		settingsTable, err := tx.Table("settings")
+		if err != nil {
+			return err
+		}
+		next, err := bumpRevisionTx(ctx, tx, settingsTable, "")
 		if err != nil {
 			return err
 		}
@@ -87,7 +110,103 @@ func (s *SQLiteConfigStore) SaveConfig(ctx context.Context, cfg *config.Config) 
 	}); err != nil {
 		return "", fmt.Errorf("save config: %w", err)
 	}
+	s.publishMirror(fc, revision)
 	return revision, nil
+}
+
+// SaveConfigIfRevision saves cfg only when the persisted graph revision still
+// equals expectedRevision. The precondition is enforced by a single conditional
+// UPDATE, so the transaction takes SQLite's write lock at once (a deferred
+// read-then-write would surface SQLITE_BUSY under concurrent editors) and a
+// losing writer leaves the database untouched.
+func (s *SQLiteConfigStore) SaveConfigIfRevision(ctx context.Context, cfg *config.Config, expectedRevision string) (string, error) {
+	if cfg == nil {
+		return "", errors.New("save config: config is nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", fmt.Errorf("save config: validate: %w", err)
+	}
+	fc := cfg.ToFileConfig()
+
+	var revision string
+	if err := s.db.WithTx(ctx, func(tx db.Tx) error {
+		settingsTable, err := tx.Table("settings")
+		if err != nil {
+			return err
+		}
+		next, err := bumpRevisionTx(ctx, tx, settingsTable, expectedRevision)
+		if err != nil {
+			return err
+		}
+		if err := replaceConfigTx(ctx, tx, fc, next); err != nil {
+			return err
+		}
+		revision = next
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("save config: %w", err)
+	}
+	s.publishMirror(fc, revision)
+	return revision, nil
+}
+
+// currentRevisionTx reads the persisted graph revision inside a transaction.
+// A missing row reports the empty revision.
+func currentRevisionTx(ctx context.Context, tx db.Tx, settingsTable string) (string, error) {
+	var current string
+	err := tx.QueryRowContext(ctx,
+		"SELECT value FROM "+settingsTable+" WHERE key = ?", graphRevisionSettingKey).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("read current revision: %w", err)
+	}
+	return current, nil
+}
+
+// bumpRevisionTx advances the graph revision and returns the new value.
+//
+// The advance is one conditional UPDATE: it both takes the write lock and
+// verifies the expected revision atomically, which is what makes concurrent
+// editors safe. When expected is empty there is no caller precondition and any
+// existing revision is bumped; a missing revision row is initialized instead.
+func bumpRevisionTx(ctx context.Context, tx db.Tx, settingsTable, expected string) (string, error) {
+	now := time.Now().UTC().UnixNano()
+	advance := "UPDATE " + settingsTable +
+		" SET value = MAX(CAST(value AS INTEGER) + 1, ?) WHERE key = ?"
+	args := []any{now, graphRevisionSettingKey}
+	if expected != "" {
+		advance += " AND value = ?"
+		args = append(args, expected)
+	}
+
+	result, err := tx.ExecContext(ctx, advance, args...)
+	if err != nil {
+		return "", fmt.Errorf("advance revision: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("advance revision rows: %w", err)
+	}
+	if affected == 0 {
+		current, err := currentRevisionTx(ctx, tx, settingsTable)
+		if err != nil {
+			return "", err
+		}
+		if current == "" && expected == "" {
+			initial := strconv.FormatInt(now, 10)
+			if _, err := tx.ExecContext(ctx,
+				"INSERT INTO "+settingsTable+" (key, value) VALUES (?, ?)", graphRevisionSettingKey, initial); err != nil {
+				return "", fmt.Errorf("initialize revision: %w", err)
+			}
+			return initial, nil
+		}
+		return "", fmt.Errorf("%w: expected %q, found %q", ErrRevisionConflict, expected, current)
+	}
+
+	next, err := currentRevisionTx(ctx, tx, settingsTable)
+	if err != nil {
+		return "", err
+	}
+	return next, nil
 }
 
 func (s *SQLiteConfigStore) CurrentRevision() (string, error) {
@@ -108,28 +227,24 @@ func (s *SQLiteConfigStore) CurrentRevision() (string, error) {
 
 func replaceConfigTx(ctx context.Context, tx db.Tx, fc config.FileConfig, revision string) error {
 	ts := nowStr()
-	providersTable, err := tx.Table("providers")
-	if err != nil {
-		return err
+	tables := make(map[string]string, 6)
+	for _, name := range []string{"providers", "offers", "models", "routes", "route_members", "settings"} {
+		table, err := tx.Table(name)
+		if err != nil {
+			return err
+		}
+		tables[name] = table
 	}
-	offersTable, err := tx.Table("offers")
-	if err != nil {
-		return err
-	}
-	modelsTable, err := tx.Table("models")
-	if err != nil {
-		return err
-	}
-	routesTable, err := tx.Table("routes")
-	if err != nil {
-		return err
-	}
-	settingsTable, err := tx.Table("settings")
-	if err != nil {
-		return err
-	}
+	providersTable := tables["providers"]
+	offersTable := tables["offers"]
+	modelsTable := tables["models"]
+	routesTable := tables["routes"]
+	membersTable := tables["route_members"]
+	settingsTable := tables["settings"]
 
-	for _, tbl := range []string{providersTable, offersTable, modelsTable, routesTable, settingsTable} {
+	// Route membership must be cleared before the routes and offers it
+	// references, and both before the providers that own the offers.
+	for _, tbl := range []string{membersTable, routesTable, offersTable, providersTable, modelsTable, settingsTable} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 			return fmt.Errorf("clear %s: %w", tbl, err)
 		}
@@ -168,10 +283,10 @@ func replaceConfigTx(ctx context.Context, tx db.Tx, fc config.FileConfig, revisi
 
 		if _, err := tx.ExecContext(ctx,
 			"INSERT OR REPLACE INTO "+providersTable+
-				" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, created_at, updated_at)"+
-				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, created_at, updated_at)"+
+				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			key, p.BaseURL, p.APIKey, p.Version, p.Protocol, 1, p.UserAgent,
-			string(wsJSON), string(extJSON), ts, ts); err != nil {
+			string(wsJSON), string(extJSON), boolToInt(p.Managed != nil && *p.Managed), allowedOffersJSON(p.AllowedOffers), ts, ts); err != nil {
 			return fmt.Errorf("insert provider %s: %w", key, err)
 		}
 
@@ -186,12 +301,12 @@ func replaceConfigTx(ctx context.Context, tx db.Tx, fc config.FileConfig, revisi
 			}
 			if _, err := tx.ExecContext(ctx,
 				"INSERT OR REPLACE INTO "+offersTable+
-					" (provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides)"+
-					" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					" (provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides, enabled)"+
+					" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				key, offer.Model, offer.UpstreamName, offer.Priority,
 				offer.Pricing.InputPrice, offer.Pricing.OutputPrice,
 				offer.Pricing.CacheWritePrice, offer.Pricing.CacheReadPrice,
-				overridesJSON); err != nil {
+				overridesJSON, boolToInt(!routeDisabled(offer))); err != nil {
 				return fmt.Errorf("insert offer %s/%s: %w", key, offer.Model, err)
 			}
 		}
@@ -206,44 +321,142 @@ func replaceConfigTx(ctx context.Context, tx db.Tx, fc config.FileConfig, revisi
 		if err != nil {
 			return fmt.Errorf("marshal route %s web_search: %w", alias, err)
 		}
+		kind := routeKindLegacy
+		var modelSlug, providerKey any
+		if r.Members != nil {
+			kind = routeKindWrapper
+			modelSlug, providerKey = nil, ""
+		} else {
+			modelSlug, providerKey = routeModelSlug(r), r.Provider
+		}
 		if _, err := tx.ExecContext(ctx,
 			"INSERT OR REPLACE INTO "+routesTable+
-				" (alias, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search, created_at, updated_at)"+
-				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			alias, r.Model, r.Provider, r.DisplayName, r.ContextWindow, 0,
+				" (alias, kind, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search, created_at, updated_at)"+
+				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			alias, kind, modelSlug, providerKey, r.DisplayName, r.ContextWindow, 0,
 			string(extJSON), string(wsJSON), ts, ts); err != nil {
 			return fmt.Errorf("insert route %s: %w", alias, err)
+		}
+
+		for ordinal, member := range r.Members {
+			if _, err := tx.ExecContext(ctx,
+				"INSERT INTO "+membersTable+" (route_alias, ordinal, provider_key, model_slug) VALUES (?, ?, ?, ?)",
+				alias, ordinal, member.Provider, member.Model); err != nil {
+				return fmt.Errorf("insert route member %s[%d]: %w", alias, ordinal, err)
+			}
 		}
 	}
 
 	return nil
 }
 
-func nextRevisionTx(ctx context.Context, tx db.Tx) (string, error) {
-	settingsTable, err := tx.Table("settings")
-	if err != nil {
-		return "", err
+const (
+	routeKindLegacy  = "legacy"
+	routeKindWrapper = "wrapper"
+)
+
+// routeModelSlug returns the legacy route target stored in the model_slug
+// column. It is the same value the pre-ordered-routing schema stored, so an
+// upgraded database round-trips legacy routes unchanged.
+func routeModelSlug(r config.RouteFileConfig) any {
+	if r.Model == "" {
+		return nil
 	}
-	var current string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM "+settingsTable+" WHERE key = ?", graphRevisionSettingKey).Scan(&current)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("read current revision: %w", err)
+	return r.Model
+}
+
+func routeDisabled(offer config.OfferFileConfig) bool {
+	return offer.Enabled != nil && !*offer.Enabled
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func allowedOffersJSON(models []string) any {
+	if models == nil {
+		return nil
+	}
+	raw, err := json.Marshal(models)
+	if err != nil {
+		return nil
+	}
+	return string(raw)
+}
+
+// --- Mirror publication ---
+
+// SetMirrorPath enables mirroring the committed graph to a YAML file. The
+// mirror is a best-effort copy of the authoritative database: publication
+// happens after the durable commit, uses an ordered temp-write + rename, and a
+// failure is recorded (and retried on the next save) without failing the save.
+func (s *SQLiteConfigStore) SetMirrorPath(path string) {
+	s.mirrorMu.Lock()
+	s.mirrorPath = path
+	s.mirrorMu.Unlock()
+}
+
+// LastMirrorError reports the outcome of the most recent mirror publication.
+// A nil error means the mirror matches the last committed revision.
+func (s *SQLiteConfigStore) LastMirrorError() error {
+	s.mirrorMu.Lock()
+	defer s.mirrorMu.Unlock()
+	return s.mirrorErr
+}
+
+// publishMirror writes the given file config to the configured mirror path.
+// Callers invoke it only after the transaction committed.
+func (s *SQLiteConfigStore) publishMirror(fc config.FileConfig, revision string) {
+	s.mirrorMu.Lock()
+	path := s.mirrorPath
+	s.mirrorMu.Unlock()
+	if path == "" {
+		return
 	}
 
-	next := time.Now().UTC().UnixNano()
-	if current != "" {
-		currentValue, err := strconv.ParseInt(current, 10, 64)
-		if err != nil {
-			return "", fmt.Errorf("parse current revision %q: %w", current, err)
-		}
-		if currentValue == math.MaxInt64 {
-			return "", errors.New("current revision has reached max int64")
-		}
-		if next <= currentValue {
-			next = currentValue + 1
+	var err error
+	for attempt := 0; attempt < mirrorPublishAttempts; attempt++ {
+		if err = writeMirror(path, fc); err == nil {
+			break
 		}
 	}
-	return strconv.FormatInt(next, 10), nil
+
+	s.mirrorMu.Lock()
+	s.mirrorErr = err
+	s.mirrorMu.Unlock()
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("config graph mirror write failed; database remains authoritative",
+				"revision", revision, "path", path, "error", err)
+		}
+		return
+	}
+	if s.logger != nil {
+		s.logger.Debug("config graph mirror published", "revision", revision, "path", path)
+	}
+}
+
+const mirrorPublishAttempts = 3
+
+// writeMirror writes the YAML render to a sibling temp file and renames it into
+// place, so a reader never observes a partially written mirror.
+func writeMirror(path string, fc config.FileConfig) error {
+	raw, err := fc.MarshalYAML()
+	if err != nil {
+		return fmt.Errorf("marshal mirror: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return fmt.Errorf("write mirror temp: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("rename mirror: %w", err)
+	}
+	return nil
 }
 
 // toModelDefFileConfig converts a ModelDef to ModelDefFileConfig for storage.
@@ -441,16 +654,16 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 	fc.Providers = make(map[string]config.ProviderDefFileConfig)
 	providersTable := s.table("providers")
 	prows, err := s.db.QueryContext(context.Background(),
-		"SELECT key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions FROM "+providersTable)
+		"SELECT key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers FROM "+providersTable)
 	if err != nil {
 		return fc, fmt.Errorf("query providers: %w", err)
 	}
 	defer prows.Close()
 	for prows.Next() {
 		var key, baseURL, apiKey, version, protocol, userAgent string
-		var enabled int
-		var webSearchStr, extensionsStr sql.NullString
-		if err := prows.Scan(&key, &baseURL, &apiKey, &version, &protocol, &enabled, &userAgent, &webSearchStr, &extensionsStr); err != nil {
+		var enabled, managed int
+		var webSearchStr, extensionsStr, allowedOffersStr sql.NullString
+		if err := prows.Scan(&key, &baseURL, &apiKey, &version, &protocol, &enabled, &userAgent, &webSearchStr, &extensionsStr, &managed, &allowedOffersStr); err != nil {
 			return fc, fmt.Errorf("scan provider: %w", err)
 		}
 		p := config.ProviderDefFileConfig{
@@ -466,6 +679,15 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 		if extensionsStr.Valid && extensionsStr.String != "" && extensionsStr.String != "null" {
 			json.Unmarshal([]byte(extensionsStr.String), &p.Extensions)
 		}
+		if managed != 0 || (allowedOffersStr.Valid && allowedOffersStr.String != "") {
+			managedFlag := managed != 0
+			p.Managed = &managedFlag
+			if allowedOffersStr.Valid && allowedOffersStr.String != "" && allowedOffersStr.String != "null" {
+				if err := json.Unmarshal([]byte(allowedOffersStr.String), &p.AllowedOffers); err != nil {
+					return fc, fmt.Errorf("unmarshal provider %s allowed_offers: %w", key, err)
+				}
+			}
+		}
 		fc.Providers[key] = p
 	}
 	if err := prows.Err(); err != nil {
@@ -475,17 +697,17 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 	// Read offers and merge into providers.
 	offersTable := s.table("offers")
 	orows, err := s.db.QueryContext(context.Background(),
-		"SELECT provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides FROM "+offersTable)
+		"SELECT provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides, enabled FROM "+offersTable)
 	if err != nil {
 		return fc, fmt.Errorf("query offers: %w", err)
 	}
 	defer orows.Close()
 	for orows.Next() {
 		var providerKey, modelSlug, upstreamName string
-		var priority int
+		var priority, enabled int
 		var inputPrice, outputPrice, cacheWrite, cacheRead float64
 		var overridesStr sql.NullString
-		if err := orows.Scan(&providerKey, &modelSlug, &upstreamName, &priority, &inputPrice, &outputPrice, &cacheWrite, &cacheRead, &overridesStr); err != nil {
+		if err := orows.Scan(&providerKey, &modelSlug, &upstreamName, &priority, &inputPrice, &outputPrice, &cacheWrite, &cacheRead, &overridesStr, &enabled); err != nil {
 			return fc, fmt.Errorf("scan offer: %w", err)
 		}
 		offer := config.OfferFileConfig{
@@ -498,6 +720,12 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 				CacheWritePrice: cacheWrite,
 				CacheReadPrice:  cacheRead,
 			},
+		}
+		if enabled == 0 {
+			// Only a disabled offer carries the explicit flag, so an enabled
+			// offer still round-trips with no `enabled:` line at all.
+			enabledFlag := false
+			offer.Enabled = &enabledFlag
 		}
 		if overridesStr.Valid && overridesStr.String != "" && overridesStr.String != "null" {
 			var m config.ModelDefFileConfig
@@ -521,24 +749,35 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 	// Read routes.
 	routesTable := s.table("routes")
 	rrows, err := s.db.QueryContext(context.Background(),
-		"SELECT alias, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search FROM "+routesTable)
+		"SELECT alias, kind, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search FROM "+routesTable)
 	if err != nil {
 		return fc, fmt.Errorf("query routes: %w", err)
 	}
 	defer rrows.Close()
 	routeMap := make(map[string]config.RouteFileConfig)
+	wrappers := make(map[string]bool)
 	for rrows.Next() {
-		var alias, modelSlug, providerKey, displayName string
+		var alias, kind, providerKey, displayName string
+		var modelSlug sql.NullString
 		var contextWindow, maxOutputTokens int
 		var extensionsStr, webSearchStr sql.NullString
-		if err := rrows.Scan(&alias, &modelSlug, &providerKey, &displayName, &contextWindow, &maxOutputTokens, &extensionsStr, &webSearchStr); err != nil {
+		if err := rrows.Scan(&alias, &kind, &modelSlug, &providerKey, &displayName, &contextWindow, &maxOutputTokens, &extensionsStr, &webSearchStr); err != nil {
 			return fc, fmt.Errorf("scan route: %w", err)
 		}
 		r := config.RouteFileConfig{
-			Model:         modelSlug,
+			Model:         modelSlug.String,
 			Provider:      providerKey,
 			DisplayName:   displayName,
 			ContextWindow: contextWindow,
+		}
+		if kind == routeKindWrapper {
+			r.Model = ""
+			r.Provider = ""
+			// A wrapper stays a wrapper even when its membership rows are
+			// gone: an empty (non-nil) list fails validation with a clear
+			// message instead of silently degrading to a legacy route.
+			r.Members = []config.RouteMemberFileConfig{}
+			wrappers[alias] = true
 		}
 		if webSearchStr.Valid && webSearchStr.String != "" && webSearchStr.String != "null" {
 			json.Unmarshal([]byte(webSearchStr.String), &r.WebSearch)
@@ -550,6 +789,35 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 	}
 	if err := rrows.Err(); err != nil {
 		return fc, fmt.Errorf("routes rows: %w", err)
+	}
+
+	if len(wrappers) > 0 {
+		membersTable := s.table("route_members")
+		mrows, err := s.db.QueryContext(context.Background(),
+			"SELECT route_alias, provider_key, model_slug FROM "+membersTable+" ORDER BY route_alias ASC, ordinal ASC")
+		if err != nil {
+			return fc, fmt.Errorf("query route members: %w", err)
+		}
+		defer mrows.Close()
+		members := make(map[string][]config.RouteMemberFileConfig, len(wrappers))
+		for mrows.Next() {
+			var alias, providerKey, memberModel string
+			if err := mrows.Scan(&alias, &providerKey, &memberModel); err != nil {
+				return fc, fmt.Errorf("scan route member: %w", err)
+			}
+			if !wrappers[alias] {
+				continue
+			}
+			members[alias] = append(members[alias], config.RouteMemberFileConfig{Provider: providerKey, Model: memberModel})
+		}
+		if err := mrows.Err(); err != nil {
+			return fc, fmt.Errorf("route member rows: %w", err)
+		}
+		for alias, list := range members {
+			r := routeMap[alias]
+			r.Members = list
+			routeMap[alias] = r
+		}
 	}
 	if len(routeMap) > 0 {
 		fc.Routes = routeMap
@@ -760,6 +1028,14 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 				setClauses = append(setClauses, "extensions = ?")
 				args = append(args, v)
 			}
+			if v, ok := fields["managed"]; ok {
+				setClauses = append(setClauses, "managed = ?")
+				args = append(args, boolToInt(anyBool(v)))
+			}
+			if v, ok := fields["allowed_offers"]; ok {
+				setClauses = append(setClauses, "allowed_offers = ?")
+				args = append(args, anyJSONString(v))
+			}
 			setClauses = append(setClauses, "updated_at = ?")
 			args = append(args, ts)
 			args = append(args, key)
@@ -769,12 +1045,13 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx,
-				"INSERT INTO "+table+" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, created_at, updated_at)"+
-					" VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+				"INSERT INTO "+table+" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, created_at, updated_at)"+
+					" VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
 				key, stringField(fields, "base_url"), stringField(fields, "api_key"),
 				stringField(fields, "version"), stringField(fields, "protocol"),
 				stringField(fields, "user_agent"), stringField(fields, "web_search"),
-				stringField(fields, "extensions"), ts, ts); err != nil {
+				stringField(fields, "extensions"), boolToInt(anyBool(fields["managed"])),
+				anyJSONString(fields["allowed_offers"]), ts, ts); err != nil {
 				return fmt.Errorf("insert provider %s: %w", key, err)
 			}
 		}
@@ -817,14 +1094,50 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 			b, _ := json.Marshal(v)
 			overridesStr = string(b)
 		}
+		var count int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM "+table+" WHERE provider_key = ? AND model_slug = ?", providerKey, modelSlug).Scan(&count); err != nil {
+			return fmt.Errorf("look up offer: %w", err)
+		}
+		if count > 0 {
+			// Only the fields present in the change are written: an offer
+			// update must not silently re-enable a disabled offer or reset
+			// its pricing.
+			setClauses := []string{}
+			args := []any{}
+			addField(&setClauses, &args, "upstream_name", fields)
+			addField(&setClauses, &args, "priority", fields)
+			addField(&setClauses, &args, "input_price", fields)
+			addField(&setClauses, &args, "output_price", fields)
+			addField(&setClauses, &args, "cache_write", fields)
+			addField(&setClauses, &args, "cache_read", fields)
+			if _, ok := fields["overrides"]; ok {
+				setClauses = append(setClauses, "overrides = ?")
+				args = append(args, overridesStr)
+			}
+			if v, ok := fields["enabled"]; ok {
+				setClauses = append(setClauses, "enabled = ?")
+				args = append(args, boolToInt(anyBool(v)))
+			}
+			if len(setClauses) == 0 {
+				return nil
+			}
+			args = append(args, providerKey, modelSlug)
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE "+table+" SET "+strings.Join(setClauses, ", ")+" WHERE provider_key = ? AND model_slug = ?",
+				args...); err != nil {
+				return fmt.Errorf("update offer %s/%s: %w", providerKey, modelSlug, err)
+			}
+			return nil
+		}
 		if _, err := tx.ExecContext(ctx,
-			"INSERT OR REPLACE INTO "+table+" (provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides)"+
-				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT OR REPLACE INTO "+table+" (provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides, enabled)"+
+				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			providerKey, modelSlug, stringField(fields, "upstream_name"),
 			intField(fields, "priority"), floatField(fields, "input_price"),
 			floatField(fields, "output_price"), floatField(fields, "cache_write"),
-			floatField(fields, "cache_read"), overridesStr); err != nil {
-			return fmt.Errorf("upsert offer: %w", err)
+			floatField(fields, "cache_read"), overridesStr, offerEnabledValue(fields)); err != nil {
+			return fmt.Errorf("insert offer: %w", err)
 		}
 
 	case "route":
@@ -856,6 +1169,10 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 				setClauses = append(setClauses, "web_search = ?")
 				args = append(args, v)
 			}
+			// The route kind always follows the membership payload, so a
+			// wrapper cannot keep a stale kind after its members are cleared.
+			setClauses = append(setClauses, "kind = ?")
+			args = append(args, routeKindFromFields(fields))
 			setClauses = append(setClauses, "updated_at = ?")
 			args = append(args, ts)
 			args = append(args, key)
@@ -865,15 +1182,16 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx,
-				"INSERT INTO "+table+" (alias, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search, created_at, updated_at)"+
-					" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-				key, stringField(fields, "model_slug"), stringField(fields, "provider_key"),
+				"INSERT INTO "+table+" (alias, kind, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search, created_at, updated_at)"+
+					" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				key, routeKindFromFields(fields), nullableStringField(fields, "model_slug"), stringField(fields, "provider_key"),
 				stringField(fields, "display_name"), intField(fields, "context_window"),
 				intField(fields, "max_output_tokens"), stringField(fields, "extensions"),
 				stringField(fields, "web_search"), ts, ts); err != nil {
 				return fmt.Errorf("insert route %s: %w", key, err)
 			}
 		}
+		return s.replaceRouteMembersTx(ctx, tx, key, fields)
 
 	case "setting":
 		table, err := tx.Table("settings")
@@ -904,9 +1222,16 @@ func (s *SQLiteConfigStore) deleteResourceTx(ctx context.Context, tx db.Tx, reso
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE key = ?", key); err != nil {
 			return err
 		}
-		// Cascade delete offers.
+		// Cascade delete offers, repairing memberships that referenced them.
 		offersTable, err := tx.Table("offers")
 		if err != nil {
+			return err
+		}
+		membersTable, err := tx.Table("route_members")
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+membersTable+" WHERE provider_key = ?", key); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+offersTable+" WHERE provider_key = ?", key); err != nil {
@@ -929,6 +1254,16 @@ func (s *SQLiteConfigStore) deleteResourceTx(ctx context.Context, tx db.Tx, reso
 		if len(parts) != 2 {
 			return fmt.Errorf("invalid offer target key %q: expected provider/model", key)
 		}
+		// Deleting an offer in the same transaction repairs the memberships
+		// that referenced it, so the graph never points at a gone offer.
+		membersTable, err := tx.Table("route_members")
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM "+membersTable+" WHERE provider_key = ? AND model_slug = ?", parts[0], parts[1]); err != nil {
+			return fmt.Errorf("delete members of offer %s: %w", key, err)
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE provider_key = ? AND model_slug = ?", parts[0], parts[1]); err != nil {
 			return err
 		}
@@ -936,6 +1271,14 @@ func (s *SQLiteConfigStore) deleteResourceTx(ctx context.Context, tx db.Tx, reso
 		table, err := tx.Table("routes")
 		if err != nil {
 			return err
+		}
+		membersTable, err := tx.Table("route_members")
+		if err != nil {
+			return err
+		}
+		// A route's membership must go before the route it references.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+membersTable+" WHERE route_alias = ?", key); err != nil {
+			return fmt.Errorf("delete route members %s: %w", key, err)
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE alias = ?", key); err != nil {
 			return err
@@ -952,6 +1295,107 @@ func (s *SQLiteConfigStore) deleteResourceTx(ctx context.Context, tx db.Tx, reso
 		return fmt.Errorf("unknown resource %q", resource)
 	}
 	return nil
+}
+
+// replaceRouteMembersTx rewrites the ordered membership of one route inside the
+// current change transaction. A change payload carries the route's full
+// membership, so the list is replaced atomically rather than patched.
+func (s *SQLiteConfigStore) replaceRouteMembersTx(ctx context.Context, tx db.Tx, alias string, fields map[string]any) error {
+	table, err := tx.Table("route_members")
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE route_alias = ?", alias); err != nil {
+		return fmt.Errorf("clear route members %s: %w", alias, err)
+	}
+	raw, ok := fields["members"]
+	if !ok || raw == nil {
+		return nil
+	}
+	members, err := decodeRouteMembers(raw)
+	if err != nil {
+		return fmt.Errorf("route %s members: %w", alias, err)
+	}
+	for ordinal, member := range members {
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO "+table+" (route_alias, ordinal, provider_key, model_slug) VALUES (?, ?, ?, ?)",
+			alias, ordinal, member.Provider, member.Model); err != nil {
+			return fmt.Errorf("insert route member %s[%d]: %w", alias, ordinal, err)
+		}
+	}
+	return nil
+}
+
+func decodeRouteMembers(raw any) ([]config.RouteMemberFileConfig, error) {
+	payload, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var members []config.RouteMemberFileConfig
+	if err := json.Unmarshal(payload, &members); err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+func routeKindFromFields(fields map[string]any) string {
+	if value := stringField(fields, "kind"); value != "" {
+		return value
+	}
+	if raw, ok := fields["members"]; ok && raw != nil {
+		return routeKindWrapper
+	}
+	return routeKindLegacy
+}
+
+func nullableStringField(fields map[string]any, key string) any {
+	value := stringField(fields, key)
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func anyBool(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true"
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	case json.Number:
+		n, _ := v.Int64()
+		return n != 0
+	default:
+		return false
+	}
+}
+
+func anyJSONString(value any) string {
+	if value == nil {
+		return ""
+	}
+	if s, ok := value.(string); ok {
+		return s
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// offerEnabledValue reports the persisted enabled flag for an offer change. An
+// absent field keeps the legacy default (enabled).
+func offerEnabledValue(fields map[string]any) int {
+	value, ok := fields["enabled"]
+	if !ok {
+		return 1
+	}
+	return boolToInt(anyBool(value))
 }
 
 // --- field helpers ---

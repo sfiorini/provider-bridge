@@ -96,6 +96,8 @@ func ResourceDefinitions() []ResourceDefinition {
 				enumField("protocol", "Protocol", []string{"anthropic", "openai-response", "google-genai", "openai-chat"}, true, "critical"),
 				objectField("web_search", "Web Search", true, "normal"),
 				objectField("extensions", "Extensions", true, "normal"),
+				boolField("managed", "Managed Offer Allowlist", true, "critical"),
+				arrayField("allowed_offers", "Allowed Offers", true, "critical"),
 			},
 		},
 		{
@@ -109,6 +111,7 @@ func ResourceDefinitions() []ResourceDefinition {
 				numberField("priority", "Priority", true, "normal"),
 				objectField("pricing", "Pricing", true, "normal"),
 				objectField("overrides", "Overrides", true, "normal"),
+				boolField("enabled", "Enabled", true, "critical"),
 			},
 		},
 		{
@@ -120,6 +123,7 @@ func ResourceDefinitions() []ResourceDefinition {
 				stringField("to", "Route Target", true, false, "critical"),
 				stringField("model", "Model", true, false, "critical"),
 				stringField("provider", "Provider", true, false, "critical"),
+				arrayField("members", "Ordered Members", true, "critical"),
 				stringField("display_name", "Display Name", true, false, "normal"),
 				textField("description", "Description", true, "normal"),
 				numberField("context_window", "Context Window", true, "normal"),

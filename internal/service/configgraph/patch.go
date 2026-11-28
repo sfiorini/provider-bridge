@@ -297,6 +297,19 @@ func applyProviderPatch(fc *config.FileConfig, op PatchOp) *FieldError {
 			return invalidValue(op, err)
 		}
 		provider.Extensions = value
+	case "managed":
+		if err := setBoolPtr(op, &provider.Managed); err != nil {
+			return err
+		}
+	case "allowed_offers":
+		value, err := decodePatchValue[[]string](op.Value)
+		if err != nil {
+			return invalidValue(op, err)
+		}
+		if value == nil {
+			value = []string{}
+		}
+		provider.AllowedOffers = value
 	default:
 		return patchError(op, "unknownField", fmt.Sprintf("unknown provider field %q", op.Field))
 	}
@@ -340,6 +353,10 @@ func applyProviderOfferPatch(fc *config.FileConfig, op PatchOp) *FieldError {
 			return invalidValue(op, err)
 		}
 		offer.Overrides = value
+	case "enabled":
+		if err := setBoolPtr(op, &offer.Enabled); err != nil {
+			return err
+		}
 	default:
 		return patchError(op, "unknownField", fmt.Sprintf("unknown provider offer field %q", op.Field))
 	}
@@ -363,6 +380,20 @@ func applyRoutePatch(fc *config.FileConfig, op PatchOp) *FieldError {
 		if err := setString(op, &route.Provider); err != nil {
 			return err
 		}
+	case "members":
+		// Present membership (including an explicitly empty array, which the
+		// graph validation rejects) selects ordered wrapper resolution.
+		value, err := decodePatchValue[[]config.RouteMemberFileConfig](op.Value)
+		if err != nil {
+			return invalidValue(op, err)
+		}
+		if value == nil {
+			value = []config.RouteMemberFileConfig{}
+		}
+		route.Members = value
+		route.Model = ""
+		route.Provider = ""
+		route.To = ""
 	case "display_name":
 		if err := setString(op, &route.DisplayName); err != nil {
 			return err

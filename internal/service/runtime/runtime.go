@@ -78,6 +78,27 @@ func (rt *Runtime) ValidateCandidate(cfg config.Config) error {
 	return nil
 }
 
+// Prepare builds the immutable snapshot for a candidate configuration without
+// publishing it. The graph service prepares the whole snapshot before it opens
+// the config-store write transaction, then Publish installs exactly that
+// snapshot after the durable commit — so a committed revision can never be
+// served by a snapshot that was not built for it.
+func (rt *Runtime) Prepare(cfg config.Config) (*ConfigSnapshot, error) {
+	rt.mu.Lock()
+	krs := rt.keyRotationStore
+	rt.mu.Unlock()
+	return buildSnapshot(cfg, "runtime prepare", krs)
+}
+
+// Publish atomically installs a snapshot produced by Prepare. A nil snapshot is
+// ignored so callers can stay branch-free.
+func (rt *Runtime) Publish(snapshot *ConfigSnapshot) {
+	if snapshot == nil {
+		return
+	}
+	rt.snapshot.Store(snapshot)
+}
+
 // Reload validates the given config, builds a new ProviderManager, computes
 // pricing, and atomically replaces the snapshot. Returns an error if
 // validation or ProviderManager construction fails; the existing snapshot

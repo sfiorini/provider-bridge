@@ -86,6 +86,19 @@ type Config struct {
 	extensionSpecs extensionSpecIndex
 }
 
+// RouteMember is one concrete provider/model offer pair in an ordered route
+// wrapper. Model holds the model slug (the key of models.<slug>), not the
+// upstream model name.
+type RouteMember struct {
+	Provider string
+	Model    string
+}
+
+// String renders the member as the canonical "provider/model" reference.
+func (m RouteMember) String() string {
+	return m.Provider + "/" + m.Model
+}
+
 // RouteEntry is a resolved route: alias -> provider key + upstream model name + metadata.
 type RouteEntry struct {
 	Provider        string
@@ -115,7 +128,16 @@ type RouteEntry struct {
 	// WebSearch holds route-level web search config (overrides model and provider-level).
 	WebSearch  WebSearchConfig
 	Extensions map[string]ExtensionSettings
+	// Members is the ordered membership of a route wrapper over concrete
+	// provider/model offers. Nil means a legacy single-target route: the
+	// Provider/Model pair above is the only target. Non-nil (possibly empty
+	// only on unvalidated in-memory values) selects ordered resolution.
+	Members []RouteMember
 }
+
+// IsWrapper reports whether the route resolves to an ordered membership list
+// instead of a single provider/model target.
+func (r RouteEntry) IsWrapper() bool { return r.Members != nil }
 
 // ProviderDef defines a single upstream provider.
 type ProviderDef struct {
@@ -145,6 +167,59 @@ type ProviderDef struct {
 	Models map[string]ModelMeta
 	// Offers is the list of model offerings for this provider.
 	Offers []OfferEntry
+	// Managed restricts direct references to AllowedOffers. Unmanaged
+	// providers keep the legacy behavior of accepting any listed offer.
+	Managed bool
+	// AllowedOffers is the offer allowlist of a managed provider. Empty means
+	// nothing is directly addressable; it is ignored when Managed is false.
+	AllowedOffers []string
+}
+
+// Offer returns the provider's offer for a model slug.
+func (def ProviderDef) Offer(modelSlug string) (OfferEntry, bool) {
+	for _, offer := range def.Offers {
+		if offer.Model == modelSlug {
+			return offer, true
+		}
+	}
+	return OfferEntry{}, false
+}
+
+// OfferAvailability classifies whether a provider may serve a model slug.
+type OfferAvailability string
+
+const (
+	// OfferAvailable means the pair is used for new requests.
+	OfferAvailable OfferAvailability = ""
+	// OfferDisabled means the offer exists but was administratively disabled.
+	OfferDisabled OfferAvailability = "disabled"
+	// OfferNotAllowed means the offer exists but a managed provider's
+	// allowlist does not include it.
+	OfferNotAllowed OfferAvailability = "not_allowed"
+	// OfferUnknown means the provider does not list the model at all.
+	OfferUnknown OfferAvailability = "unknown"
+)
+
+// OfferAvailability reports whether a provider may serve a model slug. A
+// disabled offer stays in the catalog ordering but is never used, and a
+// managed provider only serves offers on its allowlist.
+func (def ProviderDef) OfferAvailability(modelSlug string) OfferAvailability {
+	offer, ok := def.Offer(modelSlug)
+	if !ok {
+		return OfferUnknown
+	}
+	if offer.Disabled {
+		return OfferDisabled
+	}
+	if !def.Managed {
+		return OfferAvailable
+	}
+	for _, allowed := range def.AllowedOffers {
+		if allowed == modelSlug {
+			return OfferAvailable
+		}
+	}
+	return OfferNotAllowed
 }
 
 // ModelMeta holds metadata for a model offered by a provider.
@@ -216,6 +291,9 @@ type OfferEntry struct {
 	Priority     int    // lower value = higher priority (0 is highest)
 	Pricing      ModelPricing
 	Overrides    *ModelDef // optional provider-specific overrides
+	// Disabled keeps an offer in the catalog and in route membership order
+	// while refusing to serve new requests. False is the legacy state.
+	Disabled bool
 }
 
 type ResponseProxyConfig struct {
@@ -320,11 +398,71 @@ func (cfg Config) validateTransform() error {
 		return errors.New("provider model catalog or routes must contain at least one model")
 	}
 	for alias, route := range cfg.Routes {
-		if alias == "" || route.Model == "" {
+		if alias == "" {
+			return errors.New("routes cannot contain empty aliases or models")
+		}
+		if route.IsWrapper() {
+			if err := validateWrapperRoute(cfg, alias, route); err != nil {
+				return err
+			}
+			continue
+		}
+		if route.Model == "" {
 			return errors.New("routes cannot contain empty aliases or models")
 		}
 		if _, ok := cfg.ProviderDefs[route.Provider]; !ok {
 			return fmt.Errorf("routes.%s references unknown provider %q", alias, route.Provider)
+		}
+	}
+	return cfg.validateWrapperNamespace()
+}
+
+// validateWrapperRoute checks one ordered route wrapper: non-empty membership,
+// concrete unique pairs, resolvable references and no nesting.
+func validateWrapperRoute(cfg Config, alias string, route RouteEntry) error {
+	if len(route.Members) == 0 {
+		return fmt.Errorf("routes.%s.members must contain at least one provider/model pair", alias)
+	}
+	seen := make(map[RouteMember]bool, len(route.Members))
+	for i, member := range route.Members {
+		if member.Provider == "" || member.Model == "" {
+			return fmt.Errorf("routes.%s.members[%d]: provider and model are required", alias, i)
+		}
+		if _, nested := cfg.Routes[member.Provider]; nested {
+			return fmt.Errorf("routes.%s.members[%d]: provider %q is a route alias; wrappers cannot nest", alias, i, member.Provider)
+		}
+		def, ok := cfg.ProviderDefs[member.Provider]
+		if !ok {
+			return fmt.Errorf("routes.%s.members[%d]: references unknown provider %q", alias, i, member.Provider)
+		}
+		if _, ok := def.Offer(member.Model); !ok {
+			return fmt.Errorf("routes.%s.members[%d]: provider %q does not offer model %q", alias, i, member.Provider, member.Model)
+		}
+		if seen[member] {
+			return fmt.Errorf("routes.%s.members[%d]: duplicate member %q", alias, i, member.String())
+		}
+		seen[member] = true
+	}
+	return nil
+}
+
+// validateWrapperNamespace keeps wrapper IDs out of the directly addressable
+// provider/model namespace. Legacy aliases keep their historical shadowing
+// behavior; only new wrappers must be unambiguous across every accepted
+// addressing syntax.
+func (cfg Config) validateWrapperNamespace() error {
+	for alias, route := range cfg.Routes {
+		if !route.IsWrapper() {
+			continue
+		}
+		for providerKey, def := range cfg.ProviderDefs {
+			for _, offer := range def.Offers {
+				slashForm := providerKey + "/" + offer.Model
+				parenForm := offer.Model + "(" + providerKey + ")"
+				if alias == slashForm || alias == parenForm {
+					return fmt.Errorf("routes.%s: wrapper id collides with directly addressable model %q", alias, slashForm)
+				}
+			}
 		}
 	}
 	return nil

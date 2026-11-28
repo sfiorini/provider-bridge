@@ -164,12 +164,20 @@ func toProviderDefFileConfig(def ProviderDef) ProviderDefFileConfig {
 		}
 	}
 
-	// Convert Offers.
+	// Offers.
 	if len(def.Offers) > 0 {
 		p.Offers = make([]OfferFileConfig, 0, len(def.Offers))
 		for _, offer := range def.Offers {
 			p.Offers = append(p.Offers, toOfferFileConfig(offer))
 		}
+	}
+
+	// Ordered-routing fields stay absent for unmanaged providers so legacy
+	// configs round-trip byte-identically.
+	if def.Managed || def.AllowedOffers != nil {
+		managed := def.Managed
+		p.Managed = &managed
+		p.AllowedOffers = append([]string{}, def.AllowedOffers...)
 	}
 
 	return p
@@ -187,6 +195,10 @@ func toOfferFileConfig(offer OfferEntry) OfferFileConfig {
 			CacheReadPrice:  offer.Pricing.CacheReadPrice,
 		},
 	}
+	if offer.Disabled {
+		disabled := false
+		ofc.Enabled = &disabled
+	}
 
 	if offer.Overrides != nil {
 		merged := toModelDefFileConfig(*offer.Overrides)
@@ -203,6 +215,16 @@ func toRouteFileConfig(entry RouteEntry) RouteFileConfig {
 		DisplayName:   entry.DisplayName,
 		Description:   entry.Description,
 		ContextWindow: entry.ContextWindow,
+	}
+
+	if entry.Members != nil {
+		r.Members = make([]RouteMemberFileConfig, 0, len(entry.Members))
+		for _, member := range entry.Members {
+			r.Members = append(r.Members, RouteMemberFileConfig{Provider: member.Provider, Model: member.Model})
+		}
+		// A wrapper has no single-target fields; membership is the target.
+		r.Model = ""
+		r.Provider = ""
 	}
 
 	if hasRuntimeWebSearchConfig(entry.WebSearch) {

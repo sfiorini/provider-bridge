@@ -1,0 +1,49 @@
+# Legacy routing fixture: a config written by the pre-ordered-routing binary.
+#
+# It deliberately uses none of the ordered-routing fields (route `members`,
+# provider `managed`/`allowed_offers`, offer `enabled`) so it proves two things:
+#   1. an upgraded deployment keeps resolving exactly as it did before, and
+#   2. the mirror YAML stays loadable by the pre-change binary (rollback).
+#
+# Do not add ordered-routing keys here; that is what the other fixtures are for.
+mode: Transform
+defaults:
+  model: legacy-single
+models:
+  fast:
+    context_window: 128000
+    max_output_tokens: 16000
+    display_name: Fast
+    input_modalities: ["text", "image"]
+  balanced:
+    context_window: 200000
+    max_output_tokens: 64000
+    display_name: Balanced
+    input_modalities: ["text"]
+providers:
+  agent-a:
+    base_url: https://agent-a.example.test
+    api_key: sk-agent-a
+    protocol: anthropic
+    offers:
+      - model: fast
+        upstream_name: fast-upstream
+        priority: 1
+        pricing:
+          input_price: 1.0
+          output_price: 2.0
+  hosted:
+    base_url: https://hosted.example.test
+    api_key: sk-hosted
+    protocol: openai-chat
+    offers:
+      - model: balanced
+        priority: 2
+        pricing:
+          input_price: 3.0
+          output_price: 15.0
+routes:
+  legacy-single:
+    model: fast
+    provider: agent-a
+  legacy-shorthand: hosted/balanced

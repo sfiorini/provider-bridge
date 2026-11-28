@@ -14,6 +14,10 @@ import (
 // persisted graph configuration yet.
 var ErrConfigNotSeeded = errors.New("config not seeded")
 
+// ErrRevisionConflict reports a compare-and-swap save whose expected graph
+// revision no longer matches the persisted one. The database is untouched.
+var ErrRevisionConflict = errors.New("config graph revision conflict")
+
 // ReloadFunc is called by ApplyPendingChanges to apply a new configuration
 // after successful staging validation.
 type ReloadFunc func(cfg *config.Config) error
@@ -44,6 +48,12 @@ type ConfigStore interface {
 	// SaveConfig atomically replaces the persisted graph configuration.
 	SaveConfig(ctx context.Context, cfg *config.Config) (string, error)
 
+	// SaveConfigIfRevision atomically replaces the persisted graph
+	// configuration only when the persisted revision still equals
+	// expectedRevision, returning ErrRevisionConflict otherwise. This is the
+	// optimistic write precondition of the graph editor.
+	SaveConfigIfRevision(ctx context.Context, cfg *config.Config, expectedRevision string) (string, error)
+
 	// CurrentRevision returns the current persisted graph revision.
 	CurrentRevision() (string, error)
 
@@ -62,17 +72,19 @@ type ConfigStore interface {
 
 // ProviderRow represents a row in the config_store_providers table.
 type ProviderRow struct {
-	Key        string
-	BaseURL    string
-	APIKey     string
-	Version    string
-	Protocol   string
-	Enabled    bool
-	UserAgent  string
-	WebSearch  string // JSON-serialized config.WebSearchFileConfig
-	Extensions string // JSON-serialized map[string]config.ExtensionFileConfig
-	CreatedAt  string
-	UpdatedAt  string
+	Key           string
+	BaseURL       string
+	APIKey        string
+	Version       string
+	Protocol      string
+	Enabled       bool
+	UserAgent     string
+	WebSearch     string // JSON-serialized config.WebSearchFileConfig
+	Extensions    string // JSON-serialized map[string]config.ExtensionFileConfig
+	Managed       bool
+	AllowedOffers string // JSON-serialized []string
+	CreatedAt     string
+	UpdatedAt     string
 }
 
 // OfferRow represents a row in the config_store_offers table.
@@ -87,6 +99,7 @@ type OfferRow struct {
 	CacheWrite   float64
 	CacheRead    float64
 	Overrides    string // JSON-serialized *config.ModelDefFileConfig
+	Enabled      bool
 }
 
 // ModelRow represents a row in the config_store_models table.
@@ -97,9 +110,12 @@ type ModelRow struct {
 	UpdatedAt string
 }
 
-// RouteRow represents a row in the config_store_routes table.
+// RouteRow represents a row in the config_store_routes table. Kind is "legacy"
+// for a single-target route and "wrapper" for ordered membership; ModelSlug is
+// empty for a wrapper.
 type RouteRow struct {
 	Alias           string
+	Kind            string
 	ModelSlug       string
 	ProviderKey     string
 	DisplayName     string
@@ -109,6 +125,14 @@ type RouteRow struct {
 	WebSearch       string // JSON-serialized config.WebSearchFileConfig
 	CreatedAt       string
 	UpdatedAt       string
+}
+
+// RouteMemberRow represents a row in the config_store_route_members table.
+type RouteMemberRow struct {
+	RouteAlias  string
+	Ordinal     int
+	ProviderKey string
+	ModelSlug   string
 }
 
 // SettingRow represents a row in the config_store_settings table.

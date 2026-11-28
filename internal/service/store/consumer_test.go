@@ -143,7 +143,7 @@ func TestConsumerBasics(t *testing.T) {
 	}
 
 	tables := c.Tables()
-	expected := []string{"providers", "offers", "models", "routes", "settings", "key_rotation", "changes", "schema_migrations"}
+	expected := []string{"providers", "offers", "models", "routes", "route_members", "settings", "key_rotation", "changes", "schema_migrations"}
 	if len(tables) != len(expected) {
 		t.Fatalf("Tables() returned %d tables, want %d", len(tables), len(expected))
 	}

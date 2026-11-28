@@ -457,8 +457,15 @@ func (s *Server) handleModels(writer http.ResponseWriter, request *http.Request)
 	}
 	seen := make(map[string]bool, len(models))
 	aliasEntries := make([]map[string]any, 0)
+	wrapperEntries := make([]map[string]any, 0)
 	for _, m := range models {
 		if _, isAlias := m["model"]; isAlias {
+			if m[catalogWrapperKey] == true {
+				// A wrapper is a public model ID of its own: it is never
+				// deduplicated against the members it may route to.
+				wrapperEntries = append(wrapperEntries, m)
+				continue
+			}
 			aliasEntries = append(aliasEntries, m)
 			continue
 		}
@@ -476,6 +483,18 @@ func (s *Server) handleModels(writer http.ResponseWriter, request *http.Request)
 		seen[key] = true
 		appendData(m)
 	}
+	sort.Slice(wrapperEntries, func(i, j int) bool {
+		return wrapperEntries[i]["slug"].(string) < wrapperEntries[j]["slug"].(string)
+	})
+	for _, m := range wrapperEntries {
+		appendData(m)
+	}
+
+	// Strip the internal wrapper marker before answering.
+	for _, m := range models {
+		delete(m, catalogWrapperKey)
+	}
+
 	resp := struct {
 		Object string           `json:"object"`
 		Data   []map[string]any `json:"data"`
@@ -488,6 +507,10 @@ func (s *Server) handleModels(writer http.ResponseWriter, request *http.Request)
 	writer.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(writer).Encode(resp)
 }
+
+// catalogWrapperKey marks a catalog entry that is an ordered wrapper. It is
+// internal to the response builder and removed before the response is written.
+const catalogWrapperKey = "__wrapper"
 
 func (s *Server) listModels() []map[string]any {
 	var models []map[string]any
@@ -503,6 +526,11 @@ func (s *Server) listModels() []map[string]any {
 
 	for key, def := range providerDefs {
 		for modelName := range def.Models {
+			// Disabled offers and offers outside a managed allowlist are not
+			// catalog identity: they are unavailable, so they are not listed.
+			if catalogOfferAvailability(def, modelName) != config.OfferAvailable {
+				continue
+			}
 			models = append(models, map[string]any{
 				"slug":     key + "/" + modelName,
 				"name":     modelName,
@@ -520,14 +548,61 @@ func (s *Server) listModels() []map[string]any {
 			// which would cause duplicates when multiple routes point to the same model.
 			displayName = slugDisplayName(alias)
 		}
-		models = append(models, map[string]any{
+		entry := map[string]any{
 			"slug":     alias,
 			"name":     displayName,
 			"provider": route.Provider,
 			"model":    route.Model,
-		})
+		}
+		if route.IsWrapper() {
+			if !wrapperHasAvailableMember(route, providerDefs) {
+				// Suppress a wrapper with zero enabled members: it has no
+				// offer it could serve right now.
+				continue
+			}
+			entry[catalogWrapperKey] = true
+		}
+		models = append(models, entry)
 	}
 	return models
+}
+
+// catalogOfferAvailability classifies one provider model entry for the catalog.
+// Providers without an offer catalog, or entries that do not map to an offer,
+// keep the legacy passthrough unless the provider is managed (then only
+// verified offers may be advertised).
+func catalogOfferAvailability(def config.ProviderDef, upstreamName string) config.OfferAvailability {
+	if len(def.Offers) == 0 {
+		return config.OfferAvailable
+	}
+	for _, offer := range def.Offers {
+		name := offer.UpstreamName
+		if name == "" {
+			name = offer.Model
+		}
+		if name == upstreamName {
+			return def.OfferAvailability(offer.Model)
+		}
+	}
+	if def.Managed {
+		return config.OfferUnknown
+	}
+	return config.OfferAvailable
+}
+
+// wrapperHasAvailableMember reports whether any member of the wrapper can serve
+// new requests. A member whose provider or offer is gone is skipped silently.
+func wrapperHasAvailableMember(route config.RouteEntry, providerDefs map[string]config.ProviderDef) bool {
+	for _, member := range route.Members {
+		def, ok := providerDefs[member.Provider]
+		if !ok {
+			continue
+		}
+		if def.OfferAvailability(member.Model) == config.OfferAvailable {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) currentConfig() config.ServerConfig {

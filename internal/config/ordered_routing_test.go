@@ -1,0 +1,380 @@
+package config_test
+
+import (
+	"strings"
+	"testing"
+
+	"providerbridge/internal/config"
+)
+
+const orderedRoutingLegacyYAML = `
+mode: Transform
+models:
+  fast:
+    context_window: 128000
+    max_output_tokens: 16000
+    input_modalities: ["text", "image"]
+  balanced:
+    context_window: 200000
+    max_output_tokens: 64000
+    input_modalities: ["text"]
+providers:
+  agent-a:
+    base_url: https://agent-a.example.test
+    api_key: sk-agent-a
+    offers:
+      - model: fast
+        priority: 1
+  hosted:
+    base_url: https://hosted.example.test
+    api_key: sk-hosted
+    offers:
+      - model: balanced
+        priority: 2
+routes:
+  legacy-single:
+    model: fast
+    provider: agent-a
+  legacy-shorthand: agent-a/fast
+`
+
+// TestLegacyRoutingConfigStaysLegacy proves the ordered-routing fields are
+// additions only: a config without them resolves to the exact legacy shape,
+// with no membership lists, no managed providers and no disabled offers.
+func TestLegacyRoutingConfigStaysLegacy(t *testing.T) {
+	cfg, err := config.LoadFromYAML([]byte(orderedRoutingLegacyYAML))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+
+	for alias, route := range cfg.Routes {
+		if route.IsWrapper() {
+			t.Fatalf("routes.%s.IsWrapper() = true, want legacy single-target", alias)
+		}
+		if route.Members != nil {
+			t.Fatalf("routes.%s.Members = %v, want nil", alias, route.Members)
+		}
+	}
+	for key, def := range cfg.ProviderDefs {
+		if def.Managed {
+			t.Fatalf("providers.%s.Managed = true, want unmanaged", key)
+		}
+		if def.AllowedOffers != nil {
+			t.Fatalf("providers.%s.AllowedOffers = %v, want nil", key, def.AllowedOffers)
+		}
+		for _, offer := range def.Offers {
+			if offer.Disabled {
+				t.Fatalf("providers.%s offers %q disabled, want enabled by default", key, offer.Model)
+			}
+			if got := def.OfferAvailability(offer.Model); got != config.OfferAvailable {
+				t.Fatalf("providers.%s offer %q availability = %q, want available", key, offer.Model, got)
+			}
+		}
+	}
+}
+
+// TestOrderedWrapperParsesMembersInSavedOrder covers the primary new surface:
+// an ordered wrapper over concrete provider/model pairs.
+func TestOrderedWrapperParsesMembersInSavedOrder(t *testing.T) {
+	cfg, err := config.LoadFromYAML([]byte(orderedRoutingLegacyYAML + `
+  coding:
+    display_name: Coding
+    members:
+      - provider: hosted
+        model: balanced
+      - provider: agent-a
+        model: fast
+`))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+
+	route, ok := cfg.Routes["coding"]
+	if !ok {
+		t.Fatal("routes.coding missing")
+	}
+	if !route.IsWrapper() {
+		t.Fatal("routes.coding.IsWrapper() = false, want true")
+	}
+	want := []config.RouteMember{
+		{Provider: "hosted", Model: "balanced"},
+		{Provider: "agent-a", Model: "fast"},
+	}
+	if len(route.Members) != len(want) {
+		t.Fatalf("len(routes.coding.Members) = %d, want %d", len(route.Members), len(want))
+	}
+	for i := range want {
+		if route.Members[i] != want[i] {
+			t.Fatalf("routes.coding.Members[%d] = %v, want %v (saved order)", i, route.Members[i], want[i])
+		}
+	}
+	if route.DisplayName != "Coding" {
+		t.Fatalf("routes.coding.DisplayName = %q, want Coding", route.DisplayName)
+	}
+	// Advertised limits are the smallest across enabled members.
+	if route.ContextWindow != 128000 {
+		t.Fatalf("routes.coding.ContextWindow = %d, want 128000 (min of members)", route.ContextWindow)
+	}
+	if route.MaxOutputTokens != 16000 {
+		t.Fatalf("routes.coding.MaxOutputTokens = %d, want 16000 (min of members)", route.MaxOutputTokens)
+	}
+	// Advertised modalities are the intersection across enabled members.
+	if len(route.InputModalities) != 1 || route.InputModalities[0] != "text" {
+		t.Fatalf("routes.coding.InputModalities = %v, want [text]", route.InputModalities)
+	}
+}
+
+func TestOrderedWrapperRejectsInvalidMembership(t *testing.T) {
+	cases := []struct {
+		name    string
+		snippet string
+		wantErr string
+	}{
+		{
+			name:    "empty membership",
+			snippet: "  broken:\n    members: []\n",
+			wantErr: "at least one provider/model pair",
+		},
+		{
+			name:    "dangling provider",
+			snippet: "  broken:\n    members:\n      - provider: ghost\n        model: fast\n",
+			wantErr: "unknown provider",
+		},
+		{
+			name:    "dangling offer",
+			snippet: "  broken:\n    members:\n      - provider: agent-a\n        model: balanced\n",
+			wantErr: "does not offer model",
+		},
+		{
+			name:    "duplicate member",
+			snippet: "  broken:\n    members:\n      - provider: agent-a\n        model: fast\n      - provider: agent-a\n        model: fast\n",
+			wantErr: "duplicate member",
+		},
+		{
+			name:    "nested wrapper",
+			snippet: "  broken:\n    members:\n      - provider: legacy-single\n        model: fast\n",
+			wantErr: "wrappers cannot nest",
+		},
+		{
+			name:    "mixed with single target",
+			snippet: "  broken:\n    model: fast\n    members:\n      - provider: agent-a\n        model: fast\n",
+			wantErr: "cannot be combined with model, provider or to",
+		},
+		{
+			name:    "collides with slash slug",
+			snippet: "  agent-a/fast:\n    members:\n      - provider: agent-a\n        model: fast\n",
+			wantErr: "collides with directly addressable model",
+		},
+		{
+			name:    "collides with paren slug",
+			snippet: "  fast(agent-a):\n    members:\n      - provider: agent-a\n        model: fast\n",
+			wantErr: "collides with directly addressable model",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.LoadFromYAML([]byte(orderedRoutingLegacyYAML + tc.snippet))
+			if err == nil {
+				t.Fatalf("LoadFromYAML() error = nil, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadFromYAML() error = %q, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestManagedProviderAllowlistDistinguishesAbsentFromEmpty covers the
+// absent-vs-empty allowlist rule: unmanaged providers serve every offer, a
+// managed provider with no allowlist serves none, and a listed offer is served.
+func TestManagedProviderAllowlistDistinguishesAbsentFromEmpty(t *testing.T) {
+	base := `
+mode: Transform
+models:
+  fast: {}
+  balanced: {}
+providers:
+  hosted:
+    base_url: https://hosted.example.test
+    api_key: sk-hosted
+    offers:
+      - model: fast
+      - model: balanced
+routes:
+  single:
+    model: fast
+    provider: hosted
+`
+	unmanaged, err := config.LoadFromYAML([]byte(base))
+	if err != nil {
+		t.Fatalf("LoadFromYAML(unmanaged) error = %v", err)
+	}
+	if got := unmanaged.ProviderDefs["hosted"].OfferAvailability("balanced"); got != config.OfferAvailable {
+		t.Fatalf("unmanaged availability = %q, want available", got)
+	}
+
+	managedEmpty, err := config.LoadFromYAML([]byte(strings.Replace(base, "    offers:\n", "    managed: true\n    offers:\n", 1)))
+	if err != nil {
+		t.Fatalf("LoadFromYAML(managed empty) error = %v", err)
+	}
+	if !managedEmpty.ProviderDefs["hosted"].Managed {
+		t.Fatal("providers.hosted.Managed = false, want true")
+	}
+	if got := managedEmpty.ProviderDefs["hosted"].OfferAvailability("balanced"); got != config.OfferNotAllowed {
+		t.Fatalf("managed empty availability = %q, want not_allowed", got)
+	}
+
+	managed, err := config.LoadFromYAML([]byte(strings.Replace(base,
+		"    offers:\n",
+		"    managed: true\n    allowed_offers:\n      - fast\n    offers:\n", 1)))
+	if err != nil {
+		t.Fatalf("LoadFromYAML(managed allowlist) error = %v", err)
+	}
+	if got := managed.ProviderDefs["hosted"].OfferAvailability("fast"); got != config.OfferAvailable {
+		t.Fatalf("allowlisted availability = %q, want available", got)
+	}
+	if got := managed.ProviderDefs["hosted"].OfferAvailability("balanced"); got != config.OfferNotAllowed {
+		t.Fatalf("non-allowlisted availability = %q, want not_allowed", got)
+	}
+	if got := managed.ProviderDefs["hosted"].OfferAvailability("missing"); got != config.OfferUnknown {
+		t.Fatalf("unknown availability = %q, want unknown", got)
+	}
+}
+
+func TestDisabledOfferIsUnavailableButStillListed(t *testing.T) {
+	cfg, err := config.LoadFromYAML([]byte(`
+mode: Transform
+models:
+  fast: {}
+providers:
+  hosted:
+    base_url: https://hosted.example.test
+    api_key: sk-hosted
+    offers:
+      - model: fast
+        enabled: false
+routes:
+  single:
+    model: fast
+    provider: hosted
+`))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+	def := cfg.ProviderDefs["hosted"]
+	offer, ok := def.Offer("fast")
+	if !ok {
+		t.Fatal("disabled offer disappeared from the catalog")
+	}
+	if !offer.Disabled {
+		t.Fatal("offer.Disabled = false, want true")
+	}
+	if got := def.OfferAvailability("fast"); got != config.OfferDisabled {
+		t.Fatalf("availability = %q, want disabled", got)
+	}
+}
+
+// TestOrderedRoutingFileConfigRoundTrip keeps the YAML seed/mirror
+// round-trippable: members keep their order, managed providers keep their
+// allowlist and disabled offers stay disabled.
+func TestOrderedRoutingFileConfigRoundTrip(t *testing.T) {
+	cfg, err := config.LoadFromYAML([]byte(orderedRoutingLegacyYAML + `
+  coding:
+    members:
+      - provider: hosted
+        model: balanced
+      - provider: agent-a
+        model: fast
+`))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+	agentA := cfg.ProviderDefs["agent-a"]
+	agentA.Managed = true
+	agentA.AllowedOffers = []string{"fast"}
+	cfg.ProviderDefs["agent-a"] = agentA
+	hosted := cfg.ProviderDefs["hosted"]
+	hosted.Offers = append([]config.OfferEntry{}, hosted.Offers...)
+	hosted.Offers[0].Disabled = true
+	cfg.ProviderDefs["hosted"] = hosted
+
+	fc := cfg.ToFileConfig()
+	raw, err := fc.MarshalYAML()
+	if err != nil {
+		t.Fatalf("MarshalYAML() error = %v", err)
+	}
+
+	reloaded, err := config.LoadFromYAML(raw)
+	if err != nil {
+		t.Fatalf("LoadFromYAML(round trip) error = %v\n---\n%s", err, raw)
+	}
+
+	route := reloaded.Routes["coding"]
+	if !route.IsWrapper() || len(route.Members) != 2 {
+		t.Fatalf("round-tripped members = %v, want two ordered members\n---\n%s", route.Members, raw)
+	}
+	if route.Members[0] != (config.RouteMember{Provider: "hosted", Model: "balanced"}) ||
+		route.Members[1] != (config.RouteMember{Provider: "agent-a", Model: "fast"}) {
+		t.Fatalf("round-tripped member order = %v\n---\n%s", route.Members, raw)
+	}
+	if !reloaded.ProviderDefs["agent-a"].Managed {
+		t.Fatal("round-tripped provider lost managed flag")
+	}
+	if got := reloaded.ProviderDefs["agent-a"].AllowedOffers; len(got) != 1 || got[0] != "fast" {
+		t.Fatalf("round-tripped allowlist = %v, want [fast]\n---\n%s", got, raw)
+	}
+	if !reloaded.ProviderDefs["hosted"].Offers[0].Disabled {
+		t.Fatalf("round-tripped offer lost disabled flag\n---\n%s", raw)
+	}
+	if reloaded.Routes["legacy-single"].IsWrapper() {
+		t.Fatal("legacy route became a wrapper after round trip")
+	}
+}
+
+// TestOrderedWrapperAdvertisesFirstAvailableMemberPricing keeps the advertised
+// wrapper price and pair on the first member that can serve, so a disabled
+// first member never defines what the catalog promises.
+func TestOrderedWrapperAdvertisesFirstAvailableMemberPricing(t *testing.T) {
+	cfg, err := config.LoadFromYAML([]byte(`
+mode: Transform
+models:
+  fast:
+    context_window: 128000
+  balanced:
+    context_window: 200000
+providers:
+  hosted:
+    base_url: https://hosted.example.test
+    api_key: sk-hosted
+    offers:
+      - model: balanced
+        enabled: false
+        pricing:
+          input_price: 99.0
+  agent-a:
+    base_url: https://agent-a.example.test
+    api_key: sk-agent-a
+    offers:
+      - model: fast
+        pricing:
+          input_price: 1.0
+routes:
+  coding:
+    members:
+      - provider: hosted
+        model: balanced
+      - provider: agent-a
+        model: fast
+`))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+	route := cfg.Routes["coding"]
+	if route.InputPrice != 1.0 {
+		t.Fatalf("advertised input price = %v, want the first available member's 1.0", route.InputPrice)
+	}
+	// The unqualified single-target pair still names the first saved member.
+	if route.Provider != "hosted" || route.Model != "balanced" {
+		t.Fatalf("legacy pair = %s/%s, want hosted/balanced (first saved member)", route.Provider, route.Model)
+	}
+}

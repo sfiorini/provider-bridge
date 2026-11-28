@@ -150,7 +150,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	if err := app.RunServer(ctx, cfg, stderr); err != nil {
+	if err := app.RunServerWithOptions(ctx, cfg, stderr, app.ServerOptions{ConfigPath: resolvedConfigPath}); err != nil {
 		writeStartupError(stderr, "server run failed", resolvedConfigPath, err,
 			"Check whether the listen address is in use and that the upstream provider config is usable.")
 		return exitRuntimeErr

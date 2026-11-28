@@ -27,6 +27,8 @@ func BuildProviderDefsFromConfig(cfg config.ProviderConfig) map[string]ProviderC
 			ModelNames:       modelNames,
 			Models:           models,
 			Offers:           def.Offers,
+			Managed:          def.Managed,
+			AllowedOffers:    append([]string(nil), def.AllowedOffers...),
 		}
 	}
 	return defs
@@ -36,10 +38,14 @@ func BuildProviderDefsFromConfig(cfg config.ProviderConfig) map[string]ProviderC
 func BuildModelRoutesFromConfig(cfg config.ProviderConfig) map[string]ModelRoute {
 	routes := make(map[string]ModelRoute, len(cfg.Routes))
 	for alias, route := range cfg.Routes {
-		routes[alias] = ModelRoute{
+		modelRoute := ModelRoute{
 			Provider: route.Provider,
 			Name:     route.Model,
 		}
+		if route.Members != nil {
+			modelRoute.Members = append([]config.RouteMember(nil), route.Members...)
+		}
+		routes[alias] = modelRoute
 	}
 	return routes
 }

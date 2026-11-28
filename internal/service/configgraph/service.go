@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"providerbridge/internal/config"
 	runtimepkg "providerbridge/internal/service/runtime"
+	storepkg "providerbridge/internal/service/store"
 )
 
 type Store interface {
 	LoadAll() (*config.Config, error)
 	SaveConfig(context.Context, *config.Config) (string, error)
+	// SaveConfigIfRevision is the compare-and-swap write used by every graph
+	// edit: it only commits when the persisted revision still matches.
+	SaveConfigIfRevision(context.Context, *config.Config, string) (string, error)
 	CurrentRevision() (string, error)
 }
 
@@ -22,11 +27,26 @@ type Runtime interface {
 	Reload(config.Config) error
 }
 
+// PreparedRuntime is implemented by a runtime that can build the next immutable
+// snapshot before the write transaction and publish it after the durable commit.
+// The graph service uses it so a committed revision is always accompanied by
+// the exact snapshot that was validated for it, with no rebuild in between.
+type PreparedRuntime interface {
+	Runtime
+	Prepare(config.Config) (*runtimepkg.ConfigSnapshot, error)
+	Publish(*runtimepkg.ConfigSnapshot)
+}
+
 type Service struct {
 	store          Store
 	runtime        Runtime
 	logger         *slog.Logger
 	extensionSpecs []config.ExtensionConfigSpec
+
+	// writeMu serializes "validate -> prepare -> commit -> publish" so two
+	// editors cannot interleave a stale snapshot with a newer revision. The
+	// store's revision CAS remains the authority across processes.
+	writeMu sync.Mutex
 }
 
 func NewService(store Store, rt Runtime, logger *slog.Logger) *Service {
@@ -60,6 +80,9 @@ func (s *Service) Graph(context.Context) (Graph, error) {
 }
 
 func (s *Service) Patch(ctx context.Context, req PatchRequest) (PatchResponse, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	revision, err := s.store.CurrentRevision()
 	if err != nil {
 		return PatchResponse{}, fmt.Errorf("config graph revision: %w", err)
@@ -129,6 +152,9 @@ func (s *Service) Validate(ctx context.Context, req PatchRequest) (PatchResponse
 }
 
 func (s *Service) CreateResource(ctx context.Context, kind ResourceKind, id string, value map[string]any) (PatchResponse, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	revision, err := s.store.CurrentRevision()
 	if err != nil {
 		return PatchResponse{}, fmt.Errorf("config graph revision: %w", err)
@@ -145,6 +171,9 @@ func (s *Service) CreateResource(ctx context.Context, kind ResourceKind, id stri
 }
 
 func (s *Service) DeleteResource(ctx context.Context, kind ResourceKind, id string, baseRevision string) (PatchResponse, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	revision, err := s.store.CurrentRevision()
 	if err != nil {
 		return PatchResponse{}, fmt.Errorf("config graph revision: %w", err)
@@ -179,34 +208,51 @@ func (s *Service) acceptCandidate(ctx context.Context, fc config.FileConfig, rev
 	if len(errs) > 0 {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: errs}, nil
 	}
-	if err := s.runtime.ValidateCandidate(candidate); err != nil {
-		result := ResultDraftRejected
-		if hasCriticalRuntimeImpact(ops) {
-			result = ResultRuntimeRejected
+
+	// Prepare the whole immutable runtime snapshot before the write
+	// transaction opens, so nothing between commit and publication can fail.
+	var prepared *runtimepkg.ConfigSnapshot
+	preparedRuntime, canPrepare := s.runtime.(PreparedRuntime)
+	if canPrepare {
+		snapshot, err := preparedRuntime.Prepare(candidate)
+		if err != nil {
+			return runtimeRejection(ops, revision, err), nil
 		}
-		return PatchResponse{
-			Result:   result,
-			Revision: revision,
-			Errors: []FieldError{
-				runtimeFieldError(ops, "runtimeCandidateRejected", err),
-			},
-		}, nil
+		prepared = snapshot
+	} else if err := s.runtime.ValidateCandidate(candidate); err != nil {
+		return runtimeRejection(ops, revision, err), nil
 	}
+
 	if !commit {
 		graph := BuildGraph(candidate, revision)
 		return PatchResponse{Result: ResultCommitted, Revision: revision, Graph: &graph}, nil
 	}
 
-	nextRevision, err := s.store.SaveConfig(ctx, &candidate)
+	nextRevision, err := s.store.SaveConfigIfRevision(ctx, &candidate, revision)
 	if err != nil {
+		if errors.Is(err, storepkg.ErrRevisionConflict) {
+			return PatchResponse{
+				Result:   ResultRevisionConflict,
+				Revision: revision,
+				Errors: []FieldError{{
+					Code:    "revisionConflict",
+					Message: fmt.Sprintf("base revision %q was superseded before this change committed", revision),
+				}},
+			}, nil
+		}
 		return PatchResponse{}, fmt.Errorf("save config graph: %w", err)
 	}
+
 	if requiresRestart(ops) {
+		// Restart-bound changes are committed but deliberately not published:
+		// the running process keeps its current snapshot (a new address or auth
+		// token cannot take effect without a restart) and the response says so.
 		graph := BuildGraph(candidate, nextRevision)
 		return PatchResponse{Result: ResultRestartRequired, Revision: nextRevision, Graph: &graph}, nil
 	}
-	if err := s.runtime.Reload(candidate); err != nil {
-		s.logger.Error("config graph runtime reload failed after committed save", "revision", nextRevision, "error", err)
+
+	if err := s.publish(prepared, candidate); err != nil {
+		s.logger.Error("config graph runtime publish failed after committed save", "revision", nextRevision, "error", err)
 		return PatchResponse{
 			Result:   ResultRuntimeRejected,
 			Revision: nextRevision,
@@ -218,6 +264,32 @@ func (s *Service) acceptCandidate(ctx context.Context, fc config.FileConfig, rev
 	}
 	graph := BuildGraph(candidate, nextRevision)
 	return PatchResponse{Result: ResultCommitted, Revision: nextRevision, Graph: &graph}, nil
+}
+
+// publish installs the snapshot that was prepared for this revision. A runtime
+// without Prepare/Publish support falls back to the reload path.
+func (s *Service) publish(prepared *runtimepkg.ConfigSnapshot, candidate config.Config) error {
+	if prepared != nil {
+		if preparedRuntime, ok := s.runtime.(PreparedRuntime); ok {
+			preparedRuntime.Publish(prepared)
+			return nil
+		}
+	}
+	return s.runtime.Reload(candidate)
+}
+
+func runtimeRejection(ops []PatchOp, revision string, err error) PatchResponse {
+	result := ResultDraftRejected
+	if hasCriticalRuntimeImpact(ops) {
+		result = ResultRuntimeRejected
+	}
+	return PatchResponse{
+		Result:   result,
+		Revision: revision,
+		Errors: []FieldError{
+			runtimeFieldError(ops, "runtimeCandidateRejected", err),
+		},
+	}
 }
 
 func (s *Service) runtimeConfigFromFileConfig(fc config.FileConfig, ops []PatchOp) (config.Config, []FieldError) {

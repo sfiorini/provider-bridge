@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"providerbridge/internal/config"
 
@@ -15,11 +17,20 @@ type ConfigStoreConsumer struct {
 	extensionSpecs      []config.ExtensionConfigSpec
 	logger              *slog.Logger
 	configStore         ConfigStore
+	// mirrorPath, when set, is the YAML seed/mirror this deployment was
+	// started with. Committed graph revisions are mirrored to it.
+	mirrorPath string
 }
 
 // NewConfigStoreConsumer creates a new ConfigStoreConsumer.
 func NewConfigStoreConsumer(logger *slog.Logger) *ConfigStoreConsumer {
 	return &ConfigStoreConsumer{logger: logger}
+}
+
+// SetMirrorPath records the YAML config file that committed graph revisions
+// should be mirrored to. It must be called before Init/BindStore.
+func (c *ConfigStoreConsumer) SetMirrorPath(path string) {
+	c.mirrorPath = path
 }
 
 // SetExtensionSpecs provides extension config specs for config validation.
@@ -45,6 +56,8 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
     user_agent   TEXT DEFAULT '',
     web_search   TEXT,
     extensions   TEXT,
+    managed      INTEGER NOT NULL DEFAULT 0,
+    allowed_offers TEXT,
     created_at   TEXT,
     updated_at   TEXT
 )`,
@@ -62,6 +75,7 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
     cache_write   REAL DEFAULT 0,
     cache_read    REAL DEFAULT 0,
     overrides     TEXT,
+    enabled       INTEGER NOT NULL DEFAULT 1,
     UNIQUE(provider_key, model_slug),
     FOREIGN KEY (provider_key) REFERENCES config_store_providers(key) ON DELETE CASCADE
 )`,
@@ -79,7 +93,8 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
 			Name: "routes",
 			Schema: `CREATE TABLE IF NOT EXISTS {{table}} (
     alias             TEXT PRIMARY KEY,
-    model_slug        TEXT NOT NULL,
+    kind              TEXT NOT NULL DEFAULT 'legacy',
+    model_slug        TEXT,
     provider_key      TEXT DEFAULT '',
     display_name      TEXT DEFAULT '',
     context_window    INTEGER DEFAULT 0,
@@ -88,6 +103,19 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
     web_search        TEXT,
     created_at        TEXT,
     updated_at        TEXT
+)`,
+		},
+		{
+			Name: "route_members",
+			Schema: `CREATE TABLE IF NOT EXISTS {{table}} (
+    route_alias  TEXT NOT NULL,
+    ordinal      INTEGER NOT NULL,
+    provider_key TEXT NOT NULL,
+    model_slug   TEXT NOT NULL,
+    PRIMARY KEY (route_alias, ordinal),
+    UNIQUE (route_alias, provider_key, model_slug),
+    FOREIGN KEY (route_alias) REFERENCES config_store_routes(alias) ON DELETE CASCADE,
+    FOREIGN KEY (provider_key, model_slug) REFERENCES config_store_offers(provider_key, model_slug) ON DELETE RESTRICT
 )`,
 		},
 		{
@@ -134,8 +162,15 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
 
 // BindStore is called by the db.Registry after tables are created.
 func (c *ConfigStoreConsumer) BindStore(s db.Store) error {
+	if err := Migrate(context.Background(), s, c.logger); err != nil {
+		return fmt.Errorf("migrate config_store schema: %w", err)
+	}
 	c.store = s
-	c.configStore = NewSQLiteStore(s, c.logger, c.extensionSpecs...)
+	sqliteStore := NewSQLiteStore(s, c.logger, c.extensionSpecs...)
+	if c.mirrorPath != "" {
+		sqliteStore.SetMirrorPath(c.mirrorPath)
+	}
+	c.configStore = sqliteStore
 	if c.logger != nil {
 		c.logger.Info("config_store persistence enabled")
 	}

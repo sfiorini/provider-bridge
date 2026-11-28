@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Ordered model routing (config graph, storage and resolution): a route may now
+  carry an ordered `members` list of concrete `provider`/`model` pairs, which
+  resolves to those offers in administrator-saved order. Providers gain an
+  opt-in `managed` offer allowlist (`allowed_offers`) and offers gain `enabled`,
+  so an offer can be disabled or withheld from direct references without being
+  deleted. Disabled or withheld offers are never redirected to a default:
+  wrappers skip them in place, and direct references (`provider/model`,
+  `model(provider)`, legacy aliases, dynamic catalog lookup, `/v1/models`) reject
+  them. Legacy configs are unchanged: absent membership means single-target
+  resolution, unmanaged providers keep every listed offer addressable, and
+  absent `enabled` means enabled.
+- Config-store schema migrations: a startup runner recognizes the original
+  unversioned schema as version 1 and upgrades it to version 2 (ordered route
+  membership, offer allowlists, route kind, nullable legacy route target, offer
+  enablement), refusing a database written by a newer binary. Existing rows keep
+  their values — legacy routes become `kind=legacy`, existing providers become
+  unmanaged and existing offers stay enabled.
+- Config graph edits now commit with a revision compare-and-swap (`SaveConfigIfRevision`)
+  and publish the runtime snapshot that was prepared and validated *before* the
+  write transaction, under one writer lock. A concurrent edit that lost the race
+  reports `revisionConflict` instead of overwriting the winner.
+- Config graph mutations mirror the committed revision back to the YAML config
+  file (`app.ServerOptions.ConfigPath`, wired from `-config`) using an atomic
+  temp-write-and-rename. The mirror is only written for committed graph edits
+  (never for the initial seed, so seed comments survive), and a mirror failure is
+  logged while the database stays authoritative.
+
 ## [0.2.5] - 2026-11-08
 
 ### Fixed

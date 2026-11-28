@@ -322,6 +322,11 @@ type fakeStore struct {
 	nextRevision string
 	saveCalls    int
 	loadCalls    int
+	// saveErr, when set, is returned by the compare-and-swap save, letting a
+	// test simulate a concurrent writer winning the race.
+	saveErr error
+	// lastExpectedRevision records the CAS precondition of the last save.
+	lastExpectedRevision string
 }
 
 func (s *fakeStore) LoadAll() (*config.Config, error) {
@@ -339,6 +344,15 @@ func (s *fakeStore) SaveConfig(_ context.Context, cfg *config.Config) (string, e
 		s.revision = s.revision + "-next"
 	}
 	return s.revision, nil
+}
+
+func (s *fakeStore) SaveConfigIfRevision(_ context.Context, cfg *config.Config, expected string) (string, error) {
+	s.lastExpectedRevision = expected
+	if s.saveErr != nil {
+		s.saveCalls++
+		return "", s.saveErr
+	}
+	return s.SaveConfig(context.Background(), cfg)
 }
 
 func (s *fakeStore) CurrentRevision() (string, error) {

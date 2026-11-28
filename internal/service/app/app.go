@@ -44,11 +44,25 @@ func WelcomeMessage() string {
 	return "Welcome to " + Name + "!"
 }
 
+// ServerOptions carries deployment metadata that is not part of the config file.
+type ServerOptions struct {
+	// ConfigPath is the YAML config file this process was started with. When
+	// set, every committed config-graph revision is mirrored back to it so the
+	// file stays a usable seed and a rollback artifact. The database remains
+	// authoritative; a mirror write failure is logged, never fatal.
+	ConfigPath string
+}
+
 func RunServer(ctx context.Context, cfg config.Config, errors io.Writer) error {
+	return RunServerWithOptions(ctx, cfg, errors, ServerOptions{})
+}
+
+// RunServerWithOptions is RunServer plus deployment metadata.
+func RunServerWithOptions(ctx context.Context, cfg config.Config, errors io.Writer, opts ServerOptions) error {
 	switch cfg.Mode {
 	case config.ModeTransform:
 		slog.Info("starting server", "mode", cfg.Mode, "addr", cfg.Addr)
-		return runTransform(ctx, cfg, errors)
+		return runTransform(ctx, cfg, errors, opts)
 	case config.ModeCaptureResponse:
 		slog.Info("starting server", "mode", cfg.Mode, "addr", cfg.Addr)
 		return runCaptureResponse(ctx, cfg, errors)
@@ -60,7 +74,7 @@ func RunServer(ctx context.Context, cfg config.Config, errors io.Writer) error {
 	}
 }
 
-func runTransform(ctx context.Context, cfg config.Config, errors io.Writer) error {
+func runTransform(ctx context.Context, cfg config.Config, errors io.Writer, opts ServerOptions) error {
 	var rt *runtime.Runtime
 
 	// Construct domain configs from global config.
@@ -169,6 +183,7 @@ func runTransform(ctx context.Context, cfg config.Config, errors io.Writer) erro
 	// Register the config_store consumer for configuration persistence.
 	configStoreConsumer := store.NewConfigStoreConsumer(logger.L())
 	configStoreConsumer.SetExtensionSpecs(BuiltinExtensions().ConfigSpecs())
+	configStoreConsumer.SetMirrorPath(opts.ConfigPath)
 	dbRegistry.RegisterConsumer(configStoreConsumer)
 	activePersistenceProvider := ResolvePersistenceActiveProvider(cfg.Persistence.ActiveProvider, providers)
 	if err := dbRegistry.Init(ctx, activePersistenceProvider); err != nil {
