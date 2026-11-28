@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"providerbridge/internal/config"
@@ -261,15 +262,52 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		return
 	}
 
+	// An import document is often a masked export: its secret fields hold the
+	// mask placeholders the management API emits ("/config/export" without
+	// include_secrets) rather than credentials. Resolve them against what the
+	// store already holds so a backup round trip can never persist a mask as a
+	// live secret.
+	persisted, err := r.store.LoadAll()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "load_error", fmt.Sprintf("failed to read the current config: %v", err))
+		return
+	}
+	effectiveTavily, effectiveFirecrawl, err := r.effectiveWebSearchSecrets(*persisted)
+	if err != nil {
+		respondStageError(w, err)
+		return
+	}
+
 	// Create pending changes from the parsed config so that POST /changes/apply can apply them.
 	var staged []store.ChangeRow
 
 	for key, def := range cfg.ProviderDefs {
+		apiKey := def.APIKey
+		if looksMaskedSecret(apiKey) {
+			// A masked credential only means "keep the stored secret", which
+			// requires a provider that already exists.
+			existing, exists := persisted.ProviderDefs[key]
+			if !exists {
+				respondError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("provider %q is new and its api_key is masked; import the real api_key to create it", key))
+				return
+			}
+			effectiveKey, keyErr := r.effectiveProviderAPIKey(existing, key)
+			if keyErr != nil {
+				respondStageError(w, keyErr)
+				return
+			}
+			if effectiveKey == "" {
+				respondError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("provider %q has a masked api_key and no stored credential to keep; import the real api_key", key))
+				return
+			}
+			apiKey = effectiveKey
+		}
+
 		afterJSON, _ := json.Marshal(map[string]any{
 			"managed":        def.Managed,
 			"allowed_offers": def.AllowedOffers,
 			"base_url":       def.BaseURL,
-			"api_key":        def.APIKey,
+			"api_key":        apiKey,
 			"version":        def.Version,
 			"protocol":       def.Protocol,
 			"user_agent":     def.UserAgent,
@@ -348,13 +386,22 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		})
 	}
 
-	// Stage web_search if set.
+	// Stage web_search if set. Masked search keys mean "unchanged", so they
+	// resolve to the value the pending changes will produce.
 	if cfg.WebSearchSupport != "" || cfg.TavilyAPIKey != "" || cfg.FirecrawlAPIKey != "" {
+		tavilyKey := cfg.TavilyAPIKey
+		if looksMaskedSecret(tavilyKey) {
+			tavilyKey = effectiveTavily
+		}
+		firecrawlKey := cfg.FirecrawlAPIKey
+		if looksMaskedSecret(firecrawlKey) {
+			firecrawlKey = effectiveFirecrawl
+		}
 		wsJSON, _ := json.Marshal(map[string]any{
 			"support":           string(cfg.WebSearchSupport),
 			"max_uses":          cfg.WebSearchMaxUses,
-			"tavily_api_key":    cfg.TavilyAPIKey,
-			"firecrawl_api_key": cfg.FirecrawlAPIKey,
+			"tavily_api_key":    tavilyKey,
+			"firecrawl_api_key": firecrawlKey,
 			"search_max_rounds": cfg.SearchMaxRounds,
 		})
 		staged = append(staged, store.ChangeRow{
@@ -456,6 +503,23 @@ func (r *Router) handlePostChangesDiscard(w http.ResponseWriter, req *http.Reque
 		"status":  "success",
 		"message": "changes discarded",
 	})
+}
+
+// looksMaskedSecret reports whether value is one of the placeholder shapes the
+// management API emits in place of a secret: the config graph's exact
+// "******" literal, the short-key "****" form, or maskAPIKey's partial
+// "abcd****wxyz" form. A client echoing a GET response or a masked export sends
+// one of these where a credential belongs, so it must never be stageable or
+// storable as a credential.
+func looksMaskedSecret(value string) bool {
+	switch value {
+	case maskedSecretLiteral, "****":
+		return true
+	}
+	if len(value) <= 8 || value[4:8] != "****" {
+		return false
+	}
+	return !strings.Contains(value[:4], "*") && !strings.Contains(value[8:], "*")
 }
 
 // persistedStageBase reads the revision first so a commit during or after
