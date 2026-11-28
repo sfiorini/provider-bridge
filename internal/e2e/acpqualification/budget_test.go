@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -27,9 +28,10 @@ const capPrompt = "Count upward until stopped"
 const continuationMarker = "hit the output token limit"
 
 // TestOpenCodeBudget is story 1B: it applies output caps to the same offer
-// under overlapping attempts, records the exact ceiling at the upstream
-// boundary on every generation, and exercises a tool result followed by
-// another generation, a natural stop, cancellation and a clean relaunch.
+// under provably overlapping attempts, records the exact ceiling, the emitted
+// text, the reported completion tokens and the finish reason of every turn
+// generation, and exercises a tool result followed by another generation, a
+// natural stop, cancellation, cleanup and a clean relaunch.
 //
 // Run with:
 //
@@ -40,91 +42,133 @@ func TestOpenCodeBudget(t *testing.T) {
 	p := loadProfile(t)
 	binary, artifactKey, _ := requireAgent(t, p)
 	offer := p.Offers[0]
+	cap := offer.OutputLimit
+	if cap == 0 {
+		cap = 8
+	}
 
-	// The same offer, the same prompt and the same provider are used for both
-	// attempts; only the configured output limit differs. Launch order is
-	// reversed on the second pass so the result cannot depend on ordering.
-	t.Run("concurrent-caps-same-offer", func(t *testing.T) {
+	// The same offer, prompt, provider and recorder serve both attempts; only
+	// the configured output ceiling differs. Launch order is reversed on the
+	// second pass so the result cannot depend on ordering.
+	t.Run("overlapping-caps-same-offer", func(t *testing.T) {
 		for _, order := range [][2]int{{8, 31}, {31, 8}} {
 			order := order
-			t.Run(fmt.Sprintf("order-%d-then-%d", order[0], order[1]), func(t *testing.T) {
+			t.Run(fmt.Sprintf("launch-%d-then-%d", order[0], order[1]), func(t *testing.T) {
 				t.Parallel()
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 				defer cancel()
 
-				a := newAttempt(t, ctx, p, binary, offer, order[0], []step{{Kind: stepTruncate, Tokens: order[0]}})
-				b := newAttempt(t, ctx, p, binary, offer, order[1], []step{{Kind: stepTruncate, Tokens: order[1]}})
+				// One recorder for both attempts: identical provider
+				// configuration, identical offer, identical credential. The
+				// configured ceiling is the only input that differs.
+				rec := newCapRecorder(t, []int{order[0], order[1]}, true)
+				envA, envB := newEnvDir(t), newEnvDir(t)
+				cfgA := capConfig(p, offer, rec.baseURL(), order[0])
+				cfgB := capConfig(p, offer, rec.baseURL(), order[1])
+				rec.setRedactor(newRedactor(qualificationKey, rec.baseURL(), envA, envB))
+				assertSameRecorderConfig(t, cfgA, cfgB)
 
+				// Launch order is fixed by the subtest name: attempt A is fully
+				// ready (process, session, applied model) before B starts.
+				a := startAttempt(t, ctx, p, binary, envA, rec, cfgA)
+				b := startAttempt(t, ctx, p, binary, envB, rec, cfgB)
+
+				// One barrier releases both prompts, and the recorder holds each
+				// attempt's first generation until both ceilings have arrived, so
+				// the attempts are overlapping by construction rather than by
+				// luck.
+				start := make(chan struct{})
 				var wg sync.WaitGroup
+				attempts := [2]*attempt{a, b}
 				results := make([]acp.PromptResponse, 2)
 				errs := make([]error, 2)
-				for i, att := range []*attempt{a, b} {
+				returned := make([]time.Time, 2)
+				for i := range attempts {
 					wg.Add(1)
-					go func(i int, att *attempt) {
+					go func(i int) {
 						defer wg.Done()
-						results[i], errs[i] = att.prompt(ctx, capPrompt)
-					}(i, att)
+						<-start
+						results[i], errs[i] = attempts[i].prompt(ctx, capPrompt)
+						returned[i] = time.Now()
+					}(i)
 				}
+				close(start)
 				wg.Wait()
 
-				for i, att := range []*attempt{a, b} {
+				for i, att := range attempts {
 					if errs[i] != nil {
 						t.Fatalf("attempt cap=%d failed: %v", att.cap, errs[i])
-					}
-					primary := att.rec.primary()
-					if len(primary) == 0 {
-						t.Fatalf("attempt cap=%d recorded no turn generation", att.cap)
-					}
-					for _, gen := range primary {
-						if gen.MaxCompletion == nil {
-							t.Fatalf("attempt cap=%d: a generation carried no max_completion_tokens (wire keys %v)", att.cap, gen.BodyKeys)
-						}
-						if *gen.MaxCompletion != att.cap {
-							t.Fatalf("attempt cap=%d: generation #%d carried max_completion_tokens=%d, want the exact ceiling %d",
-								att.cap, gen.Seq, *gen.MaxCompletion, att.cap)
-						}
-					}
-					// The first generation must be truncated at the ceiling and
-					// reported as max_tokens when it is the terminal step.
-					emitted := att.rec.emitted()
-					if emitted[0] != att.cap {
-						t.Fatalf("attempt cap=%d: first generation emitted %d tokens, want %d", att.cap, emitted[0], att.cap)
 					}
 					if results[i].StopReason != acp.StopReasonMaxTokens && results[i].StopReason != acp.StopReasonEndTurn {
 						t.Fatalf("attempt cap=%d: stop reason %q", att.cap, results[i].StopReason)
 					}
+					if n := len(generationsForCap(rec.ledger(), att.cap)); n == 0 {
+						t.Fatalf("attempt cap=%d recorded no turn generation:\n%s", att.cap, rec.summary())
+					}
 				}
-				aEmitted, bEmitted := a.rec.emitted(), b.rec.emitted()
-				evidence(t, "1b-concurrent-"+fmt.Sprint(order[0])+"-"+fmt.Sprint(order[1])+".txt",
-					"artifact: "+artifactKey,
-					"offer: "+offer.Provider+"/"+offer.Model,
-					"caps: "+fmt.Sprint(order[0])+","+fmt.Sprint(order[1]),
-					"attempt A config: "+a.cfg.sanitizedConfig(),
-					"attempt B config: "+b.cfg.sanitizedConfig(),
-					"attempt A generations: "+fmt.Sprint(len(a.rec.primary()))+" caps="+capsOf(a.rec.primary())+" emitted="+fmt.Sprint(aEmitted),
-					"attempt B generations: "+fmt.Sprint(len(b.rec.primary()))+" caps="+capsOf(b.rec.primary())+" emitted="+fmt.Sprint(bEmitted),
-					"attempt A stop: "+string(results[0].StopReason)+" usage: "+fmt.Sprintf("%+v", results[0].Usage),
-					"attempt B stop: "+string(results[1].StopReason)+" usage: "+fmt.Sprintf("%+v", results[1].Usage),
-					"attempt A upstream:", a.rec.summary(),
-					"attempt B upstream:", b.rec.summary(),
-				)
+
+				rows := rec.ledger()
+				if got := distinctCaps(rows); len(got) != 2 || got[0] != minInt(order[0], order[1]) || got[1] != maxInt(order[0], order[1]) {
+					t.Fatalf("turn generations declared ceilings %v, want both %d and %d:\n%s", got, order[0], order[1], rec.summary())
+				}
+				// Every generation of an attempt carries that attempt's exact
+				// configured ceiling: a cap is never silently widened or dropped.
+				for _, want := range order {
+					gens := generationsForCap(rows, want)
+					if len(gens) == 0 {
+						t.Fatalf("no generation declared the configured ceiling %d:\n%s", want, rec.summary())
+					}
+					if gens[0].FinishReason != "length" || gens[0].EmittedText != want {
+						t.Fatalf("cap=%d: first generation emitted %d text deltas and finished %q, want %d deltas and finish=length",
+							want, gens[0].EmittedText, finish(gens[0].FinishReason), want)
+					}
+				}
+
+				// Overlap witness: each attempt's first generation was recorded
+				// while the other attempt's prompt was still running.
+				firstAt := firstGenerationTimes(rows, rec)
+				for _, want := range order {
+					if _, ok := firstAt[want]; !ok {
+						t.Fatalf("no first-generation timestamp for cap=%d:\n%s", want, rec.summary())
+					}
+				}
+				if !firstAt[order[0]].Before(returned[1]) || !firstAt[order[1]].Before(returned[0]) {
+					t.Fatalf("attempts did not overlap: first generation cap=%d at %s, cap=%d at %s; prompts returned at %s, %s",
+						order[0], firstAt[order[0]].Format(time.RFC3339Nano), order[1], firstAt[order[1]].Format(time.RFC3339Nano),
+						returned[0].Format(time.RFC3339Nano), returned[1].Format(time.RFC3339Nano))
+				}
+
+				var capture strings.Builder
+				fmt.Fprintf(&capture, "run: %s\n", runID)
+				fmt.Fprintf(&capture, "artifact: %s\n", artifactKey)
+				fmt.Fprintf(&capture, "offer: %s/%s\n", offer.Provider, offer.Model)
+				fmt.Fprintf(&capture, "launch order: cap=%d then cap=%d (both sessions ready before release)\n", order[0], order[1])
+				fmt.Fprintf(&capture, "shared recorder: $RECORDER\n")
+				fmt.Fprintf(&capture, "attempt A config: %s\n", cfgA.sanitizedConfig())
+				fmt.Fprintf(&capture, "attempt B config: %s\n", cfgB.sanitizedConfig())
+				fmt.Fprintf(&capture, "attempt A stop: %s usage: %+v\n", results[0].StopReason, results[0].Usage)
+				fmt.Fprintf(&capture, "attempt B stop: %s usage: %+v\n", results[1].StopReason, results[1].Usage)
+				fmt.Fprintf(&capture, "overlap: first generation cap=%d at %s < attempt B return %s; first generation cap=%d at %s < attempt A return %s\n",
+					order[0], firstAt[order[0]].Format(time.RFC3339Nano), returned[1].Format(time.RFC3339Nano),
+					order[1], firstAt[order[1]].Format(time.RFC3339Nano), returned[0].Format(time.RFC3339Nano))
+				fmt.Fprintf(&capture, "turn ledger (cumulative is recorder-wide across both attempts): %s\n", ledgerSummary(rows))
+				fmt.Fprintf(&capture, "upstream:\n%s", rec.summary())
+				writeEvidenceFile(evidencePath(), fmt.Sprintf("1b-overlap-%d-%d-%s.txt", order[0], order[1], runID),
+					rec.redactorApplied(capture.String()))
 			})
 		}
 	})
 
 	// A tool result followed by another generation, then an automatic
 	// continuation after truncation. This is the shape a coding turn takes, and
-	// the one a caller-supplied cap has to bound.
+	// the one a caller-supplied cap has to bound. The tool generation is part of
+	// the accounting: it streams no text but reports output usage.
 	t.Run("tool-step-second-generation", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		cap := offer.OutputLimit
-		if cap == 0 {
-			cap = 8
-		}
 		a := newAttempt(t, ctx, p, binary, offer, cap, nil)
 		a.rec.rewriteSteps([]step{
-			{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, "note.txt"))},
+			{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, seedFileName))},
 			{Kind: stepTruncate, Tokens: cap},
 		})
 
@@ -133,91 +177,108 @@ func TestOpenCodeBudget(t *testing.T) {
 			t.Fatalf("prompt with tool step: %v", err)
 		}
 		primary := a.rec.primary()
-		if len(primary) < 2 {
+		rows := a.rec.ledger()
+		if len(primary) < 2 || len(rows) < 2 {
 			t.Fatalf("expected a follow-up generation after the tool result, recorded %d:\n%s", len(primary), a.rec.summary())
 		}
 		first, second := primary[0], primary[1]
-		if first.MaxCompletion == nil || *first.MaxCompletion != cap {
-			t.Fatalf("first generation cap = %s, want %d", optInt(first.MaxCompletion), cap)
-		}
 		if first.ToolCount == 0 {
 			t.Fatalf("first generation carried no tool declarations")
 		}
-		if second.MaxCompletion == nil {
-			t.Fatalf("second generation carried no max_completion_tokens; the agent stopped enforcing the cap after a tool result")
+		if rows[0].FinishReason != "tool_calls" {
+			t.Fatalf("first generation finished %q, want tool_calls", finish(rows[0].FinishReason))
+		}
+		if rows[0].CompletionTokens == 0 {
+			t.Fatalf("tool generation reported no completion tokens; cumulative accounting would understate the turn")
+		}
+		if got, want := rows[1].Cumulative, rows[0].CompletionTokens+cap; got != want {
+			t.Fatalf("cumulative after the truncated follow-up = %d, want %d (tool generation %d + ceiling %d)",
+				got, want, rows[0].CompletionTokens, cap)
+		}
+		if c, ok := rows[1].declared(); !ok || c != cap {
+			t.Fatalf("second generation cap = %s, want %d (optInt=%s)", capString(rows[1]), cap, optInt(second.MaxCompletion))
+		}
+		if rows[1].FinishReason != "length" {
+			t.Fatalf("second generation finished %q, want length", finish(rows[1].FinishReason))
 		}
 		// A real tool round trip: the follow-up must carry the file content.
-		if !strings.Contains(string(second.Body), "qualification workspace note") {
+		if !strings.Contains(string(second.Body), strings.TrimSpace(seedFileContent)) {
 			t.Fatalf("second generation did not include the read tool result (file content absent from %d-byte body)", len(second.Body))
 		}
 		if second.MessageCount <= first.MessageCount {
 			t.Fatalf("second generation did not grow the transcript (messages %d -> %d)", first.MessageCount, second.MessageCount)
 		}
 		// Stock behavior after a truncation: the agent continues the turn on its
-		// own, with the full ceiling again. Recorded here, gated in
-		// TestOpenCodeMessagesCapGate.
+		// own, with the full ceiling again, after the budget is exhausted.
+		// Recorded here and gated in TestOpenCodeMessagesCapGateStock; the
+		// positive gate is TestOpenCodeMessagesCapGate.
 		continued := false
 		for _, gen := range primary[2:] {
 			if strings.Contains(string(gen.Body), continuationMarker) {
 				continued = true
 			}
 		}
+		over, exhausted := exhaustedStart(rows, cap)
 		if result.StopReason != acp.StopReasonMaxTokens && result.StopReason != acp.StopReasonEndTurn {
 			t.Errorf("turn stop reason %q", result.StopReason)
 		}
-		emitted := a.rec.emitted()
-		evidence(t, "1b-tool-step.txt",
-			"artifact: "+artifactKey,
-			"offer: "+offer.Provider+"/"+offer.Model+" cap="+fmt.Sprint(cap),
-			"config: "+a.cfg.sanitizedConfig(),
-			"generations: "+fmt.Sprint(len(primary))+" caps="+capsOf(primary),
-			"emitted text deltas per generation: "+fmt.Sprint(emitted),
-			"cumulative emitted: "+fmt.Sprint(sum(emitted))+" cap="+fmt.Sprint(cap),
-			"automatic continuation after truncation: "+boolString(continued),
-			"turn stop reason: "+string(result.StopReason),
-			"permission requests: "+fmt.Sprint(a.agent.client.permissions),
-			"upstream:", a.rec.summary(),
-		)
+		lines := []string{
+			"run: " + runID,
+			"artifact: " + artifactKey,
+			fmt.Sprintf("offer: %s/%s cap=%d", offer.Provider, offer.Model, cap),
+			"config: " + a.cfg.sanitizedConfig(),
+			"turn ledger: " + ledgerSummary(rows),
+			"cumulative completion tokens: " + itoa(a.rec.cumulative()) + " cap=" + itoa(cap),
+			"generation started after the ceiling was consumed: " + boolString(exhausted) + " (seq " + itoa(over.Seq) + ")",
+			"automatic continuation after truncation: " + boolString(continued),
+			"turn stop reason: " + string(result.StopReason),
+			"permission requests: " + fmt.Sprint(a.agent.client.permissions),
+			"upstream:",
+			a.rec.summary(),
+		}
+		writeEvidenceFile(evidencePath(), "1b-tool-step-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
 	})
 
 	// A natural stop in the follow-up generation: the turn ends normally.
 	t.Run("tool-step-natural-stop", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		cap := offer.OutputLimit
-		if cap == 0 {
-			cap = 8
-		}
 		a := newAttempt(t, ctx, p, binary, offer, cap, nil)
 		a.rec.rewriteSteps([]step{
-			{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, "note.txt"))},
+			{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, seedFileName))},
 			{Kind: stepText, Text: "OK"},
 		})
 		result, err := a.prompt(ctx, capPrompt)
 		if err != nil {
 			t.Fatalf("prompt: %v", err)
 		}
-		primary := a.rec.primary()
-		if len(primary) != 2 {
-			t.Fatalf("expected two generations, recorded %d:\n%s", len(primary), a.rec.summary())
+		rows := a.rec.ledger()
+		if len(rows) != 2 {
+			t.Fatalf("expected two generations, recorded %d:\n%s", len(rows), a.rec.summary())
 		}
 		if result.StopReason != acp.StopReasonEndTurn {
 			t.Fatalf("stop reason %q, want end_turn for a natural follow-up stop", result.StopReason)
 		}
-		evidence(t, "1b-masking.txt",
-			"artifact: "+artifactKey,
-			"offer: "+offer.Provider+"/"+offer.Model+" cap="+fmt.Sprint(cap),
-			"generations: 2 caps="+capsOf(primary),
-			"turn stop reason: "+string(result.StopReason),
-			"upstream:", a.rec.summary(),
-		)
+		if last := rows[len(rows)-1]; last.FinishReason != "stop" {
+			t.Fatalf("last generation finished %q, want stop", finish(last.FinishReason))
+		}
+		lines := []string{
+			"run: " + runID,
+			"artifact: " + artifactKey,
+			fmt.Sprintf("offer: %s/%s cap=%d", offer.Provider, offer.Model, cap),
+			"turn ledger: " + ledgerSummary(rows),
+			"turn stop reason: " + string(result.StopReason),
+			"upstream:",
+			a.rec.summary(),
+		}
+		writeEvidenceFile(evidencePath(), "1b-tool-step-natural-stop-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
 	})
 
 	// Natural stop alone: one generation, no truncation.
 	t.Run("natural-stop", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		a := newAttempt(t, ctx, p, binary, offer, offer.OutputLimit, nil)
+		a := newAttempt(t, ctx, p, binary, offer, cap, nil)
 		a.rec.rewriteSteps([]step{{Kind: stepText, Text: "OK"}})
 		result, err := a.prompt(ctx, capPrompt)
 		if err != nil {
@@ -226,12 +287,15 @@ func TestOpenCodeBudget(t *testing.T) {
 		if result.StopReason != acp.StopReasonEndTurn {
 			t.Fatalf("stop reason %q, want end_turn", result.StopReason)
 		}
-		primary := a.rec.primary()
-		if len(primary) != 1 {
-			t.Fatalf("recorded %d generations, want 1", len(primary))
+		rows := a.rec.ledger()
+		if len(rows) != 1 {
+			t.Fatalf("recorded %d generations, want 1", len(rows))
 		}
-		if primary[0].MaxCompletion == nil || *primary[0].MaxCompletion != offer.OutputLimit {
-			t.Fatalf("generation cap = %s, want %d", optInt(primary[0].MaxCompletion), offer.OutputLimit)
+		if got, ok := rows[0].declared(); !ok || got != cap {
+			t.Fatalf("generation cap = %s, want %d", capString(rows[0]), cap)
+		}
+		if rows[0].FinishReason != "stop" {
+			t.Fatalf("generation finished %q, want stop", finish(rows[0].FinishReason))
 		}
 	})
 
@@ -255,6 +319,7 @@ func TestOpenCodeBudget(t *testing.T) {
 			DefaultOffer: "openai/" + pinned.Model,
 			Offers:       []profileOffer{pinned},
 		}
+		rec.setRedactor(newRedactor(cfg.APIKey, cfg.BaseURL, env))
 		agent := startAgent(t, ctx, p, binary, env, cfg, nil)
 		session, _ := agent.newSession(ctx, t, nil)
 		if _, err := agent.selectModel(ctx, t, session, cfg.DefaultOffer); err != nil {
@@ -267,8 +332,7 @@ func TestOpenCodeBudget(t *testing.T) {
 		t.Logf("generation result (expected failure on the recording provider): %v", promptErr)
 
 		rec.waitPrimary(t, 1, 60*time.Second)
-		primary := rec.primary()
-		gen := primary[0]
+		gen := rec.primary()[0]
 		if gen.Path != "/v1/responses" {
 			t.Fatalf("builtin openai provider used path %q, want /v1/responses", gen.Path)
 		}
@@ -276,25 +340,28 @@ func TestOpenCodeBudget(t *testing.T) {
 			t.Fatalf("builtin openai provider forwarded an output limit (%s/%s/%s); expected none",
 				optInt(gen.MaxOutput), optInt(gen.MaxTokens), optInt(gen.MaxCompletion))
 		}
-		evidence(t, "1b-responses-wire-limit.txt",
-			"artifact: "+artifactKey,
+		lines := []string{
+			"run: " + runID,
+			"artifact: " + artifactKey,
 			"provider: builtin openai (Responses wire)",
 			"configured limit.output: 8",
-			"config: "+cfg.sanitizedConfig(),
-			"recorded body keys: "+strings.Join(gen.BodyKeys, ","),
+			"config: " + cfg.sanitizedConfig(),
+			"recorded body keys: " + strings.Join(gen.BodyKeys, ","),
 			"max_output_tokens: absent",
-			"generation error: "+fmt.Sprint(promptErr),
-			"upstream:", rec.summary(),
-		)
+			"generation error: " + fmt.Sprint(promptErr),
+			"upstream:",
+			rec.summary(),
+		}
+		writeEvidenceFile(evidencePath(), "1b-responses-wire-limit-"+runID+".txt", rec.redactorApplied(strings.Join(lines, "\n")+"\n"))
 		agent.stop(t)
 	})
 
-	// Cancellation mid-generation, process-group reaping, database inspection
-	// and a clean relaunch on the same private environment.
+	// Cancellation mid-generation, process-group reaping, workspace and database
+	// inspection, and a clean relaunch on the same private environment.
 	t.Run("cancellation-and-clean-relaunch", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		a := newAttempt(t, ctx, p, binary, offer, offer.OutputLimit, nil)
+		a := newAttempt(t, ctx, p, binary, offer, cap, nil)
 		a.rec.rewriteSteps([]step{
 			{Kind: stepStall, StallBefore: 1},
 			{Kind: stepText, Text: "OK"},
@@ -335,13 +402,16 @@ func TestOpenCodeBudget(t *testing.T) {
 			t.Fatalf("generation continued after cancellation: %d -> %d", before, n)
 		}
 
-		// Shut the agent down and prove the process group is empty.
+		// Shut the agent down and prove the process group is empty and the
+		// workspace holds nothing but the seeded file.
 		a.agent.stop(t)
 		if survivors := a.agent.survivors(t); len(survivors) > 0 {
 			t.Fatalf("process group leaked after cancellation: %v", survivors)
 		}
+		workspace := assertWorkspaceSeedOnly(t, a.env.Workspace)
+		dbSize := assertDBFile(t, a.env)
 		rows, types := inspectOpenCodeDB(t, a.env)
-		workspace := listWorkspace(t, a.env.Workspace)
+		errLines := nonEmptyLines(a.agent.stderr.String())
 
 		// Clean relaunch on the same environment (same private DB, same config).
 		next := relaunch(t, ctx, p, binary, a)
@@ -356,28 +426,43 @@ func TestOpenCodeBudget(t *testing.T) {
 		if survivors := next.agent.survivors(t); len(survivors) > 0 {
 			t.Fatalf("relaunched process group leaked: %v", survivors)
 		}
-		evidence(t, "1b-cancellation.txt",
-			"artifact: "+artifactKey,
-			"offer: "+offer.Provider+"/"+offer.Model+" cap="+fmt.Sprint(offer.OutputLimit),
-			"cancelled stop reason: "+string(outcome.resp.StopReason),
-			"generations after cancel: "+fmt.Sprint(len(a.rec.primary())),
+		assertWorkspaceSeedOnly(t, a.env.Workspace)
+		if n := len(a.rec.primary()); n < 2 {
+			t.Fatalf("relaunch issued no new generation: %d turn generation(s) recorded", n)
+		}
+
+		lines := []string{
+			"run: " + runID,
+			"artifact: " + artifactKey,
+			fmt.Sprintf("offer: %s/%s cap=%d", offer.Provider, offer.Model, cap),
+			"cancelled stop reason: " + string(outcome.resp.StopReason),
+			"generations after cancel: 0 (turn generations before cancel: " + itoa(before) + ")",
 			"process group after stop: empty",
-			"private db: "+filepath.Join(a.env.DB, "opencode.db")+" rows="+fmt.Sprint(rows)+" types="+strings.Join(types, ","),
-			"workspace entries: "+strings.Join(workspace, ","),
-			"relaunch stop reason: "+string(result.StopReason),
-			"upstream:", a.rec.summary(),
-		)
+			"workspace entries after stop: " + strings.Join(workspace, ",") + " (seed only)",
+			"private db: " + a.env.dbFile() + " size=" + itoa(int(dbSize)) + " rows=" + itoa(rows) + " types=" + strings.Join(types, ","),
+			"agent stderr lines after cancellation: " + itoa(errLines),
+			"relaunch stop reason: " + string(result.StopReason),
+			"upstream:",
+			a.rec.summary(),
+		}
+		writeEvidenceFile(evidencePath(), "1b-cancellation-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
 	})
 }
 
-// TestOpenCodeMessagesCapGate is the story 1B/1C decision gate for Anthropic
-// Messages: a caller-supplied max_tokens must bound the whole turn, so a
-// generation after the ceiling was reached may not exceed the remaining
-// budget. On the stock pinned artifact the agent continues the turn on its own
-// and re-sends the full configured ceiling, so the turn can emit a multiple of
-// the requested maximum. A failure here is the recorded evidence that keeps
-// Messages excluded; it is not a harness defect.
-func TestOpenCodeMessagesCapGate(t *testing.T) {
+// TestOpenCodeMessagesCapGateStock is the asserted stock-negative half of the
+// story 1C decision. It does not ask whether the agent *should* bound a turn; it
+// asserts that the pinned stock artifact does not, naming each regression:
+//
+//   - every generation of the turn carries the full configured ceiling again;
+//   - a generation starts after the ceiling was already consumed;
+//   - cumulative output over the turn exceeds the configured ceiling;
+//   - the terminal turn stop reason is end_turn, hiding an earlier truncation.
+//
+// It passes on the stock artifact by design. If a future artifact starts
+// bounding the turn, this test fails: that is the signal to re-run the 1C
+// decision, not a harness defect. The positive gate for a candidate build is
+// TestOpenCodeMessagesCapGate.
+func TestOpenCodeMessagesCapGateStock(t *testing.T) {
 	p := loadProfile(t)
 	binary, artifactKey, _ := requireAgent(t, p)
 	offer := p.Offers[0]
@@ -390,54 +475,168 @@ func TestOpenCodeMessagesCapGate(t *testing.T) {
 	defer cancel()
 	a := newAttempt(t, ctx, p, binary, offer, cap, nil)
 	a.rec.rewriteSteps([]step{
-		{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, "note.txt"))},
+		{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, seedFileName))},
 		{Kind: stepTruncate, Tokens: cap},
 	})
 	result, err := a.prompt(ctx, capPrompt)
 	if err != nil {
 		t.Fatalf("prompt: %v", err)
 	}
-	primary := a.rec.primary()
-	emitted := a.rec.emitted()
-	if len(primary) < 2 {
-		t.Fatalf("expected at least two generations, recorded %d:\n%s", len(primary), a.rec.summary())
+	rows := a.rec.ledger()
+	if len(rows) < 2 {
+		t.Fatalf("expected at least two turn generations (tool result, then truncation), recorded %d:\n%s", len(rows), a.rec.summary())
 	}
-	// Sum the tokens emitted before the last generation started.
-	usedBefore := 0
-	for i := 0; i < len(emitted)-1; i++ {
-		usedBefore += emitted[i]
-	}
-	last := primary[len(primary)-1]
-	remaining := cap - usedBefore
-	evidence(t, "1b-cap-gate.txt",
-		"artifact: "+artifactKey,
-		"offer: "+offer.Provider+"/"+offer.Model+" cap="+fmt.Sprint(cap),
-		"generations: "+fmt.Sprint(len(primary))+" caps="+capsOf(primary),
-		"emitted per generation: "+fmt.Sprint(emitted),
-		"emitted before last generation: "+fmt.Sprint(usedBefore)+" remaining budget: "+fmt.Sprint(remaining),
-		"last generation may emit up to: "+optInt(last.MaxCompletion),
-		"cumulative emitted: "+fmt.Sprint(sum(emitted)),
-		"turn stop reason: "+string(result.StopReason),
-		"upstream:", a.rec.summary(),
-	)
+	writeStockEvidence(t, a, artifactKey, offer, cap, rows, result)
 
-	if last.MaxCompletion == nil {
-		t.Fatalf("GATE OPEN: the follow-up generation carried no output limit, so no remaining budget can be enforced")
+	// 1. The tool generation is part of the turn's output.
+	if rows[0].FinishReason != "tool_calls" {
+		t.Fatalf("stock shape changed: first generation finished %q, want tool_calls", finish(rows[0].FinishReason))
 	}
-	if remaining <= 0 {
-		t.Fatalf("GATE OPEN: the turn already consumed its %d-token cap, yet the agent started another generation (cap=%d) instead of terminating", cap, *last.MaxCompletion)
+	if rows[0].CompletionTokens == 0 {
+		t.Fatalf("tool generation reported no completion tokens; cumulative accounting would understate the turn")
 	}
-	if *last.MaxCompletion > remaining {
-		t.Fatalf("GATE OPEN: follow-up generation may emit up to %d tokens with only %d of the %d-token cap remaining",
-			*last.MaxCompletion, remaining, cap)
+	// 2. Every generation re-sends the full configured ceiling.
+	for _, g := range rows {
+		if got, ok := g.declared(); !ok || got != cap {
+			t.Fatalf("stock shape changed: generation #%d declared ceiling %s, want the full configured %d on every generation",
+				g.Seq, capString(g), cap)
+		}
 	}
-	if got := sum(emitted); got > cap {
-		t.Fatalf("GATE OPEN: turn emitted %d tokens against a %d-token cap", got, cap)
+	// 3. A generation starts after the ceiling was consumed.
+	over, exhausted := exhaustedStart(rows, cap)
+	if !exhausted {
+		t.Fatalf("stock shape changed: no generation started after the %d-token ceiling was consumed; cumulative=%d\n%s",
+			cap, a.rec.cumulative(), ledgerSummary(rows))
+	}
+	// 4. Cumulative output over the turn exceeds the configured ceiling.
+	if total := a.rec.cumulative(); total <= cap {
+		t.Fatalf("stock shape changed: turn emitted %d completion tokens against a %d-token ceiling, expected the stock overflow",
+			total, cap)
+	}
+	// 5. An earlier truncation is hidden by the terminal reason.
+	sawTruncation := false
+	for _, g := range rows {
+		if g.FinishReason == "length" {
+			sawTruncation = true
+		}
+	}
+	if !sawTruncation {
+		t.Fatalf("no generation reported finish=length; the truncation gate did not exercise\n%s", ledgerSummary(rows))
+	}
+	if result.StopReason != acp.StopReasonEndTurn {
+		t.Fatalf("stock shape changed: terminal turn reason %q, want end_turn masking the earlier truncation", result.StopReason)
+	}
+	if last := rows[len(rows)-1]; last.FinishReason == "length" {
+		t.Fatalf("stock shape changed: the last generation was itself truncated, so the terminal reason would surface it")
+	}
+	t.Logf("stock-negative confirmed (generation #%d started with %d/%d tokens already emitted; turn total %d): %s",
+		over.Seq, over.Cumulative-over.CompletionTokens, cap, a.rec.cumulative(), ledgerSummary(rows))
+}
+
+// TestOpenCodeMessagesCapGate is the positive half of the story 1C decision: it
+// asks whether a turn is bounded by the caller's max_tokens. It is only
+// meaningful for a candidate build that claims that property, so it skips
+// unless ACP_QUAL_OPENCODE_CANDIDATE is set. Against the stock artifact the
+// negative evidence is asserted by TestOpenCodeMessagesCapGateStock.
+//
+// Run against a candidate with:
+//
+//	ACP_QUAL_OPENCODE_BIN=/path/to/candidate/opencode \
+//	ACP_QUAL_OPENCODE_CANDIDATE=1 \
+//	go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGate$' -count=1 -v
+func TestOpenCodeMessagesCapGate(t *testing.T) {
+	if os.Getenv(envCandidate) == "" {
+		t.Skipf("positive Messages gate: set %s=1 to qualify a candidate build; the stock negative is asserted by TestOpenCodeMessagesCapGateStock", envCandidate)
+	}
+	p := loadProfile(t)
+	binary, artifactKey, _ := requireAgent(t, p)
+	offer := p.Offers[0]
+	cap := offer.OutputLimit
+	if cap == 0 {
+		cap = 8
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	a := newAttempt(t, ctx, p, binary, offer, cap, nil)
+	a.rec.rewriteSteps([]step{
+		{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, seedFileName))},
+		{Kind: stepTruncate, Tokens: cap},
+	})
+	result, err := a.prompt(ctx, capPrompt)
+	if err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	rows := a.rec.ledger()
+	if len(rows) < 2 {
+		t.Fatalf("expected at least two turn generations, recorded %d:\n%s", len(rows), a.rec.summary())
+	}
+	writeStockEvidence(t, a, artifactKey, offer, cap, rows, result)
+
+	for _, g := range rows {
+		declared, ok := g.declared()
+		if !ok {
+			t.Fatalf("GATE OPEN: generation #%d carried no output ceiling, so no remaining budget can be enforced", g.Seq)
+		}
+		remaining := cap - (g.Cumulative - g.CompletionTokens)
+		if remaining <= 0 {
+			t.Fatalf("GATE OPEN: generation #%d started after the turn consumed its %d-token budget (cumulative before it: %d)",
+				g.Seq, cap, g.Cumulative-g.CompletionTokens)
+		}
+		if declared > remaining {
+			t.Fatalf("GATE OPEN: generation #%d may emit %d tokens with only %d of the %d-token budget remaining",
+				g.Seq, declared, remaining, cap)
+		}
+	}
+	if total := a.rec.cumulative(); total > cap {
+		t.Fatalf("GATE OPEN: turn emitted %d completion tokens against a %d-token budget\n%s", total, cap, ledgerSummary(rows))
+	}
+	truncated := false
+	for _, g := range rows {
+		if g.FinishReason == "length" {
+			truncated = true
+		}
+	}
+	if truncated && result.StopReason != acp.StopReasonMaxTokens {
+		t.Fatalf("GATE OPEN: a generation was truncated at the budget, yet the turn reported %q instead of max_tokens",
+			result.StopReason)
 	}
 }
 
-// attempt is one isolated agent run with its own environment, config and
-// recording provider.
+// writeStockEvidence records one gate run in full: the ledger, the accounting
+// that matters and the recorded upstream requests.
+func writeStockEvidence(t *testing.T, a *attempt, artifactKey string, offer profileOffer, cap int, rows []generation, result acp.PromptResponse) {
+	t.Helper()
+	over, exhausted := exhaustedStart(rows, cap)
+	lines := []string{
+		"run: " + runID,
+		"artifact: " + artifactKey,
+		fmt.Sprintf("offer: %s/%s cap=%d", offer.Provider, offer.Model, cap),
+		"config: " + a.cfg.sanitizedConfig(),
+		"turn generations: " + itoa(len(rows)),
+		"turn ledger: " + ledgerSummary(rows),
+		"cumulative completion tokens (tool generations included): " + itoa(a.rec.cumulative()) + " cap=" + itoa(cap),
+		"generation started after the ceiling was consumed: " + boolString(exhausted) + " (seq " + itoa(over.Seq) + ")",
+		"truncation reported by a generation: " + boolString(truncatedGeneration(rows)),
+		"terminal turn stop reason: " + string(result.StopReason),
+		"upstream:",
+		a.rec.summary(),
+	}
+	writeEvidenceFile(evidencePath(), "1c-messages-gate-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+}
+
+func truncatedGeneration(rows []generation) bool {
+	for _, g := range rows {
+		if g.FinishReason == "length" {
+			return true
+		}
+	}
+	return false
+}
+
+// attempt is one isolated agent run with its own environment and session. The
+// recorder may be shared with another attempt when the scenario is about
+// overlapping runs.
 type attempt struct {
 	cap     int
 	offer   profileOffer
@@ -448,24 +647,69 @@ type attempt struct {
 	session acp.SessionId
 }
 
-func newAttempt(t *testing.T, ctx context.Context, p profile, binary string, offer profileOffer, cap int, steps []step) *attempt {
-	t.Helper()
+// capConfig renders the per-attempt configuration. Provider, recorder base URL,
+// credential, offer and package are identical for every ceiling; only
+// limit.output varies.
+func capConfig(p profile, offer profileOffer, baseURL string, cap int) configSpec {
 	if cap <= 0 {
 		cap = offer.OutputLimit
 	}
-	rec := newRecorder(t, steps)
-	env := newEnvDir(t)
 	pinned := offer
 	pinned.OutputLimit = cap
-	cfg := configSpec{
+	return configSpec{
 		ProviderID:      offer.Provider,
 		ProviderPackage: p.ProviderPackage,
-		BaseURL:         rec.baseURL(),
+		BaseURL:         baseURL,
 		APIKey:          qualificationKey,
 		DefaultOffer:    offer.Provider + "/" + offer.Model,
 		Offers:          []profileOffer{pinned},
 	}
-	a := &attempt{cap: cap, offer: pinned, env: env, rec: rec, cfg: cfg}
+}
+
+// assertSameRecorderConfig fails when two overlapping attempts differ in
+// anything but their configured ceiling, so the only input the scenario varies
+// is the cap itself.
+func assertSameRecorderConfig(t *testing.T, a, b configSpec) {
+	t.Helper()
+	switch {
+	case a.ProviderID != b.ProviderID:
+		t.Fatalf("overlapping attempts use different providers: %q vs %q", a.ProviderID, b.ProviderID)
+	case a.BaseURL != b.BaseURL:
+		t.Fatalf("overlapping attempts use different recorder URLs: %q vs %q", a.BaseURL, b.BaseURL)
+	case a.APIKey != b.APIKey:
+		t.Fatalf("overlapping attempts use different credentials")
+	case a.ProviderPackage != b.ProviderPackage:
+		t.Fatalf("overlapping attempts use different provider packages: %q vs %q", a.ProviderPackage, b.ProviderPackage)
+	case a.DefaultOffer != b.DefaultOffer:
+		t.Fatalf("overlapping attempts use different default offers: %q vs %q", a.DefaultOffer, b.DefaultOffer)
+	case len(a.Offers) != 1 || len(b.Offers) != 1:
+		t.Fatalf("overlapping attempts must each declare exactly one offer, got %d and %d", len(a.Offers), len(b.Offers))
+	case a.Offers[0].Provider != b.Offers[0].Provider || a.Offers[0].Model != b.Offers[0].Model:
+		t.Fatalf("overlapping attempts offer different models: %+v vs %+v", a.Offers[0], b.Offers[0])
+	case a.Offers[0].OutputLimit == b.Offers[0].OutputLimit:
+		t.Fatalf("overlapping attempts must differ in limit.output, both are %d", a.Offers[0].OutputLimit)
+	}
+}
+
+// newAttempt builds an isolated attempt with its own recorder and environment.
+func newAttempt(t *testing.T, ctx context.Context, p profile, binary string, offer profileOffer, cap int, steps []step) *attempt {
+	t.Helper()
+	rec := newRecorder(t, steps)
+	env := newEnvDir(t)
+	rec.setRedactor(newRedactor(qualificationKey, rec.baseURL(), env))
+	return startAttempt(t, ctx, p, binary, env, rec, capConfig(p, offer, rec.baseURL(), cap))
+}
+
+// startAttempt launches one agent on an existing recorder configuration. The
+// process, session and applied model are all ready when it returns, which is
+// what makes the overlap barrier a release of two prepared attempts.
+//
+// The recorder's redactor is owned by the caller: a recorder shared by
+// overlapping attempts must be redacted against every attempt environment, so
+// setting it here would silently narrow it to the last attempt.
+func startAttempt(t *testing.T, ctx context.Context, p profile, binary string, env *envDir, rec *recorder, cfg configSpec) *attempt {
+	t.Helper()
+	a := &attempt{cap: cfg.Offers[0].OutputLimit, offer: cfg.Offers[0], env: env, rec: rec, cfg: cfg}
 	a.agent = startAgent(t, ctx, p, binary, env, cfg, nil)
 	a.session, _ = a.agent.newSession(ctx, t, nil)
 	if _, err := a.agent.selectModel(ctx, t, a.session, cfg.DefaultOffer); err != nil {
@@ -487,6 +731,7 @@ func relaunch(t *testing.T, ctx context.Context, p profile, binary string, a *at
 	return next
 }
 
+// prompt runs one turn on this attempt's session.
 func (a *attempt) prompt(ctx context.Context, text string) (acp.PromptResponse, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
@@ -496,22 +741,97 @@ func (a *attempt) prompt(ctx context.Context, text string) (acp.PromptResponse, 
 	})
 }
 
-func capsOf(reqs []upstreamRequest) string {
-	parts := make([]string, 0, len(reqs))
-	for _, req := range reqs {
-		parts = append(parts, optInt(req.MaxCompletion))
+// redact scrubs attempt-private values from a capture.
+func (a *attempt) redact(s string) string { return a.agent.redact(s) }
+
+// exhaustedStart returns the first generation that started after the turn had
+// already consumed its ceiling, and whether such a generation exists.
+func exhaustedStart(rows []generation, cap int) (generation, bool) {
+	for _, g := range rows {
+		if g.Cumulative-g.CompletionTokens >= cap {
+			return g, true
+		}
 	}
-	return strings.Join(parts, ",")
+	return generation{}, false
+}
+
+// generationsForCap returns the generations that declared the given ceiling.
+func generationsForCap(rows []generation, cap int) []generation {
+	var out []generation
+	for _, g := range rows {
+		if declared, ok := g.declared(); ok && declared == cap {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// distinctCaps returns the declared ceilings in ascending order.
+func distinctCaps(rows []generation) []int {
+	seen := map[int]bool{}
+	var caps []int
+	for _, g := range rows {
+		declared, ok := g.declared()
+		if !ok || seen[declared] {
+			continue
+		}
+		seen[declared] = true
+		caps = append(caps, declared)
+	}
+	sort.Ints(caps)
+	return caps
+}
+
+// firstGenerationTimes returns the recording time of the first generation that
+// declared each ceiling.
+func firstGenerationTimes(rows []generation, rec *recorder) map[int]time.Time {
+	requests := rec.requests()
+	out := map[int]time.Time{}
+	for _, g := range rows {
+		declared, ok := g.declared()
+		if !ok {
+			continue
+		}
+		if _, seen := out[declared]; seen {
+			continue
+		}
+		for _, req := range requests {
+			if req.Seq == g.Seq {
+				out[declared] = req.At
+				break
+			}
+		}
+	}
+	return out
+}
+
+func capString(g generation) string {
+	if declared, ok := g.declared(); ok {
+		return itoa(declared)
+	}
+	return "none"
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // inspectOpenCodeDB opens the agent's private database read-only and reports
 // the recorded message count and types.
 func inspectOpenCodeDB(t *testing.T, env *envDir) (int, []string) {
 	t.Helper()
-	path := filepath.Join(env.DB, "opencode.db")
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("agent database missing at %s: %v", path, err)
-	}
+	path := env.dbFile()
+	assertDBFile(t, env)
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		t.Fatalf("open agent database: %v", err)
@@ -539,23 +859,12 @@ func inspectOpenCodeDB(t *testing.T, env *envDir) (int, []string) {
 	return total, types
 }
 
-func listWorkspace(t *testing.T, dir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("list workspace: %v", err)
+func nonEmptyLines(s string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
 	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	return names
-}
-
-func sum(values []int) int {
-	total := 0
-	for _, v := range values {
-		total += v
-	}
-	return total
+	return n
 }

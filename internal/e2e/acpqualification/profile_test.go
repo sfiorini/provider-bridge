@@ -25,10 +25,11 @@ func TestOpenCodeProfile(t *testing.T) {
 	p := loadProfile(t)
 	binary, artifactKey, artifact := requireAgent(t, p)
 
-	const apiKey = "qualification-recording-key"
+	const apiKey = qualificationKey
 	rec := newRecorder(t, []step{{Kind: stepText, Text: "OK"}})
 	mcp := newMCPServer(t, "profile-nonce-1a")
 	env := newEnvDir(t)
+	rec.setRedactor(newRedactor(apiKey, rec.baseURL(), env))
 
 	offers := p.Offers
 	cfg := configSpec{
@@ -51,6 +52,9 @@ func TestOpenCodeProfile(t *testing.T) {
 		},
 	}}
 	agent := startAgent(t, ctx, p, binary, env, cfg, mcpServers)
+	// The MCP endpoint is ephemeral loopback, like the recorder: redact it so
+	// captures stay stable across runs.
+	redact := func(s string) string { return strings.ReplaceAll(agent.redact(s), mcp.url(), "$MCP") }
 
 	// --- SDK / schema negotiation -------------------------------------------
 	if got := agent.initResp.ProtocolVersion; int(got) != p.ACPProtocolVersion {
@@ -211,7 +215,8 @@ func TestOpenCodeProfile(t *testing.T) {
 	}
 
 	// --- evidence -----------------------------------------------------------
-	evidence(t, "1a-profile.txt",
+	evidence(t, redact, "1a-profile-"+runID+".txt",
+		"run: "+runID,
 		"artifact: "+artifactKey,
 		"artifact URL: "+artifact.URL,
 		"artifact archive: "+artifact.Archive+" sha256="+artifact.ArchiveSHA256,
@@ -221,25 +226,33 @@ func TestOpenCodeProfile(t *testing.T) {
 		"launch argv: "+binary+" "+strings.Join(p.Launch.Args, " "),
 		"config (sanitized): "+cfg.sanitizedConfig(),
 		"provider package: "+p.ProviderPackage,
-		"mcp url: "+mcp.url()+" methods="+strings.Join(mcp.methods(), ","),
+		"mcp url: $MCP methods="+strings.Join(mcp.methods(), ","),
 		"negotiated: acp="+itoa(int(agent.initResp.ProtocolVersion))+" agent="+agent.initResp.AgentInfo.Name+"/"+agent.initResp.AgentInfo.Version,
 		"mcp capabilities: http="+boolString(caps.McpCapabilities.Http)+" sse="+boolString(caps.McpCapabilities.Sse),
 		"offers advertised: "+strings.Join(values, ","),
 		"selected offer: "+target,
 		"turn stop reason: "+string(result.StopReason),
+		"turn ledger: "+ledgerSummary(rec.ledger()),
 		"upstream requests:",
 		rec.summary(),
 	)
-	dumpAgentLog(t, "1a-agent-stderr.txt", agent)
+	dumpAgentLog(t, redact, "1a-agent-stderr-"+runID+".txt", agent)
 
-	// Process group, DB and workspace state after the session.
+	// Process group, database and workspace state after the session.
 	agent.stop(t)
 	if survivors := agent.survivors(t); len(survivors) > 0 {
 		t.Fatalf("agent process group survived shutdown: %v", survivors)
 	}
-	if _, err := osStat(env.DB); err != nil {
-		t.Fatalf("private database was not created: %v", err)
-	}
+	dbSize := assertDBFile(t, env)
+	messages, types := inspectOpenCodeDB(t, env)
+	workspace := assertWorkspaceSeedOnly(t, env.Workspace)
+	evidence(t, redact, "1a-cleanup-"+runID+".txt",
+		"run: "+runID,
+		"artifact: "+artifactKey,
+		"process group after stop: empty",
+		"private db: "+env.dbFile()+" size="+itoa(int(dbSize))+" messages="+itoa(messages)+" types="+strings.Join(types, ","),
+		"workspace entries: "+strings.Join(workspace, ",")+" (seed only)",
+	)
 }
 
 func selectedModel(slug string) string {

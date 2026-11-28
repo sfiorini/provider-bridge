@@ -8,18 +8,21 @@
 // outside the agent.
 //
 // The suite is opt-in: set ACP_QUAL_OPENCODE_BIN to the pinned agent binary
-// (see testdata/opencode-profile.json for the expected digest) and select the
-// test by name. Selecting a test without that variable fails; running the
-// package without selecting a test skips, so `go test -tags=e2e ./...` stays
-// green on hosts without the artifact.
+// (see testdata/opencode-profile.json for the expected digests). A test that
+// the -run selector names specifically fails when that variable is absent, so
+// an explicitly selected qualification command can never pass without the
+// artifact. Running the package without naming one of the qualification tests
+// skips them, so `go test -tags=e2e ./...` stays green on hosts without the
+// artifact. Tests that never launch the agent (the profile descriptor and the
+// selector checks) always run.
 package acpqualification_test
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -100,11 +104,75 @@ const (
 	envArtifact = "ACP_QUAL_OPENCODE_ARTIFACT"
 	// envEvidenceDir, when set, receives redacted captures for the story record.
 	envEvidenceDir = "ACP_QUAL_EVIDENCE_DIR"
+	// envKeepEnv keeps each attempt environment on disk for inspection.
+	envKeepEnv = "ACP_QUAL_KEEP_ENV"
+	// envCandidate marks the agent under test as a candidate build that claims
+	// the per-turn Messages budget. Stock artifacts must leave it unset: the
+	// positive Messages gate is only meaningful for a candidate.
+	envCandidate = "ACP_QUAL_OPENCODE_CANDIDATE"
 
 	// qualificationKey is the fake upstream credential the recording provider
-	// expects. It is not a real account secret.
+	// expects. It is not a real account secret and it is never written to
+	// evidence, only fingerprinted.
 	qualificationKey = "qualification-recording-key"
 )
+
+// qualificationTests lists every test in this package that launches the pinned
+// agent, in file order. It drives explicit-selection detection: a -run
+// selector that names one of them (but not all of them) was a deliberate
+// request for that test and must fail, not skip, when the artifact is missing.
+// TestQualificationTestList keeps the list in sync with the package source.
+var qualificationTests = []string{
+	"TestOpenCodeProfile",
+	"TestOpenCodeBudget",
+	"TestOpenCodeMessagesCapGateStock",
+	"TestOpenCodeMessagesCapGate",
+}
+
+// selectedTopLevelPattern returns the top-level element of the -test.run
+// selector, or "" when the flag was not passed.
+func selectedTopLevelPattern() string {
+	f := flag.Lookup("test.run")
+	if f == nil {
+		return ""
+	}
+	raw := f.Value.String()
+	if raw == "" {
+		return ""
+	}
+	return strings.SplitN(raw, "/", 2)[0]
+}
+
+// qualificationSelection reports whether pattern selects this test
+// specifically instead of sweeping the package. Sweeps (no -run, or a selector
+// matching every qualification test) stay skippable; an exact selection must
+// fail when the pinned infrastructure is absent. Only the top-level element of
+// the /-separated selector is considered, so selecting a subtest is still a
+// selection of its top-level test.
+func qualificationSelection(pattern, name string, all []string) bool {
+	if pattern == "" {
+		return false
+	}
+	top := strings.SplitN(pattern, "/", 2)[0]
+	matched, selected := 0, false
+	for _, candidate := range all {
+		ok, err := regexp.MatchString(top, candidate)
+		if err != nil || !ok {
+			continue
+		}
+		matched++
+		if candidate == name {
+			selected = true
+		}
+	}
+	return selected && matched < len(all)
+}
+
+// explicitlySelected reports whether the running test was named by -run.
+func explicitlySelected(t *testing.T) bool {
+	t.Helper()
+	return qualificationSelection(selectedTopLevelPattern(), strings.SplitN(t.Name(), "/", 2)[0], qualificationTests)
+}
 
 func loadProfile(t *testing.T) profile {
 	t.Helper()
@@ -123,13 +191,19 @@ func loadProfile(t *testing.T) profile {
 }
 
 // requireAgent resolves the opt-in artifact and verifies its digest before any
-// process is started. A missing variable or a digest mismatch is a hard
-// failure, never a skip: the test was explicitly selected.
+// process is started. A digest mismatch is always a hard failure. A missing
+// variable fails when the test was explicitly selected and skips only during a
+// package sweep, so `go test -tags=e2e ./...` stays green on hosts without the
+// artifact while a named qualification command cannot pass vacuously.
 func requireAgent(t *testing.T, p profile) (binary, artifactKey string, artifact profileArtifact) {
 	t.Helper()
 	binary = os.Getenv(envAgentBin)
 	if binary == "" {
-		t.Skipf("opt-in infrastructure absent: set %s to the pinned OpenCode %s binary (artifact digests in %s)", envAgentBin, p.Version, profilePath)
+		if explicitlySelected(t) {
+			t.Fatalf("%s was explicitly selected but %s is not set: export the digest-pinned OpenCode %s binary (pinned digests in %s) or drop -run to sweep the package",
+				t.Name(), envAgentBin, p.Version, profilePath)
+		}
+		t.Skipf("opt-in infrastructure absent (package sweep): set %s to the pinned OpenCode %s binary (artifact digests in %s)", envAgentBin, p.Version, profilePath)
 	}
 	key := os.Getenv(envArtifact)
 	if key == "" {
@@ -190,7 +264,7 @@ type envDir struct {
 func newEnvDir(t *testing.T) *envDir {
 	t.Helper()
 	root := t.TempDir()
-	if os.Getenv("ACP_QUAL_KEEP_ENV") != "" {
+	if os.Getenv(envKeepEnv) != "" {
 		keep, err := os.MkdirTemp("", "acpqual-env-")
 		if err != nil {
 			t.Fatalf("create kept env dir: %v", err)
@@ -214,15 +288,28 @@ func newEnvDir(t *testing.T) *envDir {
 			t.Fatalf("create isolated directory %s: %v", dir, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(e.Workspace, "note.txt"), []byte("qualification workspace note\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(e.Workspace, seedFileName), []byte(seedFileContent), 0o600); err != nil {
 		t.Fatalf("seed workspace: %v", err)
 	}
 	return e
 }
 
+const (
+	// seedFileName is the only file the harness puts in the private workspace.
+	// Every attempt must leave the workspace holding exactly this file.
+	seedFileName    = "note.txt"
+	seedFileContent = "qualification workspace note\n"
+)
+
+// dbFile is the agent's private database path. OPENCODE_DB, the inspection
+// helper and the post-run assertion all read it from here, so a directory can
+// never be mistaken for the database.
+func (e *envDir) dbFile() string { return filepath.Join(e.DB, "opencode.db") }
+
 // environ returns the minimal environment for one attempt. Provider keys from
-// the host are intentionally absent.
-func (e *envDir) environ(baseURL, apiKey string) []string {
+// the host are intentionally absent; the only credential present is the fake
+// recording key the generated config carries.
+func (e *envDir) environ() []string {
 	return []string{
 		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
 		"HOME=" + e.Home,
@@ -231,11 +318,9 @@ func (e *envDir) environ(baseURL, apiKey string) []string {
 		"XDG_CACHE_HOME=" + e.Cache,
 		"XDG_STATE_HOME=" + e.State,
 		"XDG_RUNTIME_DIR=" + e.Temp,
-		"OPENCODE_DB=" + filepath.Join(e.DB, "opencode.db"),
+		"OPENCODE_DB=" + e.dbFile(),
 		"TMPDIR=" + e.Temp,
 		"LANG=C.UTF-8",
-		"QC_PROVIDER_BASE_URL=" + baseURL,
-		"QC_PROVIDER_API_KEY=" + apiKey,
 	}
 }
 
@@ -302,6 +387,43 @@ func (c configSpec) sanitizedConfig() string {
 }
 
 // ----------------------------------------------------------------------------
+// Evidence redaction
+// ----------------------------------------------------------------------------
+
+// redactor scrubs attempt-private values from any text that leaves the process:
+// evidence captures and test diagnostics both go through it. Agent stderr and
+// request bodies carry the full transcript, workspace paths and the provider
+// credential, so neither is ever written raw.
+//
+// Replacements are applied longest-first so a nested path is not partially
+// rewritten by its parent.
+func newRedactor(apiKey, baseURL string, envs ...*envDir) func(string) string {
+	var pairs [][2]string
+	for _, e := range envs {
+		pairs = append(pairs,
+			[2]string{e.Workspace, "$WORKSPACE"},
+			[2]string{e.Home, "$HOME"},
+			[2]string{e.Root, "$ENV"},
+		)
+	}
+	if apiKey != "" {
+		pairs = append(pairs, [2]string{apiKey, "******"})
+	}
+	if baseURL != "" {
+		pairs = append(pairs, [2]string{baseURL, "$RECORDER"})
+	}
+	sort.SliceStable(pairs, func(i, j int) bool { return len(pairs[i][0]) > len(pairs[j][0]) })
+	return func(s string) string {
+		for _, p := range pairs {
+			if p[0] != "" {
+				s = strings.ReplaceAll(s, p[0], p[1])
+			}
+		}
+		return s
+	}
+}
+
+// ----------------------------------------------------------------------------
 // Agent process
 // ----------------------------------------------------------------------------
 
@@ -344,6 +466,8 @@ type agent struct {
 	stderr   *ringWriter
 	initResp acp.InitializeResponse
 	closed   bool
+	// redact scrubs attempt-private values from diagnostics and evidence.
+	redact func(string) string
 }
 
 func startAgent(t *testing.T, ctx context.Context, p profile, binary string, e *envDir, cfg configSpec, mcpServers []acp.McpServer) *agent {
@@ -356,7 +480,7 @@ func startAgent(t *testing.T, ctx context.Context, p profile, binary string, e *
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = e.Workspace
-	cmd.Env = e.environ(cfg.BaseURL, cfg.APIKey)
+	cmd.Env = e.environ()
 	cmd.Stderr = &ringWriter{}
 	configureProcessGroup(cmd)
 
@@ -380,6 +504,7 @@ func startAgent(t *testing.T, ctx context.Context, p profile, binary string, e *
 		cmd:     cmd,
 		client:  qc,
 		stderr:  cmd.Stderr.(*ringWriter),
+		redact:  newRedactor(cfg.APIKey, cfg.BaseURL, e),
 	}
 	a.conn = acp.NewClientSideConnection(qc, stdin, stdout)
 	t.Cleanup(func() {
@@ -403,10 +528,9 @@ func startAgent(t *testing.T, ctx context.Context, p profile, binary string, e *
 	return a
 }
 
-// diagnostics returns the bounded stderr tail with the private paths left as
-// they are (they are ephemeral temp directories created by the test).
+// diagnostics returns the bounded, redacted stderr tail.
 func (a *agent) diagnostics() string {
-	return strings.TrimSpace(a.stderr.String())
+	return strings.TrimSpace(a.redact(a.stderr.String()))
 }
 
 // stop terminates the agent and reaps its process group. It is safe to call
@@ -638,7 +762,8 @@ func offerValues(t *testing.T, sel acp.SessionConfigOptionSelect) []string {
 // ----------------------------------------------------------------------------
 
 // upstreamRequest is one recorded generation request. Only redacted material
-// is kept: the fake qualification key is fingerprinted, never stored.
+// is kept: the fake qualification key is fingerprinted, never stored, and the
+// raw body never reaches evidence (see capture).
 type upstreamRequest struct {
 	Seq             int       `json:"seq"`
 	At              time.Time `json:"at"`
@@ -654,6 +779,12 @@ type upstreamRequest struct {
 	MessageCount    int       `json:"messageCount"`
 	Stream          bool      `json:"stream"`
 	BodyKeys        []string  `json:"bodyKeys"`
+
+	// Generation records what this provider answered with, written before the
+	// stream starts so accounting never depends on a parallel slice that can
+	// drift out of step with the request list.
+	Generation generationResult
+
 	// Body is the raw request body, kept in memory for tool-result assertions
 	// and never serialized into evidence.
 	Body []byte `json:"-"`
@@ -669,6 +800,11 @@ const (
 	stepStall    stepKind = "stall"    // emit a delta then hold the stream open
 )
 
+// toolCallCompletionTokens is the completion usage the recorder reports for a
+// tool-call generation. The generation streams no text, but it still consumes
+// output, so per-turn accounting has to count it.
+const toolCallCompletionTokens = 8
+
 // step is one scripted upstream behavior for a primary (tool-bearing)
 // generation. Steps are consumed in order across the generations of a turn.
 type step struct {
@@ -679,6 +815,55 @@ type step struct {
 	ToolArgs    string
 	StallBefore int
 }
+
+// generationResult is the deterministic answer the recorder gives for one
+// generation: the text deltas it emits, the finish reason it puts on the wire
+// and the completion tokens it reports in its usage block. Tool generations
+// are part of the accounting because they are part of the turn's output.
+type generationResult struct {
+	EmittedText      int    `json:"emittedTextDeltas"`
+	FinishReason     string `json:"finishReason"`
+	CompletionTokens int    `json:"completionTokens"`
+	ToolCalls        int    `json:"toolCalls"`
+}
+
+// plan derives the answer for one scripted step. It is the single source of
+// truth: the record and the wire writer both use it, so the ledger can never
+// disagree with what was streamed.
+func (s step) plan() generationResult {
+	switch s.Kind {
+	case stepToolCall:
+		return generationResult{EmittedText: 0, FinishReason: "tool_calls", CompletionTokens: toolCallCompletionTokens, ToolCalls: 1}
+	case stepTruncate:
+		return generationResult{EmittedText: s.Tokens, FinishReason: "length", CompletionTokens: s.Tokens}
+	case stepStall:
+		// The generation never finishes: the agent cancels it.
+		return generationResult{EmittedText: s.StallBefore, FinishReason: "", CompletionTokens: 0}
+	default:
+		emitted := 0
+		if s.Text != "" {
+			emitted = 1
+		}
+		return generationResult{EmittedText: emitted, FinishReason: "stop", CompletionTokens: emitted}
+	}
+}
+
+// generation is one primary (turn) generation with the accounting the
+// qualification needs: the ceiling it declared, the text it emitted, the
+// completion tokens it reported, its finish reason and the running cumulative
+// output of the turn up to and including it.
+type generation struct {
+	Seq              int
+	Cap              int // -1 when the generation declared no ceiling
+	EmittedText      int
+	CompletionTokens int
+	FinishReason     string
+	Cumulative       int
+}
+
+// declared reports whether the generation carried an output ceiling and, if
+// so, its value.
+func (g generation) declared() (int, bool) { return g.Cap, g.Cap >= 0 }
 
 // recorder is the local recording provider. It serves the OpenAI Chat
 // Completions wire (the bundled openai-compatible route) and records every
@@ -691,21 +876,88 @@ type recorder struct {
 	reqs  []upstreamRequest
 	steps []step
 	notes []string
+	// chooser, when set, replaces the sequential step list: it picks the
+	// answer from the request itself, which keeps concurrent attempts with
+	// different ceilings deterministic.
+	chooser func(upstreamRequest) step
+	// overlapWant, when > 0, holds the first generation of each distinct
+	// ceiling until that many ceilings have arrived, so overlapping attempts
+	// are in flight together by construction rather than by luck.
+	overlapWant int
+	overlapSeen map[int]bool
+	overlapCh   chan struct{}
+	// redact scrubs attempt-private values from captures.
+	redact func(string) string
 	// inflight counts primary generations still open, used for cancellation.
 	inflight int
-	// streamed counts text deltas emitted per primary generation.
-	streamed []int
 }
 
 func newRecorder(t *testing.T, steps []step) *recorder {
 	t.Helper()
-	r := &recorder{steps: steps, label: evidenceLabel(t.Name())}
+	r := &recorder{steps: steps, label: evidenceLabel(t.Name()) + "-" + runID}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.handle))
 	t.Cleanup(r.srv.Close)
 	return r
 }
 
+// newCapRecorder builds the recorder for overlapping attempts that differ only
+// in their configured output ceiling. Every generation is answered from the
+// request's own ceiling, so the two attempts cannot consume each other's
+// scripted steps. When overlap is set, the first generation of each ceiling is
+// held until every ceiling has arrived.
+func newCapRecorder(t *testing.T, caps []int, overlap bool) *recorder {
+	t.Helper()
+	r := newRecorder(t, nil)
+	seen := map[int]bool{}
+	var mu sync.Mutex
+	r.chooser = func(rec upstreamRequest) step {
+		mu.Lock()
+		defer mu.Unlock()
+		if rec.MaxCompletion == nil {
+			return step{Kind: stepText, Text: "OK"}
+		}
+		cap := *rec.MaxCompletion
+		if seen[cap] {
+			return step{Kind: stepText, Text: "OK"}
+		}
+		seen[cap] = true
+		return step{Kind: stepTruncate, Tokens: cap}
+	}
+	if overlap {
+		r.overlapWant = len(caps)
+		r.overlapSeen = map[int]bool{}
+		r.overlapCh = make(chan struct{})
+	}
+	return r
+}
+
 func (r *recorder) baseURL() string { return r.srv.URL + "/v1" }
+
+// awaitOverlap blocks the first generation of each distinct ceiling until all
+// expected ceilings have arrived. A timeout releases the generation so a
+// missing attempt surfaces as an assertion failure instead of a hang.
+func (r *recorder) awaitOverlap(cap int) {
+	r.mu.Lock()
+	if r.overlapSeen == nil {
+		r.mu.Unlock()
+		return
+	}
+	r.overlapSeen[cap] = true
+	if len(r.overlapSeen) >= r.overlapWant {
+		if r.overlapCh != nil {
+			close(r.overlapCh)
+			r.overlapCh = nil
+		}
+		r.mu.Unlock()
+		return
+	}
+	ch := r.overlapCh
+	r.mu.Unlock()
+	select {
+	case <-ch:
+	case <-time.After(60 * time.Second):
+	}
+}
 
 func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
@@ -714,21 +966,19 @@ func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(req.Body, 8<<20))
 	rec, kind := r.classify(req, body)
-	r.mu.Lock()
-	rec.Seq = len(r.reqs) + 1
-	r.reqs = append(r.reqs, rec)
 	stepFor := step{Kind: stepText, Text: "OK"}
-	if kind == "primary" && len(r.steps) > 0 {
-		stepFor = r.steps[0]
-		r.steps = r.steps[1:]
-	}
-	r.mu.Unlock()
-	if dir := os.Getenv(envEvidenceDir); dir != "" {
-		rawDir := filepath.Join(dir, "upstream")
-		if err := os.MkdirAll(rawDir, 0o700); err == nil {
-			name := fmt.Sprintf("%s-req-%03d-%s.json", r.label, rec.Seq, kind)
-			_ = os.WriteFile(filepath.Join(rawDir, name), body, 0o600)
+	if kind == "primary" {
+		if chooser := r.chooserFor(); chooser != nil {
+			stepFor = chooser(rec)
+		} else {
+			stepFor = r.nextStep()
 		}
+	}
+	res := stepFor.plan()
+	rec = r.record(rec, res)
+	r.capture(rec)
+	if kind == "primary" && r.overlapWanted() && rec.MaxCompletion != nil {
+		r.awaitOverlap(*rec.MaxCompletion)
 	}
 
 	if strings.HasSuffix(rec.Path, "/responses") {
@@ -738,24 +988,111 @@ func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "recording provider qualifies the Chat Completions wire; Responses generation is recorded only")
 		return
 	}
-	// Only turn generations are counted; title/background streams would skew
-	// the per-generation emit totals.
-	var note func(int)
-	if kind == "primary" {
-		note = r.noteStream
-	}
 	switch stepFor.Kind {
 	case stepToolCall:
-		writeChatToolCall(w, rec.Model, stepFor)
+		writeChatToolCall(w, rec.Model, stepFor, res)
 	case stepTruncate:
-		writeChatText(w, rec.Model, truncationText(stepFor.Tokens), "length", stepFor.Tokens, note)
+		writeChatText(w, rec.Model, stepFor, res)
 	case stepStall:
 		writeChatStall(w, req, rec.Model, stepFor, r)
-	case stepText:
-		writeChatText(w, rec.Model, stepFor.Text, "stop", 0, note)
 	default:
-		writeChatText(w, rec.Model, "OK", "stop", 0, note)
+		writeChatText(w, rec.Model, stepFor, res)
 	}
+}
+
+// record assigns the request its sequence and the answer it will stream, and
+// returns the stored record. Nothing in the record depends on a later lookup.
+func (r *recorder) record(rec upstreamRequest, res generationResult) upstreamRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec.Seq = len(r.reqs) + 1
+	rec.Generation = res
+	r.reqs = append(r.reqs, rec)
+	return rec
+}
+
+func (r *recorder) chooserFor() func(upstreamRequest) step {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.chooser
+}
+
+func (r *recorder) overlapWanted() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.overlapWant > 0
+}
+
+func (r *recorder) nextStep() step {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.steps) == 0 {
+		return step{Kind: stepText, Text: "OK"}
+	}
+	next := r.steps[0]
+	r.steps = r.steps[1:]
+	return next
+}
+
+// capture writes a redacted per-generation summary into the evidence
+// directory. The raw body is deliberately not written: it carries the full
+// transcript, workspace paths and tool results.
+func (r *recorder) capture(rec upstreamRequest) {
+	dir, red := os.Getenv(envEvidenceDir), r.redactor()
+	if dir == "" || red == nil {
+		return
+	}
+	summary := struct {
+		Seq             int              `json:"seq"`
+		At              string           `json:"at"`
+		Path            string           `json:"path"`
+		Kind            string           `json:"kind"`
+		Model           string           `json:"model"`
+		AuthFingerprint string           `json:"authFingerprint"`
+		MaxCompletion   *int             `json:"maxCompletionTokens,omitempty"`
+		MaxTokens       *int             `json:"maxTokens,omitempty"`
+		MaxOutput       *int             `json:"maxOutputTokens,omitempty"`
+		ToolCount       int              `json:"toolCount"`
+		MessageCount    int              `json:"messageCount"`
+		Stream          bool             `json:"stream"`
+		BodyKeys        []string         `json:"bodyKeys"`
+		Generation      generationResult `json:"generation"`
+	}{
+		Seq: rec.Seq, At: rec.At.Format(time.RFC3339Nano), Path: rec.Path, Kind: rec.Kind,
+		Model: rec.Model, AuthFingerprint: rec.AuthFingerprint,
+		MaxCompletion: rec.MaxCompletion, MaxTokens: rec.MaxTokens, MaxOutput: rec.MaxOutput,
+		ToolCount: rec.ToolCount, MessageCount: rec.MessageCount, Stream: rec.Stream,
+		BodyKeys: rec.BodyKeys, Generation: rec.Generation,
+	}
+	raw, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		return
+	}
+	name := fmt.Sprintf("%s-req-%03d-%s.json", r.label, rec.Seq, rec.Kind)
+	writeEvidenceFile(filepath.Join(dir, "upstream"), name, red(string(raw)))
+}
+
+func (r *recorder) redactor() func(string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.redact
+}
+
+// redactorApplied scrubs text with the recorder's attempt redactor. Captures
+// assembled outside a single agent (the shared-recorder overlap evidence) use
+// it.
+func (r *recorder) redactorApplied(s string) string {
+	if red := r.redactor(); red != nil {
+		return red(s)
+	}
+	return s
+}
+
+// setRedactor attaches the attempt's redactor once its environment exists.
+func (r *recorder) setRedactor(red func(string) string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.redact = red
 }
 
 // classify decodes just enough of the request to record it and choose a
@@ -767,8 +1104,8 @@ func (r *recorder) classify(req *http.Request, body []byte) (upstreamRequest, st
 		Method: req.Method,
 		Path:   req.URL.Path,
 	}
-	fingerprint := sha256.Sum256([]byte(req.Header.Get("Authorization")))
-	rec.AuthFingerprint = hex.EncodeToString(fingerprint[:4])
+	fingerprint := authFingerprint(req.Header.Get("Authorization"))
+	rec.AuthFingerprint = fingerprint
 
 	var generic struct {
 		Model        string            `json:"model"`
@@ -812,12 +1149,6 @@ func (r *recorder) classify(req *http.Request, body []byte) (upstreamRequest, st
 	return rec, kind
 }
 
-func (r *recorder) noteStream(n int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.streamed = append(r.streamed, n)
-}
-
 func (r *recorder) note(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -832,12 +1163,63 @@ func (r *recorder) rewriteSteps(steps []step) {
 	r.steps = steps
 }
 
-// emitted returns the number of text deltas emitted per completed primary
-// generation, in order.
-func (r *recorder) emitted() []int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]int(nil), r.streamed...)
+// ledger returns the turn generations in order, each with the ceiling it
+// declared, the text it emitted, the completion tokens it reported, its finish
+// reason and the running cumulative output of the turn.
+//
+// Tool generations are included: they stream no text but still report
+// completion usage, so a ledger built only from text deltas understates a turn
+// and misaligns generation indexes. Background and title generations are
+// excluded: they are not part of the caller's turn.
+func (r *recorder) ledger() []generation {
+	var out []generation
+	cumulative := 0
+	for _, req := range r.primary() {
+		cap := -1
+		if req.MaxCompletion != nil {
+			cap = *req.MaxCompletion
+		}
+		cumulative += req.Generation.CompletionTokens
+		out = append(out, generation{
+			Seq:              req.Seq,
+			Cap:              cap,
+			EmittedText:      req.Generation.EmittedText,
+			CompletionTokens: req.Generation.CompletionTokens,
+			FinishReason:     req.Generation.FinishReason,
+			Cumulative:       cumulative,
+		})
+	}
+	return out
+}
+
+// cumulative returns the turn's total reported output tokens.
+func (r *recorder) cumulative() int {
+	rows := r.ledger()
+	if len(rows) == 0 {
+		return 0
+	}
+	return rows[len(rows)-1].Cumulative
+}
+
+// ledgerSummary renders the ledger for diagnostics and evidence.
+func ledgerSummary(rows []generation) string {
+	parts := make([]string, 0, len(rows))
+	for _, g := range rows {
+		cap := "none"
+		if c, ok := g.declared(); ok {
+			cap = itoa(c)
+		}
+		parts = append(parts, fmt.Sprintf("#%d cap=%s emitted_text=%d completion=%d finish=%s cumulative=%d",
+			g.Seq, cap, g.EmittedText, g.CompletionTokens, finish(g.FinishReason), g.Cumulative))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func finish(reason string) string {
+	if reason == "" {
+		return "none"
+	}
+	return reason
 }
 
 // requests returns a copy of every recorded request.
@@ -915,13 +1297,15 @@ func (r *recorder) waitDrained(t *testing.T, timeout time.Duration) {
 	t.Fatalf("stalled generation was not cancelled by the agent")
 }
 
-// summary renders the recorded requests for diagnostics and evidence.
+// summary renders the recorded requests for diagnostics. It carries no
+// request content, so it is safe to print on failure.
 func (r *recorder) summary() string {
 	var b strings.Builder
 	for _, req := range r.requests() {
-		fmt.Fprintf(&b, "#%d %s %s kind=%s model=%s tools=%d messages=%d max_completion=%s max_tokens=%s max_output=%s\n",
+		fmt.Fprintf(&b, "#%d %s %s kind=%s model=%s tools=%d messages=%d max_completion=%s max_tokens=%s max_output=%s finish=%s completion=%d\n",
 			req.Seq, req.Method, req.Path, req.Kind, req.Model, req.ToolCount, req.MessageCount,
-			optInt(req.MaxCompletion), optInt(req.MaxTokens), optInt(req.MaxOutput))
+			optInt(req.MaxCompletion), optInt(req.MaxTokens), optInt(req.MaxOutput),
+			finish(req.Generation.FinishReason), req.Generation.CompletionTokens)
 	}
 	return b.String()
 }
@@ -954,8 +1338,6 @@ func itoa(v int) string {
 	}
 	return string(buf[i:])
 }
-
-func osStat(path string) (os.FileInfo, error) { return os.Stat(path) }
 
 func derefString(v *string) string {
 	if v == nil {
@@ -994,32 +1376,30 @@ func chatChunk(w io.Writer, model string, id string, delta map[string]any, finis
 	}
 }
 
-func writeChatText(w http.ResponseWriter, model, text, finish string, tokens int, note func(int)) {
+// writeChatText streams one scripted text generation: Tokens synthetic deltas
+// when the step asks for a token count, otherwise the step's text in a single
+// delta. Both the delta count and the usage block come from step.plan, so the
+// recorded accounting and the wire cannot disagree.
+func writeChatText(w http.ResponseWriter, model string, s step, res generationResult) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	id := "chatcmpl-qual"
 	chatChunk(w, model, id, map[string]any{"role": "assistant"}, nil)
-	emitted := 0
-	if tokens > 0 {
-		for i := 0; i < tokens; i++ {
+	if s.Tokens > 0 {
+		for i := 0; i < s.Tokens; i++ {
 			chatChunk(w, model, id, map[string]any{"content": string(rune('a' + i%26))}, nil)
-			emitted++
 		}
-	} else if text != "" {
-		chatChunk(w, model, id, map[string]any{"content": text}, nil)
-		emitted = 1
+	} else if s.Text != "" {
+		chatChunk(w, model, id, map[string]any{"content": s.Text}, nil)
 	}
-	chatChunk(w, model, id, map[string]any{}, finish)
-	usage := map[string]any{"prompt_tokens": 32, "completion_tokens": emitted, "total_tokens": 32 + emitted}
+	chatChunk(w, model, id, map[string]any{}, res.FinishReason)
+	usage := map[string]any{"prompt_tokens": 32, "completion_tokens": res.CompletionTokens, "total_tokens": 32 + res.CompletionTokens}
 	raw, _ := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{}, "usage": usage})
 	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", raw)
-	if note != nil {
-		note(emitted)
-	}
 }
 
-func writeChatToolCall(w http.ResponseWriter, model string, s step) {
+func writeChatToolCall(w http.ResponseWriter, model string, s step, res generationResult) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	id := "chatcmpl-qual"
@@ -1035,8 +1415,12 @@ func writeChatToolCall(w http.ResponseWriter, model string, s step) {
 			},
 		}},
 	}, nil)
-	chatChunk(w, model, id, map[string]any{}, "tool_calls")
-	usage := map[string]any{"prompt_tokens": 32, "completion_tokens": 8, "total_tokens": 40}
+	chatChunk(w, model, id, map[string]any{}, res.FinishReason)
+	usage := map[string]any{
+		"prompt_tokens":     32,
+		"completion_tokens": res.CompletionTokens,
+		"total_tokens":      32 + res.CompletionTokens,
+	}
 	raw, _ := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{}, "usage": usage})
 	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", raw)
 }
@@ -1067,7 +1451,6 @@ func truncationText(tokens int) string {
 	}
 	return strings.Repeat("z", tokens)
 }
-
 func writeJSONError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -1195,63 +1578,101 @@ func evidenceLabel(name string) string {
 	return strings.Trim(replacer.Replace(name), "_")
 }
 
-// evidence writes a redacted capture into ACP_QUAL_EVIDENCE_DIR when set.
-func evidence(t *testing.T, name string, lines ...string) {
+// runID distinguishes captures produced by different runs of the same test from
+// the same build: overlapping attempts, parallel orders and repeated sweeps must
+// never overwrite each other's evidence.
+var runID = fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+
+// evidencePath is the capture directory, or "" when captures are disabled.
+func evidencePath() string { return os.Getenv(envEvidenceDir) }
+
+// writeEvidenceFile writes one capture, creating its directory. It is a no-op
+// when captures are disabled, and every caller passes text that has already
+// been redacted.
+func writeEvidenceFile(dir, name, body string) {
+	if dir == "" || name == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600)
+}
+
+// evidence writes a redacted capture into ACP_QUAL_EVIDENCE_DIR when set. Every
+// line passes through the attempt's redactor, so no capture can carry a private
+// path, the recorder URL or the recording credential.
+func evidence(t *testing.T, red func(string) string, name string, lines ...string) {
 	t.Helper()
 	dir := os.Getenv(envEvidenceDir)
 	if dir == "" {
 		return
 	}
+	if red == nil {
+		t.Fatalf("refusing to write evidence %s without a redactor", name)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Logf("evidence dir unavailable: %v", err)
 		return
 	}
-	body := strings.Join(lines, "\n") + "\n"
+	body := red(strings.Join(lines, "\n") + "\n")
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 		t.Logf("write evidence %s: %v", name, err)
 	}
 }
 
-// dumpAgentLog writes a bounded stderr tail as evidence.
-func dumpAgentLog(t *testing.T, name string, a *agent) {
+// dumpAgentLog writes a bounded, redacted stderr tail as evidence.
+func dumpAgentLog(t *testing.T, red func(string) string, name string, a *agent) {
 	t.Helper()
-	tail := a.stderr.String()
-	lines := strings.Split(tail, "\n")
+	lines := strings.Split(a.stderr.String(), "\n")
 	if len(lines) > 200 {
 		lines = lines[len(lines)-200:]
 	}
-	evidence(t, name, lines...)
+	evidence(t, red, name, lines...)
 }
 
 // ----------------------------------------------------------------------------
 // misc helpers
 // ----------------------------------------------------------------------------
 
-func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+// assertWorkspaceSeedOnly asserts the private workspace holds exactly the seeded
+// note after the attempt, and returns the observed entries for evidence.
+func assertWorkspaceSeedOnly(t *testing.T, dir string) []string {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("list workspace: %v", err)
 	}
-	t.Fatalf("timed out after %s waiting for %s", timeout, what)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if len(names) != 1 || names[0] != seedFileName {
+		t.Fatalf("workspace not cleaned up: entries %v, want exactly [%s]", names, seedFileName)
+	}
+	return names
 }
 
-// readLines reads a file as trimmed lines, for workspace/DB inspection.
-func readLines(t *testing.T, path string) []string {
+// assertDBFile asserts the private database exists as a regular, non-empty
+// file at exactly the path the agent was told to use, and returns its size.
+// Asserting the directory the file lives in would pass even if the agent wrote
+// nowhere.
+func assertDBFile(t *testing.T, env *envDir) int64 {
 	t.Helper()
-	f, err := os.Open(path)
+	path := env.dbFile()
+	info, err := os.Stat(path)
 	if err != nil {
-		return nil
+		t.Fatalf("private database missing at %s (OPENCODE_DB): %v", path, err)
 	}
-	defer f.Close()
-	var out []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		out = append(out, sc.Text())
+	if info.IsDir() {
+		t.Fatalf("OPENCODE_DB path %s is a directory, want the agent's database file", path)
 	}
-	return out
+	if !info.Mode().IsRegular() {
+		t.Fatalf("OPENCODE_DB path %s is not a regular file: %s", path, info.Mode())
+	}
+	if info.Size() == 0 {
+		t.Fatalf("private database %s is empty", path)
+	}
+	return info.Size()
 }

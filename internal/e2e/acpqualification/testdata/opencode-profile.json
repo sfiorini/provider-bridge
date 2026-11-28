@@ -16,6 +16,16 @@
     ]
   },
   "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.2/opencode-linux-x64.tar.gz",
+      "archive": "opencode-linux-x64.tar.gz",
+      "archiveSha256": "452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66",
+      "binarySha256": "523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4",
+      "platform": "linux/amd64",
+      "libc": "glibc",
+      "interpreter": "/lib64/ld-linux-x86-64.so.2",
+      "role": "shipping"
+    },
     "linux/arm64": {
       "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.2/opencode-linux-arm64.tar.gz",
       "archive": "opencode-linux-arm64.tar.gz",

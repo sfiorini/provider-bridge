@@ -1,4 +1,3 @@
-
 # OpenCode ACP qualification: recorded results (story 1C, 2026-11-28)
 
 This is the story 1C evidence record for the stock OpenCode ACP qualification.
@@ -13,61 +12,119 @@ captured by the harness in `internal/e2e/acpqualification`, which launches the
 real agent and witnesses its behavior from outside: a local recording provider
 sees every upstream generation request, and an HTTP MCP server sees the MCP
 handshake. No real account credentials are involved; the recorder accepts a
-fixed fake key and no provider login is performed.
+fixed fake key, no provider login is performed, and every capture is redacted
+(private paths become `$ENV`/`$WORKSPACE`/`$HOME`, the recorder URL becomes
+`$RECORDER`, the fake key becomes `******`).
 
-### Verified artifact facts
+## Verified artifact facts
 
 | Fact | Value | How it was verified |
 |---|---|---|
 | Agent | OpenCode `2.4.2` | `agentInfo` in the ACP `initialize` result |
 | ACP protocol | `1` | negotiated `protocolVersion` |
-| Shipping archive | `opencode-linux-arm64.tar.gz`, SHA-256 `bf8d18dde87224629341ff398e76c7c17216b9b406affc728b6c1a5c136abf93` | downloaded and hashed; matches the release `SHA256SUMS` |
-| Shipping binary | SHA-256 `4104da08069f6157de98edd609a937ec419eca7252f2d31bc8608060c0834875` | `file`: ELF 64-bit ARM aarch64, glibc, interpreter `/lib/ld-linux-aarch64.so.1`, BuildID `575f3e2c…` |
+| Reference-host archive (`linux/amd64`) | `opencode-linux-x64.tar.gz`, SHA-256 `452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66` | downloaded and hashed; equals the release `SHA256SUMS` |
+| Reference-host binary (`linux/amd64`) | SHA-256 `523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4` | extracted from that archive and hashed; `file`: ELF 64-bit LSB executable, x86-64, glibc, interpreter `/lib64/ld-linux-x86-64.so.2`, BuildID `588d7307…` |
+| Arm shipping archive (`linux/arm64`) | `opencode-linux-arm64.tar.gz`, SHA-256 `bf8d18dde87224629341ff398e76c7c17216b9b406affc728b6c1a5c136abf93` | downloaded and hashed; equals the release `SHA256SUMS` |
+| Arm shipping binary (`linux/arm64`) | SHA-256 `4104da08069f6157de98edd609a937ec419eca7252f2d31bc8608060c0834875` | extracted from that archive and hashed; `file`: ELF 64-bit LSB executable, ARM aarch64, glibc, interpreter `/lib/ld-linux-aarch64.so.1`, BuildID `575f3e2c…` |
+| Archive layout (both Linux artifacts) | exactly one entry, `opencode` | `tar -tzf`; no notice or metadata files |
 | Host artifact used for the runs below | `opencode-darwin-arm64.zip`, archive `d5a8c9fb…`, binary `9b6f58a8…` | same version, different build; digests verified by the harness before launch |
+| Upstream license | MIT, `Copyright (c) 2025 opencode`, SHA-256 `625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b` | fetched from the v2.4.2 tag, vendored at `packaging/opencode/LICENSE.opencode` |
 | MCP capabilities | `http: true`, `sse: false` | ACP `initialize` result |
 
-The reference deployment host is `linux/x86_64`, not `linux/arm64` as this
-document assumed. The `x86_64` artifact
-(`opencode-linux-x64.tar.gz`, SHA-256 `452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66`)
-must be added to the pinned profile, with its own digests, before it is
-qualified for that host.
+The reference deployment host is `linux/x86_64`. Its artifact is now pinned in
+`testdata/opencode-profile.json` as `linux/amd64` with the archive **and** binary
+digests above, and the image recipe selects archive and digests from
+`TARGETARCH` for both `amd64` and `arm64`. What is still missing for those two
+entries is execution, not pinning — see "Open: shipping-image runs".
 
-**Environmental gap, not a result.** The qualification host has no container
-runtime (no `docker`, `podman`, `colima`, `lima` or VM tooling), so the
-containerized shipping artifact was not executed here. `packaging/opencode/`
-carries the exact build/launch recipe and digest checks; the runs below used the
-same version built for the qualification host's own platform. Per-platform
-reproduction of the same suites on the shipping artifact remains required
-before release.
+**Open: shipping-image runs.** The qualification host has no container runtime
+(no `docker`, `podman`, `colima`, `lima` or VM tooling), so neither the
+`linux/amd64` nor the `linux/arm64` shipping artifact was executed, and no image
+was built. `packaging/opencode/` carries the exact build/launch recipe with
+digest and archive-layout checks; the runs below used the same version built for
+the qualification host's own platform (`darwin/arm64`). **Per-platform
+reproduction of these suites on the shipping artifacts remains open and is
+required before release**; nothing in this document should be read as a
+Linux result.
 
-### Commands
+## Selection semantics
+
+The suite is opt-in and its selector semantics are asserted, not assumed:
+
+- `ACP_QUAL_OPENCODE_BIN` points at the pinned agent binary. The harness hashes
+  it and fails on a digest mismatch.
+- A `-run` selector that names **some** qualification tests (not all of them)
+  was a deliberate request: those tests **fail** when the variable is absent.
+- No selector, or a selector matching every qualification test (e.g.
+  `go test -tags=e2e ./...`), is a sweep: the artifact-gated tests **skip**, so
+  CI and hosts without the artifact stay green.
+- `TestQualificationSelection`, `TestQualificationTestList`, `TestEvidenceRedaction`
+  and `TestProfileDescriptor` never launch the agent and always run.
+
+## Commands
 
 ```sh
-# Agent binary (digest verified by the harness before any process starts)
+# The profile/descriptor facts, the selector rule and redaction: no artifact needed
+go test -tags=e2e ./internal/e2e/acpqualification -count=1 -v
+
+# Story 1A (digest verified by the harness before any process starts)
 ACP_QUAL_OPENCODE_BIN=/path/to/opencode \
 ACP_QUAL_OPENCODE_ARTIFACT=darwin/arm64 \
 ACP_QUAL_EVIDENCE_DIR=/tmp/acpqual \
 go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeProfile$' -count=1 -v
 
+# Story 1B
 ACP_QUAL_OPENCODE_BIN=/path/to/opencode \
 ACP_QUAL_EVIDENCE_DIR=/tmp/acpqual \
 go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeBudget$' -count=1 -v
 
-# The Messages cap gate, expected to fail on the stock artifact
+# Story 1C, stock-negative half: asserts the recorded regressions on the stock
+# artifact and passes when they are present
 ACP_QUAL_OPENCODE_BIN=/path/to/opencode \
+ACP_QUAL_EVIDENCE_DIR=/tmp/acpqual \
+go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGateStock$' -count=1 -v
+
+# Story 1C, positive half: a gate for a candidate build that claims a per-turn
+# Messages budget. Skips without the opt-in, and fails with GATE OPEN on stock
+ACP_QUAL_OPENCODE_BIN=/path/to/candidate/opencode \
+ACP_QUAL_OPENCODE_CANDIDATE=1 \
 go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGate$' -count=1 -v
 ```
 
-The suite is opt-in. Selecting a test without `ACP_QUAL_OPENCODE_BIN` fails;
-running the package without selecting a test skips.
+The 1C halves are deliberately separate: the stock-negative test asserts *what
+the stock artifact does* (and fails loudly if that ever changes, which is the
+signal to re-run the 1C decision), while the positive gate asserts the property
+Messages needs and is only meaningful for a candidate. Neither can be satisfied
+by the other.
 
-### Stock results
+## Accounting model
 
-`TestOpenCodeProfile` (story 1A) passes in ~1.3 s. It records:
+Every generation's accounting is written into the request record before the
+stream starts, so nothing depends on two parallel slices staying aligned:
+
+| Field | Meaning |
+|---|---|
+| `maxCompletionTokens` | the ceiling that generation declared (absent on the Responses wire) |
+| `emittedTextDeltas` | text deltas streamed |
+| `completionTokens` | completion tokens the provider reported in its usage block |
+| `finishReason` | `stop`, `length`, `tool_calls`, or none for a cancelled stream |
+| `cumulative` | running sum of `completionTokens` over the turn's primary generations |
+
+Tool generations are included: they stream no text but still consume output. The
+turn's total is therefore the sum over **all** primary generations, and a
+generation counts as starting "after the budget was consumed" when the cumulative
+total *before* it already reached the ceiling. Title/background generations are
+recorded and excluded from turn accounting.
+
+## Stock results (reproduced 2026-11-28 on `darwin/arm64`)
+
+The pinned host binary (`9b6f58a8…`) was executed for all four suites below.
+
+`TestOpenCodeProfile` (story 1A): **PASS** (1.28 s). It records:
 
 - ACP v1 negotiated, `agentInfo` `OpenCode 2.4.2`.
 - The model option advertised 12 offers in the recorded run (the count depends on
-  the host catalog); it includes both pinned offers, and the pinned default
+  the host catalog); both pinned offers appear, and the pinned default
   `recorder/rec-a` is reported as `currentValue`.
 - HTTP MCP negotiation: `server/discover`, `initialize`,
   `notifications/initialized` and `tools/list` reached the loopback MCP server
@@ -78,9 +135,13 @@ running the package without selecting a test skips.
 - `session/set_config_option(model, recorder/rec-b)` returns `currentValue`
   `recorder/rec-b`, and the next prompt's generation reaches the recording
   provider as `POST /v1/chat/completions` with `model: rec-b` and the pinned
-  bearer credential. This is the independent upstream witness.
+  bearer credential (witnessed by fingerprint). This is the independent upstream
+  witness.
 - An invalid selection (`unpinned/no-such-model`) is rejected with JSON-RPC
   `-32602 model not found`, and no generation follows.
+- After shutdown: the process group is empty, `OPENCODE_DB` exists as a regular
+  non-empty file (13.4 MiB, `assistant:1,idle:1,model-switched:1,user:1`), and
+  the workspace holds exactly its seeded `note.txt`.
 
 Two stock behaviors matter for later stories:
 
@@ -93,47 +154,68 @@ Two stock behaviors matter for later stories:
    response reflects the agent's local selection; the authoritative check is the
    upstream identity the provider records.
 
-`TestOpenCodeBudget` (story 1B) passes in ~7 s. Caps 8 and 31 are applied to the
-same offer (`recorder/rec-a`) in two overlapping attempts, launched in both
-orders. Every generation carried the exact configured ceiling
-(`max_completion_tokens: 8` and `31` respectively, `31` first and `8` first),
-and the agent reports `max_tokens` when an upstream truncation is the terminal
-step.
+`TestOpenCodeBudget` (story 1B): **PASS** (7.7 s).
 
-`TestOpenCodeMessagesCapGate` **fails on the stock artifact**, which is the
-recorded gate result. With `limit.output: 8`, a tool result and a truncated
-second generation, the upstream boundary shows three generations with
+- `overlapping-caps-same-offer/launch-8-then-31` and `…/launch-31-then-8`
+  **PASS**. Both attempts share one recorder and an identical provider
+  configuration (same base URL, model, credential, package); only
+  `limit.output` differs, which the test asserts. Attempt A is fully prepared
+  before B starts, one barrier releases both prompts, and the recorder holds each
+  attempt's first generation until both ceilings have arrived, so overlap is
+  guaranteed by construction. The recorded ledger shows the interleaving:
+  `#2 cap=31 … finish=length`, `#3 cap=8 … finish=length`, `#5 cap=8 finish=stop`,
+  `#6 cap=31 finish=stop`; the overlap assertion (each attempt's first generation
+  recorded before the other attempt's prompt returned) held in both launch
+  orders.
+- `tool-step-second-generation` **PASS**. Ledger: `#1 cap=8 completion=8
+  finish=tool_calls cumulative=8`, `#3 cap=8 completion=8 finish=length
+  cumulative=16`, `#4 cap=8 completion=1 finish=stop cumulative=17`. The tool
+  generation is counted, so the turn total is 17 against a ceiling of 8, and the
+  agent continued the turn on its own after the truncation.
+- `tool-step-natural-stop`, `natural-stop` **PASS**: a natural follow-up stop
+  reports `end_turn` and the last generation reports `finish=stop`.
+- `builtin-openai-provider-omits-limit` **PASS**: on the builtin `openai`
+  provider route (`POST /v1/responses`) the recorded body keys are
+  `include,input,model,prompt_cache_key,store,stream,tools` — no
+  `max_output_tokens`, `max_tokens` or `max_completion_tokens`. The configured
+  model limit is not an enforceable per-generation cap on that route.
+- `cancellation-and-clean-relaunch` **PASS**: `session/cancel`
+  mid-generation yields `stopReason: cancelled`, the stalled upstream request is
+  closed, no further generation is issued, the process group is empty after
+  shutdown, the private database records the cancelled turn
+  (`assistant:1,idle:1,model-switched:1,user:1`), the workspace still contains
+  only its seeded file, and a fresh launch on the same private database and
+  config completes a new turn normally.
+
+`TestOpenCodeMessagesCapGateStock` (story 1C, stock-negative): **PASS**, which
+is the recorded gate result. With `limit.output: 8`, a tool result and a
+truncated second generation, the upstream boundary shows three generations with
 `max_completion_tokens: 8, 8, 8`:
 
 ```
-#1 primary  messages=2 tools=12 max_completion_tokens=8    -> tool call (read)
-#3 primary  messages=4 tools=12 max_completion_tokens=8    -> upstream truncates at 8 ("length")
-#4 primary  messages=6 tools=12 max_completion_tokens=8    -> agent continues the turn on its own
+#1 primary messages=2 tools=12 max_completion_tokens=8 completion=8  finish=tool_calls
+#3 primary messages=4 tools=12 max_completion_tokens=8 completion=8  finish=length
+#4 primary messages=6 tools=12 max_completion_tokens=8 completion=1  finish=stop
 ```
 
 The follow-up is the agent's own continuation: it injects
 "Your last response hit the output token limit (stop reason: length)…" and
 re-sends the full ceiling while the remaining budget is zero. Cumulative output
-(9 tokens observed against a cap of 8) is therefore not bounded per turn, and
-the terminal `stopReason` is `end_turn`, which hides the earlier truncation.
-The same shape appears without a tool step: a truncated turn is continued, with
-each generation carrying the full ceiling again.
+(17 completion tokens against a ceiling of 8) is therefore not bounded per turn,
+and the terminal `stopReason` is `end_turn`, which hides the earlier truncation.
 
-On the builtin `openai` provider route (`POST /v1/responses`) the stock build
-forwards **no** output limit at all: with `limit.output: 8` the recorded body
-keys are `include,input,model,prompt_cache_key,store,stream,tools` — no
-`max_output_tokens`, `max_tokens` or `max_completion_tokens`. The configured
-model limit is not an enforceable per-generation cap on that route.
+`TestOpenCodeMessagesCapGate` (story 1C, positive): **fails on the stock
+artifact**, as the gate requires — the negative control for the separation above.
+Run with `ACP_QUAL_OPENCODE_CANDIDATE=1` against the pinned binary it reports:
 
-Cancellation behaves correctly: `session/cancel` mid-generation yields
-`stopReason: cancelled`, the stalled upstream request is closed, no further
-generation is issued, the process group is empty after shutdown (no orphaned
-private server), the private database records the cancelled turn
-(`assistant:1,idle:1,model-switched:1,user:1`), the workspace still contains only
-its seeded file, and a fresh launch on the same private database and config
-completes a new turn normally.
+```
+GATE OPEN: generation #3 started after the turn consumed its 8-token budget (cumulative before it: 8)
+```
 
-### Effective per-wire eligibility
+Without `ACP_QUAL_OPENCODE_CANDIDATE` the same test skips, so a stock run cannot
+be mistaken for a passed gate.
+
+## Effective per-wire eligibility
 
 | Wire | Eligibility | Reason |
 |---|---|---|
@@ -141,22 +223,26 @@ completes a new turn normally.
 | Chat Completions | Eligible for later wire qualification (story 4C) | Same, with the per-generation ceiling and its cumulative limitation recorded above; usage must be read from the upstream, not assumed. |
 | Anthropic Messages | **Excluded** | `max_tokens` requires a bounded, per-turn budget. Stock OpenCode forwards a per-generation ceiling only, continues a truncated turn with the full ceiling again, and reports the truncation only when it is the last step. ACP-only Messages requests must return a native 400 naming `max_tokens`; mixed wrappers use an eligible HTTP member with zero ACP turns. |
 
-This is the approved two-wire branch. No prototype patch is proposed in this
-milestone: a cumulative budget would have to be enforced across the agent's
-own continuation loop, which stock configuration cannot express, and the
-consumer-facing requirement is satisfied by HTTP Messages plus the two ACP
-wires. Story 4C owns the wire tests, including the Messages rejection and the
-mixed-wrapper HTTP fallback.
+This is the approved two-wire branch, and it holds on the stock artifact with the
+corrected accounting (17 tokens against a ceiling of 8, tool generation
+included). No prototype patch is proposed in this milestone: a cumulative budget
+would have to be enforced across the agent's own continuation loop, which stock
+configuration cannot express, and the consumer-facing requirement is satisfied
+by HTTP Messages plus the two ACP wires. Story 4C owns the wire tests, including
+the Messages rejection and the mixed-wrapper HTTP fallback.
 
-### Residual limitations
+## Residual limitations
 
-- The containerized Linux/arm64 shipping artifact was not executed on the
-  qualification host (no container runtime). Both Q tests must be repeated on
-  it, and on the `linux/x86_64` artifact the reference host actually needs.
+- **Open:** the `linux/amd64` and `linux/arm64` shipping artifacts were not
+  executed (no container runtime on the qualification host) and the image has not
+  been built, so no image digest exists. Both suites must be repeated on both
+  shipping artifacts before release.
 - Background generations are real: the agent runs a title generation per
-  session (a tool-free request whose body contains the title instructions).
-  The harness records and classifies it rather than assuming a single request
-  per turn; any consumer-facing accounting must do the same.
+  session (a tool-free request whose body contains the title instructions). The
+  harness records and classifies it rather than assuming a single request per
+  turn; any consumer-facing accounting must do the same.
 - Permission callbacks were not exercised: an in-workspace `read` needed no
   permission prompt on the stock default agent. Story 4C owns the denied
   permission case.
+- One recording provider instance can only witness one agent build at a time; a
+  cross-architecture comparison has to be run per artifact, not in one process.

@@ -62,8 +62,20 @@ Full request/response conversion against mock upstreams. Files:
 Run them in mock mode with no keys:
 
 ```bash
+# The whole tagged tree is safe without external artifacts: opt-in suites skip
+go test -tags=e2e ./...
+# Just the protocol tree
 go test -tags=e2e ./internal/e2e/... -v -count=1
 ```
+
+One package in this tree is artifact-gated rather than mocked:
+`internal/e2e/acpqualification` launches a pinned, digest-verified OpenCode
+agent. It is opt-in and its selector semantics are asserted
+(`TestQualificationSelection`): a `-run` selector that names some of its tests
+makes them fail without `ACP_QUAL_OPENCODE_BIN`, while a full sweep skips them.
+Its descriptor, selector and redaction tests need no artifact and always run. See
+[ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md) and
+[`packaging/opencode/README.md`](../packaging/opencode/README.md).
 
 For a real-provider run, copy `.env.test.example` to `.env.test` and fill in
 keys. `TestMain` walks up from the working directory to find `.env.test`; OS
