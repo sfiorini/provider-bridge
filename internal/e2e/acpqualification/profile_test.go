@@ -200,6 +200,7 @@ func TestOpenCodeProfile(t *testing.T) {
 	if len(denied) != 0 {
 		t.Logf("denied capability calls during plain turn: %v", denied)
 	}
+	assertOnlyTitleBackground(t, rec)
 
 	// --- invalid selection suppresses generation ----------------------------
 	if _, err := agent.selectModel(ctx, t, session, "unpinned/no-such-model"); err == nil {
@@ -253,6 +254,7 @@ func TestOpenCodeProfile(t *testing.T) {
 		"private db: "+env.dbFile()+" size="+itoa(int(dbSize))+" messages="+itoa(messages)+" types="+strings.Join(types, ","),
 		"workspace entries: "+strings.Join(workspace, ",")+" (seed only)",
 	)
+	assertEvidenceClean(t, []*envDir{env}, rec.baseURL(), rec.srv.URL, mcp.url())
 }
 
 func selectedModel(slug string) string {

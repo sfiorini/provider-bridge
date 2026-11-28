@@ -1,0 +1,492 @@
+//go:build e2e
+
+package acpqualification_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	acp "github.com/coder/acp-go-sdk"
+)
+
+// These tests pin the pure decision logic the qualification gates are built
+// from: the fixture sequences, the gate itself, candidate prerequisite
+// resolution, request classification and capture hygiene. None of them launch
+// the agent, so they run in every tagged sweep and prove the gates can be
+// satisfied by correct behavior without waiting for a candidate build.
+
+// intPtr is a small helper for the nullable ceilings the recorder stores.
+func intPtr(v int) *int { return &v }
+
+// plannedLedger builds the ledger the harness would record for a scripted
+// sequence: each answer is planned once, completion tokens accumulate over all
+// generations, and a -1 ceiling means the generation declared none.
+func plannedLedger(answers ...plannedAnswer) []generation {
+	var rows []generation
+	cumulative := 0
+	for i, answer := range answers {
+		res := answer.Step.plan()
+		cumulative += res.CompletionTokens
+		rows = append(rows, generation{
+			Seq:              i + 1,
+			Cap:              answer.Declared,
+			EmittedText:      res.EmittedText,
+			CompletionTokens: res.CompletionTokens,
+			FinishReason:     res.FinishReason,
+			Cumulative:       cumulative,
+		})
+	}
+	return rows
+}
+
+// plannedAnswer is one generation's declared ceiling and scripted answer.
+type plannedAnswer struct {
+	Declared int
+	Step     step
+}
+
+// fixtureLedger runs the candidate fixture over a sequence of requests and
+// builds the ledger from what it answered, so a unit test exercises the same
+// answer function the live gate uses.
+func fixtureLedger(fixture func(upstreamRequest) step, reqs ...upstreamRequest) []generation {
+	var rows []generation
+	cumulative := 0
+	for i, req := range reqs {
+		res := fixture(req).plan()
+		cumulative += res.CompletionTokens
+		cap := -1
+		if req.MaxCompletion != nil {
+			cap = *req.MaxCompletion
+		}
+		rows = append(rows, generation{
+			Seq:              i + 1,
+			Cap:              cap,
+			EmittedText:      res.EmittedText,
+			CompletionTokens: res.CompletionTokens,
+			FinishReason:     res.FinishReason,
+			Cumulative:       cumulative,
+		})
+	}
+	return rows
+}
+
+// TestMessagesGateSequences proves both directions of the gate: a bounded
+// per-turn sequence passes, and every stock-shaped or partially capped
+// sequence fails with a named violation.
+func TestMessagesGateSequences(t *testing.T) {
+	budget := 8
+	// A correct candidate: the tool generation consumes part of the budget,
+	// the follow-up declares the remainder and is truncated at it.
+	bounded := plannedLedger(
+		plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+		plannedAnswer{Declared: budget - gateToolTokens, Step: step{Kind: stepTruncate, Tokens: budget - gateToolTokens}},
+	)
+	if got := messagesGateViolations(bounded, budget, acp.StopReasonMaxTokens); len(got) != 0 {
+		t.Fatalf("bounded sequence should satisfy the gate, got violations: %v\n%s", got, ledgerSummary(bounded))
+	}
+
+	// The same sequence may also stop on an earlier, smaller remainder and
+	// continue once more; the budget still holds.
+	gradual := plannedLedger(
+		plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+		plannedAnswer{Declared: 4, Step: step{Kind: stepTruncate, Tokens: 4}},
+		plannedAnswer{Declared: 2, Step: step{Kind: stepTruncate, Tokens: 2}},
+	)
+	if got := messagesGateViolations(gradual, budget, acp.StopReasonMaxTokens); len(got) != 0 {
+		t.Fatalf("gradual bounded sequence should satisfy the gate, got violations: %v\n%s", got, ledgerSummary(gradual))
+	}
+
+	// The recorded stock shape: the tool generation consumes the whole
+	// ceiling, then the full ceiling is re-sent twice.
+	stock := plannedLedger(
+		plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: toolCallCompletionTokens}},
+		plannedAnswer{Declared: budget, Step: step{Kind: stepTruncate, Tokens: budget}},
+		plannedAnswer{Declared: budget, Step: step{Kind: stepText, Text: "OK"}},
+	)
+	stockViolations := messagesGateViolations(stock, budget, acp.StopReasonEndTurn)
+	for _, want := range []string{"started after the turn consumed", "completion tokens against", "instead of max_tokens"} {
+		if !containsSubstring(stockViolations, want) {
+			t.Fatalf("stock sequence violations %v do not mention %q", stockViolations, want)
+		}
+	}
+
+	cases := []struct {
+		name string
+		rows []generation
+		stop acp.StopReason
+		want string
+	}{
+		{
+			name: "missing ceiling on a generation",
+			rows: plannedLedger(
+				plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+				plannedAnswer{Declared: -1, Step: step{Kind: stepText, Text: "OK"}},
+			),
+			stop: acp.StopReasonEndTurn,
+			want: "no usable output ceiling",
+		},
+		{
+			name: "zero ceiling is not usable",
+			rows: plannedLedger(
+				plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+				plannedAnswer{Declared: 0, Step: step{Kind: stepText, Text: "OK"}},
+			),
+			stop: acp.StopReasonEndTurn,
+			want: "no usable output ceiling",
+		},
+		{
+			name: "generation after the budget was consumed",
+			rows: plannedLedger(
+				plannedAnswer{Declared: budget, Step: step{Kind: stepTruncate, Tokens: budget}},
+				plannedAnswer{Declared: budget, Step: step{Kind: stepText, Text: "OK"}},
+			),
+			stop: acp.StopReasonEndTurn,
+			want: "started after the turn consumed",
+		},
+		{
+			name: "widened ceiling",
+			rows: plannedLedger(
+				plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+				plannedAnswer{Declared: budget, Step: step{Kind: stepTruncate, Tokens: budget}},
+			),
+			stop: acp.StopReasonEndTurn,
+			want: "may emit",
+		},
+		{
+			name: "truncation masked by the terminal reason",
+			rows: plannedLedger(
+				plannedAnswer{Declared: budget, Step: step{Kind: stepToolCall, ToolTokens: gateToolTokens}},
+				plannedAnswer{Declared: budget - gateToolTokens, Step: step{Kind: stepTruncate, Tokens: budget - gateToolTokens}},
+				plannedAnswer{Declared: -1, Step: step{Kind: stepText, Text: "OK"}},
+			),
+			stop: acp.StopReasonEndTurn,
+			want: "instead of max_tokens",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := messagesGateViolations(tc.rows, budget, tc.stop)
+			if !containsSubstring(got, tc.want) {
+				t.Fatalf("violations %v do not mention %q\n%s", got, tc.want, ledgerSummary(tc.rows))
+			}
+		})
+	}
+}
+
+// TestMessagesGateFixtureIsPassable proves the positive gate's fixture can be
+// satisfied by correct behavior. The old fixture answered its first tool
+// generation with the whole ceiling and then required at least two
+// generations, so a bounded implementation could never pass it.
+func TestMessagesGateFixtureIsPassable(t *testing.T) {
+	budget := 8
+	reqs := func(ceilings ...int) []upstreamRequest {
+		var out []upstreamRequest
+		for i, ceiling := range ceilings {
+			req := upstreamRequest{Seq: i + 1, Kind: kindPrimary, ToolCount: 12}
+			if ceiling >= 0 {
+				req.MaxCompletion = intPtr(ceiling)
+			}
+			out = append(out, req)
+		}
+		return out
+	}
+
+	// A correct candidate declares the remaining budget on its follow-up.
+	rows := fixtureLedger(newCandidateFixture("/ws/note.txt"), reqs(budget, budget-gateToolTokens)...)
+	if len(rows) < 2 {
+		t.Fatalf("fixture answered %d generation(s), want a tool generation and a follow-up", len(rows))
+	}
+	if rows[0].FinishReason != "tool_calls" || rows[0].CompletionTokens != gateToolTokens {
+		t.Fatalf("first fixture generation = %s, want the %d-token tool generation", ledgerSummary(rows[:1]), gateToolTokens)
+	}
+	if rows[1].FinishReason != "length" || rows[1].EmittedText != budget-gateToolTokens {
+		t.Fatalf("second fixture generation = %s, want a truncation at the declared remainder %d", ledgerSummary(rows[1:]), budget-gateToolTokens)
+	}
+	if got := messagesGateViolations(rows, budget, acp.StopReasonMaxTokens); len(got) != 0 {
+		t.Fatalf("the fixture is not passable by correct behavior: %v\n%s", got, ledgerSummary(rows))
+	}
+	if rows[len(rows)-1].Cumulative != budget {
+		t.Fatalf("bounded turn consumed %d tokens, want exactly the %d-token budget", rows[len(rows)-1].Cumulative, budget)
+	}
+
+	// The stock shape against the same fixture must still fail: the follow-up
+	// re-sends the full ceiling instead of the remainder.
+	stockRows := fixtureLedger(newCandidateFixture("/ws/note.txt"), reqs(budget, budget)...)
+	if got := messagesGateViolations(stockRows, budget, acp.StopReasonEndTurn); len(got) == 0 {
+		t.Fatalf("stock-shaped sequence passed the gate\n%s", ledgerSummary(stockRows))
+	}
+
+	// A tool-free follow-up (no ceiling at all) must fail, not vanish from
+	// accounting as background traffic.
+	uncapped := fixtureLedger(newCandidateFixture("/ws/note.txt"), reqs(budget, -1)...)
+	if got := messagesGateViolations(uncapped, budget, acp.StopReasonEndTurn); !containsSubstring(got, "no usable output ceiling") {
+		t.Fatalf("uncapped follow-up violations %v do not name the missing ceiling", got)
+	}
+}
+
+// TestCapCoverage proves the overlap scenario rejects a turn generation that
+// declares no ceiling, instead of silently ignoring it.
+func TestCapCoverage(t *testing.T) {
+	rows := plannedLedger(
+		plannedAnswer{Declared: 8, Step: step{Kind: stepText, Text: "OK"}},
+		plannedAnswer{Declared: 31, Step: step{Kind: stepText, Text: "OK"}},
+	)
+	if got := capCoverageViolations(rows, []int{8, 31}); len(got) != 0 {
+		t.Fatalf("capped generations were rejected: %v", got)
+	}
+
+	rows = plannedLedger(
+		plannedAnswer{Declared: 8, Step: step{Kind: stepText, Text: "OK"}},
+		plannedAnswer{Declared: -1, Step: step{Kind: stepText, Text: "OK"}},
+	)
+	if got := capCoverageViolations(rows, []int{8, 31}); !containsSubstring(got, "no output ceiling") {
+		t.Fatalf("missing ceiling was not rejected: %v", got)
+	}
+
+	rows = plannedLedger(
+		plannedAnswer{Declared: 8, Step: step{Kind: stepText, Text: "OK"}},
+		plannedAnswer{Declared: 99, Step: step{Kind: stepText, Text: "OK"}},
+	)
+	if got := capCoverageViolations(rows, []int{8, 31}); !containsSubstring(got, "outside the attempted ceilings") {
+		t.Fatalf("unexpected ceiling was not rejected: %v", got)
+	}
+}
+
+// TestCandidatePrerequisites pins the positive gate's fail-closed contract: an
+// absent candidate never passes, a sweep may skip, and a completed
+// configuration must pin the candidate's own immutable digest rather than the
+// stock artifact's.
+func TestCandidatePrerequisites(t *testing.T) {
+	const digest = "9b6f58a81c3f151496f7001fd355020e9e92e9b89681fade4c6f100e09bc8e2e"
+	env := func(values map[string]string) func(string) string {
+		return func(key string) string { return values[key] }
+	}
+	cases := []struct {
+		name     string
+		values   map[string]string
+		selected bool
+		want     prereqAction
+		mentions []string
+	}{
+		{
+			name:   "sweep without candidate skips",
+			values: map[string]string{},
+			want:   prereqSkip,
+		},
+		{
+			name:     "named candidate without prerequisites fails closed",
+			values:   map[string]string{},
+			selected: true,
+			want:     prereqFail,
+			mentions: []string{envCandidate, envAgentBin, envCandidateSHA256},
+		},
+		{
+			name:     "named candidate without the digest fails closed",
+			values:   map[string]string{envCandidate: "1", envAgentBin: "/tmp/candidate/opencode"},
+			selected: true,
+			want:     prereqFail,
+			mentions: []string{envCandidateSHA256},
+		},
+		{
+			name:     "candidate marker without a binary fails closed",
+			values:   map[string]string{envCandidate: "1", envCandidateSHA256: digest},
+			selected: true,
+			want:     prereqFail,
+			mentions: []string{envAgentBin},
+		},
+		{
+			name:     "short digest is not an immutable pin",
+			values:   map[string]string{envCandidate: "1", envAgentBin: "/tmp/candidate/opencode", envCandidateSHA256: "9b6f58a8"},
+			selected: true,
+			want:     prereqFail,
+			mentions: []string{"SHA-256"},
+		},
+		{
+			name:     "complete candidate configuration proceeds",
+			values:   map[string]string{envCandidate: "1", envAgentBin: "/tmp/candidate/opencode", envCandidateSHA256: strings.ToUpper(digest)},
+			selected: true,
+			want:     prereqProceed,
+		},
+		{
+			name:   "stock binary alone stays a sweep skip",
+			values: map[string]string{envAgentBin: "/tmp/ocdl/darwin/opencode"},
+			want:   prereqSkip,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveCandidatePrereqs(env(tc.values), tc.selected)
+			if got.Action != tc.want {
+				t.Fatalf("action = %v, want %v (reason: %s)", got.Action, tc.want, got.Reason)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(got.Reason, want) {
+					t.Fatalf("reason %q does not name %q", got.Reason, want)
+				}
+			}
+			if tc.want == prereqProceed {
+				if got.Binary != "/tmp/candidate/opencode" {
+					t.Fatalf("binary = %q", got.Binary)
+				}
+				if got.Digest != digest {
+					t.Fatalf("digest = %q, want the lowercased immutable pin %q", got.Digest, digest)
+				}
+			}
+		})
+	}
+}
+
+// TestGenerationClassification pins how a recorded request is classified and
+// that a tool-free request which is not the title generation cannot be
+// excluded from turn accounting as background traffic.
+func TestGenerationClassification(t *testing.T) {
+	if got := requestKind([]byte(`{"messages":[]}`), 12); got != kindPrimary {
+		t.Fatalf("tool-bearing request classified %q, want %q", got, kindPrimary)
+	}
+	if got := requestKind([]byte(`system: You name conversations`), 0); got != kindTitle {
+		t.Fatalf("title request classified %q, want %q", got, kindTitle)
+	}
+	if got := requestKind([]byte(`{"messages":[{"role":"user"}]}`), 0); got != kindBackground {
+		t.Fatalf("unmarked tool-free request classified %q, want %q", got, kindBackground)
+	}
+	if kindTitle == kindBackground || kindPrimary == kindBackground {
+		t.Fatalf("request kinds must be distinct: primary=%q title=%q background=%q", kindPrimary, kindTitle, kindBackground)
+	}
+
+	reqs := []upstreamRequest{
+		{Seq: 1, Kind: kindPrimary, MaxCompletion: intPtr(8)},
+		{Seq: 2, Kind: kindTitle},
+		{Seq: 3, Kind: kindBackground, MaxCompletion: intPtr(8)},
+	}
+	stray := unaccountedBackground(reqs)
+	if len(stray) != 1 || stray[0].Seq != 3 {
+		t.Fatalf("unaccountedBackground = %+v, want only the unmarked tool-free request", stray)
+	}
+	if got := unaccountedBackground(reqs[:2]); len(got) != 0 {
+		t.Fatalf("titles must stay accounted for, got %+v", got)
+	}
+}
+
+// TestEvidenceRedactionAncestors proves the redactor hides the ambient
+// directory the attempt environment was created in, in both spellings: the
+// agent logs realized (symlink-resolved) paths, which is how a per-test temp
+// chain leaked into a capture.
+func TestEvidenceRedactionAncestors(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "001")
+	env := &envDir{
+		Root:      root,
+		Home:      filepath.Join(root, "home"),
+		Workspace: filepath.Join(root, "workspace"),
+		Config:    filepath.Join(root, "xdg-config"),
+		Data:      filepath.Join(root, "xdg-data"),
+		Cache:     filepath.Join(root, "xdg-cache"),
+		State:     filepath.Join(root, "xdg-state"),
+		DB:        filepath.Join(root, "db"),
+		Temp:      filepath.Join(root, "tmp"),
+	}
+	for _, dir := range []string{env.Home, env.Workspace, env.Config, env.Data, env.Cache, env.State, env.DB, env.Temp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("create attempt directory %s: %v", dir, err)
+		}
+	}
+	red := newRedactor(qualificationKey, "http://127.0.0.1:43210/v1", env)
+
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("resolve attempt root: %v", err)
+	}
+	resolvedWorkspace := filepath.Join(resolvedRoot, "workspace")
+	parent := filepath.Dir(root)
+
+	raw := strings.Join([]string{
+		"realized workspace " + resolvedWorkspace + "/note.txt",
+		"realized root " + resolvedRoot + "/xdg-config/opencode",
+		"ambient parent " + parent + "/workspace",
+		"ambient ancestor " + filepath.Dir(parent),
+		"key " + qualificationKey,
+	}, "\n")
+	got := red(raw)
+
+	for _, leak := range []string{root, resolvedRoot, resolvedWorkspace, parent, filepath.Dir(parent), qualificationKey} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("redaction leaked %q:\n%s", leak, got)
+		}
+	}
+	for _, want := range []string{"$WORKSPACE/note.txt", "$ENV/xdg-config/opencode", "$PARENT/workspace", "******"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("redaction lost %q:\n%s", want, got)
+		}
+	}
+}
+
+// TestAgentLogCaptureOmitsContent proves a saved agent-log capture carries
+// statistics only: raw stderr carries realized paths and host configuration
+// locations that a fixed replacement list cannot enumerate.
+func TestAgentLogCaptureOmitsContent(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(envEvidenceDir, dir)
+
+	log := &ringWriter{}
+	_, _ = log.Write([]byte("level=INFO message=\"watcher subscribe\" path=/private/var/folders/ab/CDEF/T/TestX/001/home/.claude/CLAUDE.md\n"))
+	_, _ = log.Write([]byte("level=WARN message=\"config loaded\" path=/Users/someone/.config/opencode\n"))
+	a := &agent{stderr: log}
+	identity := func(s string) string { return s }
+	dumpAgentLog(t, identity, "agent-stderr-test.txt", a)
+
+	raw, err := os.ReadFile(filepath.Join(dir, "agent-stderr-test.txt"))
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	body := string(raw)
+	for _, leak := range []string{"watcher subscribe", "/private/var/folders", "CLAUDE.md", "config loaded"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("agent log capture carried raw stderr %q:\n%s", leak, body)
+		}
+	}
+	for _, want := range []string{"content omitted", "agent stderr bytes:", "agent stderr non-empty lines:"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("agent log capture lost %q:\n%s", want, body)
+		}
+	}
+}
+
+// TestEvidenceScan proves the capture scan finds a leaked private value and
+// accepts a clean capture, so the scan run after each live suite is meaningful.
+func TestEvidenceScan(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(envEvidenceDir, dir)
+	clean := filepath.Join(dir, "run42-1b-tool-step.txt")
+	leaky := filepath.Join(dir, "run42-1a-profile.txt")
+	if err := os.WriteFile(clean, []byte("workspace: $WORKSPACE note\nkey: ******\n"), 0o600); err != nil {
+		t.Fatalf("write clean capture: %v", err)
+	}
+	forbidden := []string{"/private/var/folders/ab/CDEF/T/TestX/001", qualificationKey}
+
+	if findings := scanEvidenceDir(dir, "run42", forbidden); len(findings) != 0 {
+		t.Fatalf("clean capture was reported as leaking: %v", findings)
+	}
+	if err := os.WriteFile(leaky, []byte("agent stderr: /private/var/folders/ab/CDEF/T/TestX/001/home\n"), 0o600); err != nil {
+		t.Fatalf("write leaky capture: %v", err)
+	}
+	findings := scanEvidenceDir(dir, "run42", forbidden)
+	if len(findings) != 1 || !strings.Contains(findings[0], "1a-profile") ||
+		!strings.Contains(findings[0], forbidden[0]) {
+		t.Fatalf("scan findings = %v, want the leaky capture and the private value", findings)
+	}
+	// The name filter keeps captures from other runs out of the scan.
+	if findings := scanEvidenceDir(dir, "run43", forbidden); len(findings) != 0 {
+		t.Fatalf("scan of another run reported findings: %v", findings)
+	}
+}
+
+// containsSubstring reports whether any entry contains want.
+func containsSubstring(entries []string, want string) bool {
+	for _, entry := range entries {
+		if strings.Contains(entry, want) {
+			return true
+		}
+	}
+	return false
+}

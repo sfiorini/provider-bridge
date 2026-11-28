@@ -73,7 +73,11 @@ One package in this tree is artifact-gated rather than mocked:
 agent. It is opt-in and its selector semantics are asserted
 (`TestQualificationSelection`): a `-run` selector that names some of its tests
 makes them fail without `ACP_QUAL_OPENCODE_BIN`, while a full sweep skips them.
-Its descriptor, selector and redaction tests need no artifact and always run. See
+Its descriptor, selector and redaction tests need no artifact and always run.
+Its positive Messages gate additionally needs a candidate build pinned by its
+own `ACP_QUAL_OPENCODE_CANDIDATE_SHA256` (never the stock profile digest) and
+fails closed when named without it. Every launching test scans the captures it
+wrote for private values. See
 [ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md) and
 [`packaging/opencode/README.md`](../packaging/opencode/README.md).
 

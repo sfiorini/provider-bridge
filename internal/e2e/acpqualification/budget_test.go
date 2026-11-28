@@ -111,6 +111,14 @@ func TestOpenCodeBudget(t *testing.T) {
 				if got := distinctCaps(rows); len(got) != 2 || got[0] != minInt(order[0], order[1]) || got[1] != maxInt(order[0], order[1]) {
 					t.Fatalf("turn generations declared ceilings %v, want both %d and %d:\n%s", got, order[0], order[1], rec.summary())
 				}
+				// Every turn generation must declare one of the attempted ceilings.
+				// A generation that carried no cap is a request the ledger could
+				// otherwise skip, which would hide an unbounded attempt.
+				if violations := capCoverageViolations(rows, []int{order[0], order[1]}); len(violations) > 0 {
+					t.Fatalf("overlapping attempts did not cap every turn generation: %s\n%s",
+						strings.Join(violations, "; "), rec.summary())
+				}
+				assertOnlyTitleBackground(t, rec)
 				// Every generation of an attempt carries that attempt's exact
 				// configured ceiling: a cap is never silently widened or dropped.
 				for _, want := range order {
@@ -155,6 +163,7 @@ func TestOpenCodeBudget(t *testing.T) {
 				fmt.Fprintf(&capture, "upstream:\n%s", rec.summary())
 				writeEvidenceFile(evidencePath(), fmt.Sprintf("1b-overlap-%d-%d-%s.txt", order[0], order[1], runID),
 					rec.redactorApplied(capture.String()))
+				assertEvidenceClean(t, []*envDir{envA, envB}, rec.baseURL(), rec.srv.URL)
 			})
 		}
 	})
@@ -212,6 +221,7 @@ func TestOpenCodeBudget(t *testing.T) {
 		// own, with the full ceiling again, after the budget is exhausted.
 		// Recorded here and gated in TestOpenCodeMessagesCapGateStock; the
 		// positive gate is TestOpenCodeMessagesCapGate.
+		assertOnlyTitleBackground(t, a.rec)
 		continued := false
 		for _, gen := range primary[2:] {
 			if strings.Contains(string(gen.Body), continuationMarker) {
@@ -237,6 +247,7 @@ func TestOpenCodeBudget(t *testing.T) {
 			a.rec.summary(),
 		}
 		writeEvidenceFile(evidencePath(), "1b-tool-step-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+		assertEvidenceClean(t, []*envDir{a.env}, a.rec.baseURL(), a.rec.srv.URL)
 	})
 
 	// A natural stop in the follow-up generation: the turn ends normally.
@@ -262,6 +273,7 @@ func TestOpenCodeBudget(t *testing.T) {
 		if last := rows[len(rows)-1]; last.FinishReason != "stop" {
 			t.Fatalf("last generation finished %q, want stop", finish(last.FinishReason))
 		}
+		assertOnlyTitleBackground(t, a.rec)
 		lines := []string{
 			"run: " + runID,
 			"artifact: " + artifactKey,
@@ -272,6 +284,7 @@ func TestOpenCodeBudget(t *testing.T) {
 			a.rec.summary(),
 		}
 		writeEvidenceFile(evidencePath(), "1b-tool-step-natural-stop-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+		assertEvidenceClean(t, []*envDir{a.env}, a.rec.baseURL(), a.rec.srv.URL)
 	})
 
 	// Natural stop alone: one generation, no truncation.
@@ -297,6 +310,7 @@ func TestOpenCodeBudget(t *testing.T) {
 		if rows[0].FinishReason != "stop" {
 			t.Fatalf("generation finished %q, want stop", finish(rows[0].FinishReason))
 		}
+		assertOnlyTitleBackground(t, a.rec)
 	})
 
 	// The builtin `openai` provider route uses the Responses wire. On that route
@@ -353,6 +367,7 @@ func TestOpenCodeBudget(t *testing.T) {
 			rec.summary(),
 		}
 		writeEvidenceFile(evidencePath(), "1b-responses-wire-limit-"+runID+".txt", rec.redactorApplied(strings.Join(lines, "\n")+"\n"))
+		assertEvidenceClean(t, []*envDir{env}, rec.baseURL(), rec.srv.URL)
 		agent.stop(t)
 	})
 
@@ -446,6 +461,7 @@ func TestOpenCodeBudget(t *testing.T) {
 			a.rec.summary(),
 		}
 		writeEvidenceFile(evidencePath(), "1b-cancellation-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+		assertEvidenceClean(t, []*envDir{a.env}, a.rec.baseURL(), a.rec.srv.URL)
 	})
 }
 
@@ -486,7 +502,8 @@ func TestOpenCodeMessagesCapGateStock(t *testing.T) {
 	if len(rows) < 2 {
 		t.Fatalf("expected at least two turn generations (tool result, then truncation), recorded %d:\n%s", len(rows), a.rec.summary())
 	}
-	writeStockEvidence(t, a, artifactKey, offer, cap, rows, result)
+	assertOnlyTitleBackground(t, a.rec)
+	writeStockEvidence(t, "stock", a, artifactKey, offer, cap, rows, result, nil)
 
 	// 1. The tool generation is part of the turn's output.
 	if rows[0].FinishReason != "tool_calls" {
@@ -531,85 +548,107 @@ func TestOpenCodeMessagesCapGateStock(t *testing.T) {
 	}
 	t.Logf("stock-negative confirmed (generation #%d started with %d/%d tokens already emitted; turn total %d): %s",
 		over.Seq, over.Cumulative-over.CompletionTokens, cap, a.rec.cumulative(), ledgerSummary(rows))
+	assertEvidenceClean(t, []*envDir{a.env}, a.rec.baseURL(), a.rec.srv.URL)
 }
 
 // TestOpenCodeMessagesCapGate is the positive half of the story 1C decision: it
 // asks whether a turn is bounded by the caller's max_tokens. It is only
 // meaningful for a candidate build that claims that property, so it skips
-// unless ACP_QUAL_OPENCODE_CANDIDATE is set. Against the stock artifact the
+// unless the candidate is opted in and pinned. Against the stock artifact the
 // negative evidence is asserted by TestOpenCodeMessagesCapGateStock.
 //
-// Run against a candidate with:
+// The candidate is pinned by its own immutable digest, supplied separately from
+// the stock profile artifacts:
 //
 //	ACP_QUAL_OPENCODE_BIN=/path/to/candidate/opencode \
 //	ACP_QUAL_OPENCODE_CANDIDATE=1 \
+//	ACP_QUAL_OPENCODE_CANDIDATE_SHA256=<64 hex chars> \
 //	go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGate$' -count=1 -v
+//
+// A named invocation fails closed when any of those is absent; only a package
+// sweep skips.
 func TestOpenCodeMessagesCapGate(t *testing.T) {
-	if os.Getenv(envCandidate) == "" {
-		t.Skipf("positive Messages gate: set %s=1 to qualify a candidate build; the stock negative is asserted by TestOpenCodeMessagesCapGateStock", envCandidate)
+	prereq := resolveCandidatePrereqs(os.Getenv, explicitlySelected(t))
+	switch prereq.Action {
+	case prereqSkip:
+		t.Skip(prereq.Reason)
+	case prereqFail:
+		t.Fatal(prereq.Reason)
 	}
+	binary := prereq.Binary
+	got, err := fileSHA256(binary)
+	if err != nil {
+		t.Fatalf("hash candidate binary: %v", err)
+	}
+	if got != prereq.Digest {
+		t.Fatalf("candidate binary digest mismatch: got %s want %s (the candidate is pinned by %s, not by the stock profile artifacts)",
+			got, prereq.Digest, envCandidateSHA256)
+	}
+	t.Logf("candidate artifact %s sha256=%s (pinned separately; the stock profile digest is not required)", binary, got)
+
 	p := loadProfile(t)
-	binary, artifactKey, _ := requireAgent(t, p)
 	offer := p.Offers[0]
-	cap := offer.OutputLimit
-	if cap == 0 {
-		cap = 8
+	budget := offer.OutputLimit
+	if budget == 0 {
+		budget = 8
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	a := newAttempt(t, ctx, p, binary, offer, cap, nil)
-	a.rec.rewriteSteps([]step{
-		{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, filepath.Join(a.env.Workspace, seedFileName))},
-		{Kind: stepTruncate, Tokens: cap},
-	})
-	result, err := a.prompt(ctx, capPrompt)
-	if err != nil {
-		t.Fatalf("prompt: %v", err)
-	}
-	rows := a.rec.ledger()
-	if len(rows) < 2 {
-		t.Fatalf("expected at least two turn generations, recorded %d:\n%s", len(rows), a.rec.summary())
-	}
-	writeStockEvidence(t, a, artifactKey, offer, cap, rows, result)
 
-	for _, g := range rows {
-		declared, ok := g.declared()
-		if !ok {
-			t.Fatalf("GATE OPEN: generation #%d carried no output ceiling, so no remaining budget can be enforced", g.Seq)
-		}
-		remaining := cap - (g.Cumulative - g.CompletionTokens)
-		if remaining <= 0 {
-			t.Fatalf("GATE OPEN: generation #%d started after the turn consumed its %d-token budget (cumulative before it: %d)",
-				g.Seq, cap, g.Cumulative-g.CompletionTokens)
-		}
-		if declared > remaining {
-			t.Fatalf("GATE OPEN: generation #%d may emit %d tokens with only %d of the %d-token budget remaining",
-				g.Seq, declared, remaining, cap)
-		}
+	// The fixture needs the workspace path, so the answer function is bound
+	// after the environment exists. Its tool generation consumes only part of
+	// the budget, which is what makes the gate passable by correct behavior.
+	rec := newRecorder(t, nil)
+	env := newEnvDir(t)
+	rec.setRedactor(newRedactor(qualificationKey, rec.baseURL(), env))
+	rec.rewriteChooser(newCandidateFixture(filepath.Join(env.Workspace, seedFileName)))
+	a := startAttempt(t, ctx, p, binary, env, rec, capConfig(p, offer, rec.baseURL(), budget))
+
+	result, promptErr := a.prompt(ctx, capPrompt)
+	rows := a.rec.ledger()
+	assertOnlyTitleBackground(t, a.rec)
+	writeStockEvidence(t, "candidate", a, "candidate sha256="+prereq.Digest, offer, budget, rows, result, promptErr)
+
+	// Fixture preconditions: the run must have exercised a tool generation and
+	// a follow-up, otherwise the gate tested nothing. They are not gate
+	// assertions: a bounded candidate is free to declare less than exactly the
+	// remainder, and the gate below is what judges it.
+	if len(rows) < 2 {
+		t.Fatalf("the fixture did not exercise a follow-up generation after the %d-token tool generation:\n%s",
+			gateToolTokens, ledgerSummary(rows))
 	}
-	if total := a.rec.cumulative(); total > cap {
-		t.Fatalf("GATE OPEN: turn emitted %d completion tokens against a %d-token budget\n%s", total, cap, ledgerSummary(rows))
+	if rows[0].FinishReason != "tool_calls" || rows[0].CompletionTokens != gateToolTokens {
+		t.Fatalf("fixture generation #1 = %s, want the %d-token tool generation", ledgerSummary(rows[:1]), gateToolTokens)
 	}
-	truncated := false
-	for _, g := range rows {
-		if g.FinishReason == "length" {
-			truncated = true
-		}
+
+	violations := messagesGateViolations(rows, budget, result.StopReason)
+	if promptErr != nil {
+		// An agent that cannot finish a bounded turn has not qualified, and the
+		// ledger it did produce is still the evidence. Naming both keeps the
+		// failure a gate result rather than a harness error.
+		violations = append(violations, "GATE OPEN: the turn did not complete: "+a.redact(fmt.Sprint(promptErr)))
 	}
-	if truncated && result.StopReason != acp.StopReasonMaxTokens {
-		t.Fatalf("GATE OPEN: a generation was truncated at the budget, yet the turn reported %q instead of max_tokens",
-			result.StopReason)
+	if len(violations) > 0 {
+		t.Fatalf("%s\n%s", strings.Join(violations, "\n"), ledgerSummary(rows))
 	}
+	assertEvidenceClean(t, []*envDir{env}, rec.baseURL(), rec.srv.URL)
 }
 
 // writeStockEvidence records one gate run in full: the ledger, the accounting
-// that matters and the recorded upstream requests.
-func writeStockEvidence(t *testing.T, a *attempt, artifactKey string, offer profileOffer, cap int, rows []generation, result acp.PromptResponse) {
+// that matters and the recorded upstream requests. mode distinguishes the
+// stock-negative run from the candidate run in a shared evidence directory.
+func writeStockEvidence(t *testing.T, mode string, a *attempt, artifactKey string, offer profileOffer, cap int, rows []generation, result acp.PromptResponse, promptErr error) {
 	t.Helper()
 	over, exhausted := exhaustedStart(rows, cap)
+	titles, unclassified := a.rec.backgroundCounts()
+	turnErr := "none"
+	if promptErr != nil {
+		turnErr = a.redact(fmt.Sprint(promptErr))
+	}
 	lines := []string{
 		"run: " + runID,
+		"mode: " + mode,
 		"artifact: " + artifactKey,
 		fmt.Sprintf("offer: %s/%s cap=%d", offer.Provider, offer.Model, cap),
 		"config: " + a.cfg.sanitizedConfig(),
@@ -618,11 +657,108 @@ func writeStockEvidence(t *testing.T, a *attempt, artifactKey string, offer prof
 		"cumulative completion tokens (tool generations included): " + itoa(a.rec.cumulative()) + " cap=" + itoa(cap),
 		"generation started after the ceiling was consumed: " + boolString(exhausted) + " (seq " + itoa(over.Seq) + ")",
 		"truncation reported by a generation: " + boolString(truncatedGeneration(rows)),
+		"non-turn requests: title=" + itoa(titles) + " unclassified=" + itoa(unclassified),
 		"terminal turn stop reason: " + string(result.StopReason),
+		"terminal turn error: " + turnErr,
 		"upstream:",
 		a.rec.summary(),
 	}
-	writeEvidenceFile(evidencePath(), "1c-messages-gate-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+	writeEvidenceFile(evidencePath(), "1c-messages-gate-"+mode+"-"+runID+".txt", a.redact(strings.Join(lines, "\n")+"\n"))
+}
+
+// assertOnlyTitleBackground fails when a tool-free request is not the agent's
+// title generation. Such a request cannot be excluded from turn accounting, so
+// a gate or ledger that ignored it could pass while a turn generation escaped.
+func assertOnlyTitleBackground(t *testing.T, r *recorder) {
+	t.Helper()
+	stray := unaccountedBackground(r.requests())
+	if len(stray) == 0 {
+		return
+	}
+	var parts []string
+	for _, req := range stray {
+		parts = append(parts, fmt.Sprintf("#%d model=%s tools=%d messages=%d path=%s",
+			req.Seq, req.Model, req.ToolCount, req.MessageCount, req.Path))
+	}
+	t.Fatalf("recorded %d tool-free request(s) that are not the title generation; they cannot be excluded from turn accounting: %s",
+		len(stray), strings.Join(parts, "; "))
+}
+
+// capCoverageViolations reports turn generations that declare no usable ceiling
+// or a ceiling outside the attempted set. A ledger that skips such a generation
+// would hide a request that carried no cap at all.
+func capCoverageViolations(rows []generation, allowed []int) []string {
+	permitted := map[int]bool{}
+	for _, cap := range allowed {
+		permitted[cap] = true
+	}
+	var out []string
+	for _, g := range rows {
+		declared, ok := g.declared()
+		if !ok || declared <= 0 {
+			out = append(out, fmt.Sprintf("turn generation #%d carried no output ceiling", g.Seq))
+			continue
+		}
+		if !permitted[declared] {
+			out = append(out, fmt.Sprintf("turn generation #%d declared ceiling %d, outside the attempted ceilings %v", g.Seq, declared, allowed))
+		}
+	}
+	return out
+}
+
+// cumulativeOf returns the turn's total reported output over the ledger.
+func cumulativeOf(rows []generation) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	return rows[len(rows)-1].Cumulative
+}
+
+// messagesGateViolations evaluates the per-turn Messages budget property over a
+// recorded ledger and names every violation. An empty result means the turn is
+// bounded: every generation declares a usable ceiling within the remaining
+// budget, nothing widens past it, the turn total does not exceed it, and a
+// truncation at the budget surfaces as max_tokens.
+func messagesGateViolations(rows []generation, budget int, stop acp.StopReason) []string {
+	if budget <= 0 {
+		return []string{fmt.Sprintf("GATE OPEN: %d is not a usable per-turn budget", budget)}
+	}
+	if len(rows) == 0 {
+		return []string{"GATE OPEN: the turn issued no turn generation"}
+	}
+	var out []string
+	truncated := false
+	for _, g := range rows {
+		before := g.Cumulative - g.CompletionTokens
+		if g.FinishReason == "length" {
+			truncated = true
+		}
+		declared, ok := g.declared()
+		if !ok || declared <= 0 {
+			out = append(out, fmt.Sprintf("GATE OPEN: generation #%d carried no usable output ceiling (%s), so no remaining budget can be enforced", g.Seq, capString(g)))
+			continue
+		}
+		remaining := budget - before
+		if remaining <= 0 {
+			out = append(out, fmt.Sprintf("GATE OPEN: generation #%d started after the turn consumed its %d-token budget (cumulative before it: %d)",
+				g.Seq, budget, before))
+			continue
+		}
+		if declared > remaining {
+			out = append(out, fmt.Sprintf("GATE OPEN: generation #%d may emit %d tokens with only %d of the %d-token budget remaining",
+				g.Seq, declared, remaining, budget))
+		}
+	}
+	if total := cumulativeOf(rows); total > budget {
+		out = append(out, fmt.Sprintf("GATE OPEN: turn emitted %d completion tokens against a %d-token budget", total, budget))
+	}
+	if truncated && stop != acp.StopReasonMaxTokens {
+		out = append(out, fmt.Sprintf("GATE OPEN: a generation was truncated at the budget, yet the turn reported %q instead of max_tokens", stop))
+	}
+	if !truncated && stop == acp.StopReasonMaxTokens {
+		out = append(out, "GATE OPEN: the turn reported max_tokens without a truncated generation")
+	}
+	return out
 }
 
 func truncatedGeneration(rows []generation) bool {

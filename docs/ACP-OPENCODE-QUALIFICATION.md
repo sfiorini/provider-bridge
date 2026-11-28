@@ -13,8 +13,10 @@ real agent and witnesses its behavior from outside: a local recording provider
 sees every upstream generation request, and an HTTP MCP server sees the MCP
 handshake. No real account credentials are involved; the recorder accepts a
 fixed fake key, no provider login is performed, and every capture is redacted
-(private paths become `$ENV`/`$WORKSPACE`/`$HOME`, the recorder URL becomes
-`$RECORDER`, the fake key becomes `******`).
+(private paths and their realized spellings become
+`$ENV`/`$WORKSPACE`/`$HOME`/`$PARENT`, the recorder URL becomes `$RECORDER`, the
+fake key becomes `******`). Agent stderr is captured as statistics only; see
+"Capture hygiene".
 
 ## Verified artifact facts
 
@@ -60,6 +62,14 @@ The suite is opt-in and its selector semantics are asserted, not assumed:
   CI and hosts without the artifact stay green.
 - `TestQualificationSelection`, `TestQualificationTestList`, `TestEvidenceRedaction`
   and `TestProfileDescriptor` never launch the agent and always run.
+- The positive Messages gate qualifies a **candidate** build, which is pinned by
+  its own immutable digest and never checked against the stock artifacts in
+  `testdata/opencode-profile.json`. It needs all three of
+  `ACP_QUAL_OPENCODE_BIN` (the candidate binary), `ACP_QUAL_OPENCODE_CANDIDATE=1`
+  and `ACP_QUAL_OPENCODE_CANDIDATE_SHA256` (64 lower-case hex). A selector that
+  names it **fails closed** when any of these is absent or malformed; only a
+  sweep skips. `resolveCandidatePrereqs` is the pure rule and
+  `TestCandidatePrerequisites` asserts it.
 
 ## Commands
 
@@ -85,9 +95,11 @@ ACP_QUAL_EVIDENCE_DIR=/tmp/acpqual \
 go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGateStock$' -count=1 -v
 
 # Story 1C, positive half: a gate for a candidate build that claims a per-turn
-# Messages budget. Skips without the opt-in, and fails with GATE OPEN on stock
+# Messages budget. The candidate is pinned separately from the stock profile.
 ACP_QUAL_OPENCODE_BIN=/path/to/candidate/opencode \
 ACP_QUAL_OPENCODE_CANDIDATE=1 \
+ACP_QUAL_OPENCODE_CANDIDATE_SHA256=<64 hex chars> \
+ACP_QUAL_EVIDENCE_DIR=/tmp/acpqual-candidate \
 go test -tags=e2e ./internal/e2e/acpqualification -run '^TestOpenCodeMessagesCapGate$' -count=1 -v
 ```
 
@@ -95,7 +107,23 @@ The 1C halves are deliberately separate: the stock-negative test asserts *what
 the stock artifact does* (and fails loudly if that ever changes, which is the
 signal to re-run the 1C decision), while the positive gate asserts the property
 Messages needs and is only meaningful for a candidate. Neither can be satisfied
-by the other.
+by the other. Naming the positive gate without its three prerequisites is a
+failure, not a skip: `go test -tags=e2e ./...` still skips it on hosts without a
+candidate.
+
+## Capture hygiene
+
+Captures are written through the attempt redactor, which now also scrubs the
+ambient directory chain above the attempt root and the realized
+(symlink-resolved) spelling of every attempt path. Agent stderr is recorded as
+statistics only — byte and line counts with the content omitted — because it
+logs realized paths and host configuration locations that no fixed replacement
+list can enumerate; the redacted tail stays in the test log for diagnosis. Every
+launching test therefore ends with a scan of the captures it wrote
+(`scanEvidenceDir`, filtered by run id) against the attempt paths, their
+ancestors and the loopback recorder and MCP endpoints, and fails on any hit.
+`TestEvidenceRedactionAncestors`, `TestAgentLogCaptureOmitsContent` and
+`TestEvidenceScan` pin the behavior without launching the agent.
 
 ## Accounting model
 
@@ -113,12 +141,28 @@ stream starts, so nothing depends on two parallel slices staying aligned:
 Tool generations are included: they stream no text but still consume output. The
 turn's total is therefore the sum over **all** primary generations, and a
 generation counts as starting "after the budget was consumed" when the cumulative
-total *before* it already reached the ceiling. Title/background generations are
-recorded and excluded from turn accounting.
+total *before* it already reached the ceiling.
+
+A request is classified from the upstream boundary, not assumed:
+
+| Kind | Recognition | Accounting |
+|---|---|---|
+| `primary` | carries tool declarations | turn generation, included |
+| `title` | tool-free and contains the title instruction (`You name conversations`) | the agent's per-session background request, excluded |
+| `background` | tool-free and not the title instruction | **not excluded**: a gate or ledger that finds one fails closed, because it could be a turn generation that lost its tool declarations |
+
+The gate and the overlap scenario therefore assert that every non-turn request
+is exactly a title request (`assertOnlyTitleBackground`). The overlap scenario
+also rejects a turn generation that declares no ceiling or a ceiling outside the
+two attempted ones (`capCoverageViolations`), which the ledger would otherwise
+silently skip.
 
 ## Stock results (reproduced 2026-11-28 on `darwin/arm64`)
 
 The pinned host binary (`9b6f58a8…`) was executed for all four suites below.
+The 1C halves and every launching test were re-run after the M1 audit repairs:
+the fixture, candidate pinning, overlap cap coverage, title/background
+classification and capture hygiene changed; the recorded stock shapes did not.
 
 `TestOpenCodeProfile` (story 1A): **PASS** (1.28 s). It records:
 
@@ -206,14 +250,26 @@ and the terminal `stopReason` is `end_turn`, which hides the earlier truncation.
 
 `TestOpenCodeMessagesCapGate` (story 1C, positive): **fails on the stock
 artifact**, as the gate requires — the negative control for the separation above.
-Run with `ACP_QUAL_OPENCODE_CANDIDATE=1` against the pinned binary it reports:
+The fixture answers its first primary generation with a **2-token** tool call and
+truncates a follow-up at the ceiling that follow-up declares, which is what a
+real upstream does. That is what makes the fixture genuinely passable: a bounded
+implementation declares the remaining budget on the follow-up
+(`2 + 6 = 8`), is truncated at it and can stop with `max_tokens`. The stock
+artifact re-sends the full ceiling instead, so the same run reports:
 
 ```
-GATE OPEN: generation #3 started after the turn consumed its 8-token budget (cumulative before it: 8)
+GATE OPEN: generation #3 may emit 8 tokens with only 6 of the 8-token budget remaining
+GATE OPEN: generation #4 started after the turn consumed its 8-token budget (cumulative before it: 10)
+GATE OPEN: turn emitted 26 completion tokens against a 8-token budget
+GATE OPEN: a generation was truncated at the budget, yet the turn reported "" instead of max_tokens
+GATE OPEN: the turn did not complete: … Response still truncated after two output token limit continuations
 ```
 
-Without `ACP_QUAL_OPENCODE_CANDIDATE` the same test skips, so a stock run cannot
-be mistaken for a passed gate.
+Without the three candidate prerequisites the same named test fails closed
+instead of skipping, so a stock run cannot be mistaken for a passed gate.
+`TestMessagesGateFixtureIsPassable` proves the same fixture passes a bounded
+ledger (`2 + 6`) and a gradual one (`2 + 4 + 2`), and
+`TestMessagesGateSequences` proves each stock-shaped violation is detected.
 
 ## Effective per-wire eligibility
 
@@ -236,11 +292,21 @@ the Messages rejection and the mixed-wrapper HTTP fallback.
 - **Open:** the `linux/amd64` and `linux/arm64` shipping artifacts were not
   executed (no container runtime on the qualification host) and the image has not
   been built, so no image digest exists. Both suites must be repeated on both
-  shipping artifacts before release.
+  shipping artifacts before release. The re-run recorded here is the
+  `darwin/arm64` qualification-host artifact only.
 - Background generations are real: the agent runs a title generation per
   session (a tool-free request whose body contains the title instructions). The
-  harness records and classifies it rather than assuming a single request per
-  turn; any consumer-facing accounting must do the same.
+  harness records and classifies it as `title` rather than assuming a single
+  request per turn; any consumer-facing accounting must do the same. A tool-free
+  request that is *not* the title generation is treated as unaccounted turn
+  traffic and fails the gate rather than being excluded.
+- The positive gate's fixture bounds its truncating answers at six follow-ups so
+  a widening implementation terminates instead of looping; the arithmetic
+  (`2 + 6 × 1 = 8`) guarantees a bounded implementation never reaches that
+  bound.
+- No candidate build exists in this milestone, so the positive gate is proven
+  passable by unit sequences and by its stock negative control, not by a green
+  candidate run.
 - Permission callbacks were not exercised: an in-workspace `read` needed no
   permission prompt on the stock default agent. Story 4C owns the denied
   permission case.

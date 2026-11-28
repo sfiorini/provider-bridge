@@ -110,6 +110,11 @@ const (
 	// the per-turn Messages budget. Stock artifacts must leave it unset: the
 	// positive Messages gate is only meaningful for a candidate.
 	envCandidate = "ACP_QUAL_OPENCODE_CANDIDATE"
+	// envCandidateSHA256 pins the candidate build's own digest. A candidate is
+	// never checked against the stock artifact digests in the profile: it is
+	// immutable by this separately supplied SHA-256, which the harness verifies
+	// before launch.
+	envCandidateSHA256 = "ACP_QUAL_OPENCODE_CANDIDATE_SHA256"
 
 	// qualificationKey is the fake upstream credential the recording provider
 	// expects. It is not a real account secret and it is never written to
@@ -240,6 +245,83 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// prereqAction is what the positive Messages gate must do with the candidate
+// configuration it was given.
+type prereqAction int
+
+const (
+	prereqProceed prereqAction = iota
+	prereqSkip
+	prereqFail
+)
+
+func (a prereqAction) String() string {
+	switch a {
+	case prereqProceed:
+		return "proceed"
+	case prereqSkip:
+		return "skip"
+	default:
+		return "fail"
+	}
+}
+
+// candidatePrereqs is the resolved candidate invocation: the binary to launch,
+// the immutable digest it must match, and what to do with the request.
+type candidatePrereqs struct {
+	Action prereqAction
+	Binary string
+	Digest string
+	Reason string
+}
+
+// sha256Hex matches a full lower-case SHA-256 digest. A short or malformed
+// digest is not an immutable pin and must not be accepted.
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// resolveCandidatePrereqs decides what the positive Messages gate does with the
+// environment it was given.
+//
+// A candidate build is never verified against the profile's stock artifact
+// digests: it is pinned separately by its own immutable SHA-256. An explicitly
+// selected gate fails closed when that pin is absent, because a named candidate
+// invocation must never pass without the candidate it names. A package sweep
+// may skip, so `go test -tags=e2e ./...` stays green on hosts without a
+// candidate.
+func resolveCandidatePrereqs(getenv func(string) string, selected bool) candidatePrereqs {
+	binary := strings.TrimSpace(getenv(envAgentBin))
+	digest := strings.ToLower(strings.TrimSpace(getenv(envCandidateSHA256)))
+	marked := strings.TrimSpace(getenv(envCandidate)) != ""
+
+	if !marked {
+		reason := fmt.Sprintf("positive Messages gate: set %s to the candidate binary, %s=1 for a candidate build, and pin it with %s (the stock negative is asserted by TestOpenCodeMessagesCapGateStock)",
+			envAgentBin, envCandidate, envCandidateSHA256)
+		if selected {
+			return candidatePrereqs{Action: prereqFail, Reason: reason}
+		}
+		return candidatePrereqs{Action: prereqSkip, Reason: reason}
+	}
+
+	var missing []string
+	if binary == "" {
+		missing = append(missing, envAgentBin)
+	}
+	if digest == "" {
+		missing = append(missing, envCandidateSHA256)
+	}
+	if len(missing) > 0 {
+		return candidatePrereqs{Action: prereqFail, Reason: fmt.Sprintf(
+			"%s=1 claims a candidate build but %s missing: pin the candidate binary with its own immutable digest",
+			envCandidate, strings.Join(missing, " and "))}
+	}
+	if !sha256Hex.MatchString(digest) {
+		return candidatePrereqs{Action: prereqFail, Reason: fmt.Sprintf(
+			"%s=%q is not a full SHA-256 digest: the candidate must be pinned by 64 lower-case hex characters",
+			envCandidateSHA256, digest)}
+	}
+	return candidatePrereqs{Action: prereqProceed, Binary: binary, Digest: digest}
 }
 
 // ----------------------------------------------------------------------------
@@ -390,21 +472,43 @@ func (c configSpec) sanitizedConfig() string {
 // Evidence redaction
 // ----------------------------------------------------------------------------
 
+// privateAncestorDepth is the minimum path depth at which an ancestor of an
+// attempt root is treated as private. Generic prefixes (/tmp, /var,
+// /var/folders) stay readable; the per-user and per-test chain above the
+// attempt root does not.
+const privateAncestorDepth = 3
+
 // redactor scrubs attempt-private values from any text that leaves the process:
 // evidence captures and test diagnostics both go through it. Agent stderr and
 // request bodies carry the full transcript, workspace paths and the provider
 // credential, so neither is ever written raw.
 //
+// Each attempt path is registered twice: as the harness spelled it and as the
+// agent realized it (symlink-resolved). The agent logs realized paths, so the
+// literal spelling alone leaves the ambient directory visible. Ancestors of the
+// attempt root are scrubbed too: they identify the machine, the user's temp
+// tree and the test run.
+//
 // Replacements are applied longest-first so a nested path is not partially
 // rewritten by its parent.
 func newRedactor(apiKey, baseURL string, envs ...*envDir) func(string) string {
 	var pairs [][2]string
+	add := func(from, to string) {
+		if from == "" || len(from) < 2 {
+			return
+		}
+		pairs = append(pairs, [2]string{from, to})
+		if resolved, err := filepath.EvalSymlinks(from); err == nil && resolved != from {
+			pairs = append(pairs, [2]string{resolved, to})
+		}
+	}
 	for _, e := range envs {
-		pairs = append(pairs,
-			[2]string{e.Workspace, "$WORKSPACE"},
-			[2]string{e.Home, "$HOME"},
-			[2]string{e.Root, "$ENV"},
-		)
+		add(e.Workspace, "$WORKSPACE")
+		add(e.Home, "$HOME")
+		add(e.Root, "$ENV")
+		for _, ancestor := range privateAncestors(e.Root) {
+			add(ancestor, "$PARENT")
+		}
 	}
 	if apiKey != "" {
 		pairs = append(pairs, [2]string{apiKey, "******"})
@@ -421,6 +525,33 @@ func newRedactor(apiKey, baseURL string, envs ...*envDir) func(string) string {
 		}
 		return s
 	}
+}
+
+// privateAncestors returns the ancestors of path that are deep enough to
+// identify a private location, nearest first. Generic shallow prefixes are
+// left alone so ordinary log text is not mangled.
+func privateAncestors(path string) []string {
+	var out []string
+	for dir := filepath.Dir(filepath.Clean(path)); ; dir = filepath.Dir(dir) {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return out
+		}
+		if pathDepth(dir) >= privateAncestorDepth {
+			out = append(out, dir)
+		}
+	}
+}
+
+// pathDepth counts the non-empty segments of an absolute path.
+func pathDepth(path string) int {
+	depth := 0
+	for _, segment := range strings.Split(filepath.Clean(path), string(filepath.Separator)) {
+		if segment != "" {
+			depth++
+		}
+	}
+	return depth
 }
 
 // ----------------------------------------------------------------------------
@@ -761,6 +892,47 @@ func offerValues(t *testing.T, sel acp.SessionConfigOptionSelect) []string {
 // Recording provider
 // ----------------------------------------------------------------------------
 
+// Request kinds recorded at the upstream boundary. Turn (primary) generations
+// are the caller's turn and carry output accounting. Title generations are the
+// agent's own per-session title request and are excluded. Any other tool-free
+// request is recorded as background and must not be silently excluded: a turn
+// generation that lost its tool declarations would otherwise vanish from the
+// ledger and from every gate.
+const (
+	kindPrimary    = "primary"
+	kindTitle      = "title"
+	kindBackground = "background"
+)
+
+// titleInstructionMarker is the instruction the agent embeds in its title
+// generation. It is the only tool-free request the qualification understands as
+// background traffic.
+const titleInstructionMarker = "You name conversations"
+
+// requestKind classifies one recorded request from its declarations and body.
+func requestKind(body []byte, toolCount int) string {
+	if toolCount > 0 {
+		return kindPrimary
+	}
+	if strings.Contains(string(body), titleInstructionMarker) {
+		return kindTitle
+	}
+	return kindBackground
+}
+
+// unaccountedBackground returns tool-free requests that are not the title
+// generation. They cannot be excluded from turn accounting, so a gate that finds
+// one must fail closed instead of ignoring it.
+func unaccountedBackground(reqs []upstreamRequest) []upstreamRequest {
+	var out []upstreamRequest
+	for _, req := range reqs {
+		if req.Kind == kindBackground {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
 // upstreamRequest is one recorded generation request. Only redacted material
 // is kept: the fake qualification key is fingerprinted, never stored, and the
 // raw body never reaches evidence (see capture).
@@ -801,9 +973,16 @@ const (
 )
 
 // toolCallCompletionTokens is the completion usage the recorder reports for a
-// tool-call generation. The generation streams no text, but it still consumes
-// output, so per-turn accounting has to count it.
+// tool-call generation when a step does not override it. The generation streams
+// no text, but it still consumes output, so per-turn accounting has to count
+// it.
 const toolCallCompletionTokens = 8
+
+// gateToolTokens is the output a tool generation consumes in the positive
+// Messages gate fixture. It must be smaller than the pinned ceiling: a fixture
+// whose first generation consumes the whole budget cannot be satisfied by a
+// correct per-turn implementation.
+const gateToolTokens = 2
 
 // step is one scripted upstream behavior for a primary (tool-bearing)
 // generation. Steps are consumed in order across the generations of a turn.
@@ -813,6 +992,7 @@ type step struct {
 	Tokens      int
 	ToolName    string
 	ToolArgs    string
+	ToolTokens  int
 	StallBefore int
 }
 
@@ -833,7 +1013,11 @@ type generationResult struct {
 func (s step) plan() generationResult {
 	switch s.Kind {
 	case stepToolCall:
-		return generationResult{EmittedText: 0, FinishReason: "tool_calls", CompletionTokens: toolCallCompletionTokens, ToolCalls: 1}
+		tokens := s.ToolTokens
+		if tokens <= 0 {
+			tokens = toolCallCompletionTokens
+		}
+		return generationResult{EmittedText: 0, FinishReason: "tool_calls", CompletionTokens: tokens, ToolCalls: 1}
 	case stepTruncate:
 		return generationResult{EmittedText: s.Tokens, FinishReason: "length", CompletionTokens: s.Tokens}
 	case stepStall:
@@ -931,6 +1115,42 @@ func newCapRecorder(t *testing.T, caps []int, overlap bool) *recorder {
 	return r
 }
 
+// maxFixtureTruncations bounds how many follow-up generations the candidate
+// fixture answers with a truncation. The tool generation consumes
+// gateToolTokens and every truncation consumes at least one of the remaining
+// tokens, so a correct implementation cannot need a seventh truncation; the
+// bound only stops a widening implementation (stock) from looping until the
+// prompt timeout.
+const maxFixtureTruncations = 6
+
+// newCandidateFixture is the answer function for the positive Messages gate.
+// Its first primary generation is a tool call that consumes only part of the
+// budget, and each follow-up is truncated at the ceiling the request declares
+// (exactly what a real upstream does). A bounded implementation therefore
+// consumes the remaining budget and can terminate on max_tokens, while an
+// implementation that re-sends the full ceiling widens past the remainder and
+// is caught. A follow-up that declares no usable ceiling is answered with a
+// natural stop, so the turn ends and the gate can name the missing ceiling
+// instead of hanging.
+func newCandidateFixture(toolPath string) func(upstreamRequest) step {
+	var mu sync.Mutex
+	primary := 0
+	truncations := 0
+	return func(rec upstreamRequest) step {
+		mu.Lock()
+		defer mu.Unlock()
+		primary++
+		if primary == 1 {
+			return step{Kind: stepToolCall, ToolName: "read", ToolArgs: fmt.Sprintf(`{"path":%q}`, toolPath), ToolTokens: gateToolTokens}
+		}
+		if rec.MaxCompletion != nil && *rec.MaxCompletion > 0 && truncations < maxFixtureTruncations {
+			truncations++
+			return step{Kind: stepTruncate, Tokens: *rec.MaxCompletion}
+		}
+		return step{Kind: stepText, Text: "OK"}
+	}
+}
+
 func (r *recorder) baseURL() string { return r.srv.URL + "/v1" }
 
 // awaitOverlap blocks the first generation of each distinct ceiling until all
@@ -967,7 +1187,7 @@ func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(req.Body, 8<<20))
 	rec, kind := r.classify(req, body)
 	stepFor := step{Kind: stepText, Text: "OK"}
-	if kind == "primary" {
+	if kind == kindPrimary {
 		if chooser := r.chooserFor(); chooser != nil {
 			stepFor = chooser(rec)
 		} else {
@@ -977,7 +1197,7 @@ func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 	res := stepFor.plan()
 	rec = r.record(rec, res)
 	r.capture(rec)
-	if kind == "primary" && r.overlapWanted() && rec.MaxCompletion != nil {
+	if kind == kindPrimary && r.overlapWanted() && rec.MaxCompletion != nil {
 		r.awaitOverlap(*rec.MaxCompletion)
 	}
 
@@ -1137,16 +1357,8 @@ func (r *recorder) classify(req *http.Request, body []byte) (upstreamRequest, st
 	if json.Unmarshal(body, &raw) == nil {
 		rec.BodyKeys = sortedKeys(raw)
 	}
-	kind := "primary"
-	if rec.ToolCount == 0 {
-		if strings.Contains(string(body), "You name conversations") {
-			kind = "title"
-		} else {
-			kind = "background"
-		}
-	}
-	rec.Kind = kind
-	return rec, kind
+	rec.Kind = requestKind(body, rec.ToolCount)
+	return rec, rec.Kind
 }
 
 func (r *recorder) note(format string, args ...any) {
@@ -1161,6 +1373,16 @@ func (r *recorder) rewriteSteps(steps []step) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.steps = steps
+}
+
+// rewriteChooser installs an answer function that derives each generation from
+// the request itself. Used when the script depends on what the agent declares
+// (the candidate fixture truncates at the declared ceiling) or on the attempt
+// environment.
+func (r *recorder) rewriteChooser(chooser func(upstreamRequest) step) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.chooser = chooser
 }
 
 // ledger returns the turn generations in order, each with the ceiling it
@@ -1233,7 +1455,7 @@ func (r *recorder) requests() []upstreamRequest {
 func (r *recorder) primary() []upstreamRequest {
 	var out []upstreamRequest
 	for _, req := range r.requests() {
-		if req.Kind == "primary" {
+		if req.Kind == kindPrimary {
 			out = append(out, req)
 		}
 	}
@@ -1244,11 +1466,26 @@ func (r *recorder) primary() []upstreamRequest {
 func (r *recorder) background() []upstreamRequest {
 	var out []upstreamRequest
 	for _, req := range r.requests() {
-		if req.Kind != "primary" {
+		if req.Kind != kindPrimary {
 			out = append(out, req)
 		}
 	}
 	return out
+}
+
+// backgroundCounts reports how many tool-free requests were titles and how many
+// were unclassified. A gate records both, and fails when the unclassified count
+// is non-zero.
+func (r *recorder) backgroundCounts() (titles, unclassified int) {
+	for _, req := range r.requests() {
+		switch req.Kind {
+		case kindTitle:
+			titles++
+		case kindBackground:
+			unclassified++
+		}
+	}
+	return titles, unclassified
 }
 
 // waitPrimary waits until at least n primary generations have been recorded.
@@ -1621,14 +1858,94 @@ func evidence(t *testing.T, red func(string) string, name string, lines ...strin
 	}
 }
 
-// dumpAgentLog writes a bounded, redacted stderr tail as evidence.
+// agentLogStats reports the size of the agent's stderr without exposing a byte
+// of it.
+func agentLogStats(stderr string) (bytes, lines int) {
+	return len(stderr), nonEmptyLines(stderr)
+}
+
+// dumpAgentLog records the agent's stderr as a structured summary. The content
+// is deliberately omitted: the agent logs realized (symlink-resolved) paths,
+// host configuration locations and its own environment, none of which a fixed
+// replacement list can enumerate. Test diagnostics still carry the redacted
+// tail, but a saved capture carries statistics only.
 func dumpAgentLog(t *testing.T, red func(string) string, name string, a *agent) {
 	t.Helper()
-	lines := strings.Split(a.stderr.String(), "\n")
-	if len(lines) > 200 {
-		lines = lines[len(lines)-200:]
+	bytes, lines := agentLogStats(a.stderr.String())
+	evidence(t, red, name,
+		"agent stderr: content omitted from the capture; the redacted tail stays in the test log",
+		"agent stderr bytes: "+itoa(bytes),
+		"agent stderr non-empty lines: "+itoa(lines),
+	)
+}
+
+// forbiddenTokens is the set of private values no capture may contain: the
+// attempt environment in both spellings, the ambient directory it was created
+// in, the recording credential and the loopback endpoints used by the run.
+func forbiddenTokens(envs []*envDir, extra ...string) []string {
+	tokens := append([]string(nil), extra...)
+	add := func(value string) {
+		if value != "" {
+			tokens = append(tokens, value)
+			if resolved, err := filepath.EvalSymlinks(value); err == nil && resolved != value {
+				tokens = append(tokens, resolved)
+			}
+		}
 	}
-	evidence(t, red, name, lines...)
+	for _, e := range envs {
+		for _, path := range []string{e.Root, e.Home, e.Workspace, e.Config, e.Data, e.Cache, e.State, e.DB, e.Temp} {
+			add(path)
+		}
+		for _, ancestor := range privateAncestors(e.Root) {
+			add(ancestor)
+		}
+	}
+	return tokens
+}
+
+// scanEvidenceDir reports captures written by one run that still contain a
+// forbidden value. Files are filtered by name so a shared evidence directory
+// is scanned only for this run; a name filter of "" scans every capture.
+func scanEvidenceDir(dir, nameFilter string, forbidden []string) []string {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: unreadable evidence directory: %v", dir, err)}
+	}
+	var findings []string
+	for _, entry := range entries {
+		if entry.IsDir() || (nameFilter != "" && !strings.Contains(entry.Name(), nameFilter)) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			findings = append(findings, fmt.Sprintf("%s: unreadable capture: %v", entry.Name(), err))
+			continue
+		}
+		body := string(raw)
+		for _, token := range forbidden {
+			if token != "" && strings.Contains(body, token) {
+				findings = append(findings, fmt.Sprintf("%s: contains private value %q", entry.Name(), token))
+				break
+			}
+		}
+	}
+	return findings
+}
+
+// assertEvidenceClean scans the captures this run wrote and fails on any leaked
+// private value. It is a no-op when captures are disabled.
+func assertEvidenceClean(t *testing.T, envs []*envDir, extra ...string) {
+	t.Helper()
+	dir := evidencePath()
+	if dir == "" {
+		return
+	}
+	if findings := scanEvidenceDir(dir, runID, forbiddenTokens(envs, extra...)); len(findings) > 0 {
+		t.Fatalf("saved captures leak private values:\n%s", strings.Join(findings, "\n"))
+	}
 }
 
 // ----------------------------------------------------------------------------
