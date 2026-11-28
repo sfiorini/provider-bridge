@@ -264,6 +264,9 @@ func (h *helperAgent) handlePrompt(msg helperMsg) {
 			h.chunk(fmt.Sprintf("chunk-%03d ", i))
 		}
 		h.respond(msg.ID, map[string]any{"stopReason": "end_turn"})
+	case "huge-text":
+		h.chunk(strings.Repeat("x", 16<<10))
+		h.respond(msg.ID, map[string]any{"stopReason": "end_turn"})
 	case "max-tokens":
 		h.chunk("partial")
 		h.respond(msg.ID, map[string]any{"stopReason": "max_tokens", "usage": map[string]any{"inputTokens": 7, "outputTokens": 1, "totalTokens": 8}})

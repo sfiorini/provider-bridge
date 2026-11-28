@@ -41,7 +41,7 @@ limits:
   permissionTimeout: 20s
   shutdownGrace: 30s
   stageTimeout: 15m
-  leaseTTL: 20m
+  leaseTTL: 1h
   maxFrameBytes: 4194304
   maxUpdatesPerTurn: 200000
   maxDiagnosticBytes: 65536

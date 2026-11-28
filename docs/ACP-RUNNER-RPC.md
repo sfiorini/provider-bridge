@@ -43,7 +43,7 @@ limits:
   permissionTimeout: 20s
   shutdownGrace: 30s
   stageTimeout: 15m                 # abandoned stage TTL
-  leaseTTL: 20m
+  leaseTTL: 1h
   maxFrameBytes: 4194304
   maxUpdatesPerTurn: 200000
   maxDiagnosticBytes: 65536
@@ -95,12 +95,16 @@ both `serverAuth` and `clientAuth` extended key usages.
   it never sends notifications or responses. The runner never sends requests.
 - The first method must be `runner/initialize`; all others (except health) are
   rejected before that. Version mismatch is refused, not negotiated down.
+- `maxFrameBytes` is negotiated to the smaller of the bridge's requested
+  ceiling and the runner's configured ceiling, so both directions use one
+  frame bound. The bridge's `DialConfig` wait ceilings bound runner-advertised
+  startup and cleanup durations.
 
 ### Methods
 
 | Method | Direction | Purpose |
 |---|---|---|
-| `runner/initialize` | bridge → runner | version + bridge identity handshake; returns runner identity, generation, profile inventory |
+| `runner/initialize` | bridge → runner | version + bridge identity handshake; returns runner identity, generation, profile inventory and effective resource limits |
 | `runner/health` | either (self allowed) | readiness: ok, generation, active turns, profile count, uptime |
 | `runner/shutdown` | bridge → runner | drain and stop |
 | `profiles/list` | bridge → runner | installed profile inventory (no executable paths) |
@@ -186,19 +190,30 @@ must re-handshake before starting turns.
   a new version retires the old one; the old version keeps serving turns that
   already hold leases and refuses new ones.
 - **Lease**: turns acquire a lease on a bound version until cleanup. Retired and
-  revoked versions refuse new leases. `leaseTTL` is the upper bound and is
-  renewed explicitly; expired leases are reclaimed by `Reconcile`/`Sweep`.
+  revoked versions refuse new leases. `leaseTTL` must cover `turnTimeout`,
+  cancellation grace, and the bounded cleanup window (session close, interrupt,
+  and process kill/reap); configuration validation rejects a shorter lease.
+  Expired leases are reclaimed by `Reconcile`/`Sweep`.
 - **Revoke**: erases the secret, marks the version revoked, and returns the
-  matching leases. Only turns on that instance/version are cancelled; a rotated
-  replacement keeps running.
+  matching leases until cleanup releases them. Only turns on that
+  instance/version are cancelled; a rotated replacement keeps running. If
+  cleanup fails, retrying revoke returns the still-live lease identities.
 - **Reconcile** (after either side restarts): drops staged versions that are
   not durable, drops unreferenced versions with no live lease, reports
   references the store cannot satisfy as `missing` and graph-revision
   mismatches as `mismatched`, and returns expired leases so their turns can be
-  cancelled. A recovered stage remains protected until graph reconciliation confirms its
-  revision and profile or removes it. On load,
-  a retired version is dropped (leases are in-memory), and a bound version whose
+  cancelled. A recovered stage remains protected until graph reconciliation
+  confirms its revision and profile or removes it; it is never expired merely
+  because the bridge has been unable to reconnect. Failed secret-file deletion
+  retains a revoked manifest tombstone for the next reconciliation retry. On
+  load, a retired version is dropped
+  (leases are in-memory), and a bound version whose
   secret file is gone is downgraded to revoked and reported.
+- Reconciliation persists each instance independently. If it returns an
+  error, some earlier instances may already be reconciled; retry the same
+  authoritative graph snapshot until the RPC succeeds. Revocation errors are
+  also retryable, and live lease identities remain available until cleanup
+  releases them.
 - Credential version counters survive removal of the last version. Secrets never
   appear in status,
   logs, errors or the RPC.

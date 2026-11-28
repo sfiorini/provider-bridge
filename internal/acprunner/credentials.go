@@ -591,9 +591,8 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 	previous := cloneInstance(inst)
 	allRevoked := true
 	for _, ver := range targets {
-		for id, lease := range ver.leases {
+		for _, lease := range ver.leases {
 			res.CancelledLeases = append(res.CancelledLeases, *lease)
-			delete(ver.leases, id)
 		}
 		if ver.State == credentialRevoked {
 			res.Info = append(res.Info, infoOf(inst, ver))
@@ -625,7 +624,7 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 			for _, target := range targets {
 				target.leases = previous.versions[target.Version].leases
 			}
-			return RevokeResult{}, err
+			return res, err
 		}
 	}
 	return res, nil
@@ -692,9 +691,12 @@ func (s *CredentialStore) RenewLease(leaseID string, ttl time.Duration) (Lease, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, lease, err := s.findLeaseLocked(leaseID)
+	ver, lease, err := s.findLeaseLocked(leaseID)
 	if err != nil {
 		return Lease{}, err
+	}
+	if ver.State == credentialRevoked {
+		return Lease{}, ErrCredentialRevoked
 	}
 	now := s.now()
 	if !now.Before(lease.ExpiresAt) {
@@ -790,19 +792,17 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 	for _, ref := range req.References {
 		referenced[refKey(ref.InstanceID, ref.Version)] = ref
 	}
-	original := s.instances
-	s.instances = make(map[string]*instanceCredentials, len(original))
-	for id, i := range original {
-		s.instances[id] = cloneInstance(i)
-	}
 	var res ReconcileResult
 	ids := make([]string, 0, len(s.instances))
 	for id := range s.instances {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var persistErr error
 	for _, id := range ids {
-		inst := s.instances[id]
+		inst := cloneInstance(s.instances[id])
+		var local ReconcileResult
+		removed := make([]credentialMeta, 0)
 		versions := make([]uint64, 0, len(inst.versions))
 		for v := range inst.versions {
 			versions = append(versions, v)
@@ -817,54 +817,100 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 					if ref.GraphRevision != ver.GraphRevision || (ref.ProfileID != "" && ref.ProfileID != ver.ProfileID) {
 						ver.recovered = true
 						ver.graphConfirmed = false
-						res.Mismatched = append(res.Mismatched, ref)
+						local.Mismatched = append(local.Mismatched, ref)
 					} else {
 						ver.recovered = false
 						ver.graphConfirmed = true
-						res.Retained = append(res.Retained, infoOf(inst, ver))
+						local.Retained = append(local.Retained, infoOf(inst, ver))
 					}
 					continue
 				}
 				if ver.recovered || now.Sub(ver.StagedAt) >= s.stagedTTL {
-					delete(inst.versions, v)
-					if inst.boundVersion == v {
-						inst.boundVersion = 0
-					}
-					res.Removed = append(res.Removed, infoOf(inst, ver))
-					res.RemovedSecrets++
+					// Recovered stages may already be referenced by a committed graph
+					// revision. Keep them inaccessible until authoritative reconcile.
+					ver.State = credentialRevoked
+					ver.RevokedAt = ptrTime(now)
+					local.Removed = append(local.Removed, infoOf(inst, ver))
+					local.RemovedSecrets++
+					removed = append(removed, ver.credentialMeta)
 					continue
 				}
 			case ver.State == credentialRevoked:
-				if !ok {
-					delete(inst.versions, v)
-					if inst.boundVersion == v {
-						inst.boundVersion = 0
-					}
-					res.Removed = append(res.Removed, infoOf(inst, ver))
+				if !ok && len(ver.leases) == 0 {
+					local.Removed = append(local.Removed, infoOf(inst, ver))
+					removed = append(removed, ver.credentialMeta)
 					continue
 				}
 			default:
 				if !ok {
 					if len(ver.leases) == 0 {
-						delete(inst.versions, v)
+						ver.State = credentialRevoked
+						ver.RevokedAt = ptrTime(now)
 						if inst.boundVersion == v {
 							inst.boundVersion = 0
 						}
-						res.Removed = append(res.Removed, infoOf(inst, ver))
-						res.RemovedSecrets++
+						local.Removed = append(local.Removed, infoOf(inst, ver))
+						local.RemovedSecrets++
+						removed = append(removed, ver.credentialMeta)
 						continue
 					}
 					ver.State = credentialRetired
 					if inst.boundVersion == ver.Version {
 						inst.boundVersion = 0
 					}
-					res.Retained = append(res.Retained, infoOf(inst, ver))
+					local.Retained = append(local.Retained, infoOf(inst, ver))
 					continue
 				}
 				if (ref.GraphRevision != 0 && ver.GraphRevision != ref.GraphRevision) || (ref.ProfileID != "" && ref.ProfileID != ver.ProfileID) {
-					res.Mismatched = append(res.Mismatched, ref)
+					local.Mismatched = append(local.Mismatched, ref)
 				}
-				res.Retained = append(res.Retained, infoOf(inst, ver))
+				local.Retained = append(local.Retained, infoOf(inst, ver))
+			}
+		}
+		for _, ver := range inst.versions {
+			for leaseID, lease := range ver.leases {
+				if !now.Before(lease.ExpiresAt) {
+					local.ExpiredLeases = append(local.ExpiredLeases, *lease)
+					delete(ver.leases, leaseID)
+				}
+			}
+		}
+		if err := s.saveInstance(inst); err != nil {
+			// Even when persistence fails, expired leases still need cancellation;
+			// keep the live instance unchanged until a later reconcile can commit.
+			res.ExpiredLeases = append(res.ExpiredLeases, local.ExpiredLeases...)
+			persistErr = errors.Join(persistErr, fmt.Errorf("persist credential reconciliation for %q: %w", id, err))
+			continue
+		}
+		s.instances[id] = inst
+		res.Removed = append(res.Removed, local.Removed...)
+		res.Retained = append(res.Retained, local.Retained...)
+		res.Mismatched = append(res.Mismatched, local.Mismatched...)
+		res.ExpiredLeases = append(res.ExpiredLeases, local.ExpiredLeases...)
+		res.RemovedSecrets += local.RemovedSecrets
+		removedOK := make([]uint64, 0, len(removed))
+		for _, ver := range removed {
+			if err := s.removeSecret(s.instanceDir(id), ver.Version); err != nil {
+				// Keep the revoked tombstone in both memory and the manifest so a
+				// later reconcile retries deletion instead of acknowledging it lost.
+				persistErr = errors.Join(persistErr, fmt.Errorf("remove reconciled credential %q version %d: %w", id, ver.Version, err))
+				continue
+			}
+			removedOK = append(removedOK, ver.Version)
+		}
+		if len(removedOK) > 0 {
+			removedVersions := make(map[uint64]*credentialVersion, len(removedOK))
+			for _, version := range removedOK {
+				removedVersions[version] = inst.versions[version]
+				delete(inst.versions, version)
+			}
+			if err := s.saveInstance(inst); err != nil {
+				persistErr = errors.Join(persistErr, fmt.Errorf("persist reconciled credential cleanup for %q: %w", id, err))
+				for version, ver := range removedVersions {
+					inst.versions[version] = ver
+				}
+			} else {
+				s.instances[id] = inst
 			}
 		}
 	}
@@ -879,16 +925,6 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 			res.Missing = append(res.Missing, referenced[key])
 		}
 	}
-	for _, inst := range s.instances {
-		for _, ver := range inst.versions {
-			for id, lease := range ver.leases {
-				if !now.Before(lease.ExpiresAt) {
-					res.ExpiredLeases = append(res.ExpiredLeases, *lease)
-					delete(ver.leases, id)
-				}
-			}
-		}
-	}
 	sort.Slice(res.ExpiredLeases, func(i, j int) bool { return res.ExpiredLeases[i].ID < res.ExpiredLeases[j].ID })
 	sort.Slice(res.Missing, func(i, j int) bool {
 		if res.Missing[i].InstanceID != res.Missing[j].InstanceID {
@@ -896,18 +932,7 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 		}
 		return res.Missing[i].Version < res.Missing[j].Version
 	})
-	if err := s.saveAllLocked(); err != nil {
-		s.instances = original
-		return ReconcileResult{}, err
-	}
-	for _, v := range res.Removed {
-		if err := s.removeSecret(s.instanceDir(v.InstanceID), v.Version); err != nil {
-			// The manifest already committed the removal. Keep memory aligned
-			// with that durable state and report the orphaned-file cleanup error.
-			return res, err
-		}
-	}
-	return res, nil
+	return res, persistErr
 }
 
 // Sweep expires overdue leases, reclaims stale stages and removes drained
@@ -931,22 +956,47 @@ func (s *CredentialStore) Sweep() []Lease {
 					delete(ver.leases, id)
 				}
 			}
-			if ver.State == credentialStaged && !ver.graphConfirmed && !ver.recovered && now.Sub(ver.StagedAt) >= s.stagedTTL {
+			stageExpired := !ver.graphConfirmed && !ver.recovered && now.Sub(ver.StagedAt) >= s.stagedTTL
+			if ver.State == credentialStaged && stageExpired {
+				ver.State = credentialRevoked
+				ver.RevokedAt = ptrTime(now)
 				removed = append(removed, ver.Version)
-				delete(inst.versions, ver.Version)
-			}
-			if ver.State == credentialRetired && len(ver.leases) == 0 {
+			} else if ver.State == credentialRetired && len(ver.leases) == 0 {
+				ver.State = credentialRevoked
+				ver.RevokedAt = ptrTime(now)
 				removed = append(removed, ver.Version)
-				delete(inst.versions, ver.Version)
+			} else if ver.State == credentialRevoked && len(ver.leases) == 0 {
+				removed = append(removed, ver.Version)
 			}
 		}
 		if len(removed) > 0 {
 			if err := s.saveInstance(inst); err != nil {
 				s.log.Warn("unable to persist credential sweep", "instance", inst.instanceID)
+				// Cancellation remains mandatory even though this instance's lease
+				// cleanup could not be committed to its manifest.
+				expired = append(expired, expiredHere...)
 				continue
 			}
+			cleaned := make([]uint64, 0, len(removed))
 			for _, v := range removed {
-				s.removeSecret(s.instanceDir(inst.instanceID), v)
+				if err := s.removeSecret(s.instanceDir(inst.instanceID), v); err == nil {
+					cleaned = append(cleaned, v)
+				} else {
+					s.log.Warn("unable to remove revoked credential secret", "instance", inst.instanceID, "version", v, "error", err)
+				}
+			}
+			cleanedVersions := make(map[uint64]*credentialVersion, len(cleaned))
+			for _, v := range cleaned {
+				cleanedVersions[v] = inst.versions[v]
+				delete(inst.versions, v)
+			}
+			if len(cleaned) > 0 {
+				if err := s.saveInstance(inst); err != nil {
+					s.log.Warn("unable to persist credential cleanup", "instance", inst.instanceID, "error", err)
+					for v, ver := range cleanedVersions {
+						inst.versions[v] = ver
+					}
+				}
 			}
 		}
 		s.instances[inst.instanceID] = inst

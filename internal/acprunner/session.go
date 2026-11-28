@@ -1332,6 +1332,7 @@ type activeTurn struct {
 	dirs             *attemptDirs
 	redactedSecrets  []string
 	pendingText      map[string]string
+	redactionCarry   map[string]string
 	waitDone         chan struct{}
 	finished         chan TurnResult
 	stopped          bool
@@ -1351,8 +1352,26 @@ func (t *activeTurn) emit(update TurnUpdate) bool {
 		t.requestCancel(slog.Default())
 		return false
 	}
+	// Keep possible credential prefixes across semantic events without emitting
+	// them later out of order. streamText suppresses the continuation if a later
+	// delta completes a secret; otherwise it discards the old-position prefix.
+	if update.Kind != UpdateText && update.Kind != UpdateReasoning {
+		if t.redactionCarry == nil {
+			t.redactionCarry = make(map[string]string)
+		}
+		for kind, pending := range t.pendingText {
+			if pending != "" {
+				t.redactionCarry[kind] += pending
+			}
+		}
+		clear(t.pendingText)
+	}
 	if update.Kind == UpdateText || update.Kind == UpdateReasoning {
 		update.Text = t.streamText(update.Kind, update.Text)
+		if update.Text == "" {
+			t.mu.Unlock()
+			return true
+		}
 	}
 	t.scrubUpdate(&update)
 	t.seq++
@@ -1395,6 +1414,32 @@ func (t *activeTurn) streamText(kind, delta string) string {
 	}
 	if t.pendingText == nil {
 		t.pendingText = make(map[string]string)
+	}
+	if carry := t.redactionCarry[kind]; carry != "" {
+		delete(t.redactionCarry, kind)
+		combined := carry + delta
+		fullEnd := 0
+		stillPrefix := false
+		for _, secret := range t.redactedSecrets {
+			if !strings.HasPrefix(secret, carry) {
+				continue
+			}
+			needed := len(secret) - len(carry)
+			if len(combined) < len(secret) && strings.HasPrefix(secret, combined) {
+				stillPrefix = true
+			}
+			if len(delta) >= needed && delta[:needed] == secret[len(carry):] {
+				fullEnd = max(fullEnd, needed)
+			}
+		}
+		if stillPrefix {
+			t.redactionCarry[kind] = combined
+			return ""
+		}
+		if fullEnd > 0 {
+			delta = delta[fullEnd:]
+		}
+		// A disproven prefix is discarded at its original event position.
 	}
 	text := t.pendingText[kind] + delta
 	t.scrub(&text)
@@ -1610,25 +1655,21 @@ func (t *activeTurn) killProcessGroup() {
 func (t *activeTurn) diagnosticsSuffix() string {
 	t.mu.Lock()
 	stderr := t.stderr
-	secrets := append([]string(nil), t.redactedSecrets...)
 	t.mu.Unlock()
 	if stderr == nil {
 		return ""
 	}
-	tail := strings.TrimSpace(stderr.String())
-	for _, secret := range secrets {
-		if secret != "" {
-			tail = strings.ReplaceAll(tail, secret, "******")
-		}
-	}
-	if tail == "" {
+	raw := stderr.String()
+	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	lines := strings.Split(tail, "\n")
-	if len(lines) > 20 {
-		lines = lines[len(lines)-20:]
+	lines := 0
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines++
+		}
 	}
-	return "\nagent stderr:\n" + strings.Join(lines, "\n")
+	return fmt.Sprintf("\nagent stderr: %d bytes across %d non-empty lines; content omitted", len(raw), lines)
 }
 
 // --- ACP client -----------------------------------------------------------
@@ -1687,6 +1728,15 @@ func (c *agentClient) RequestPermission(ctx context.Context, req acp.RequestPerm
 	case <-turn.cancelCh:
 		return cancel("turn cancelled")
 	case decision := <-decisionCh:
+		// Prefer cancellation even if both the policy result and cancel signal
+		// became ready in the same select turn.
+		select {
+		case <-ctx.Done():
+			return cancel("permission callback cancelled")
+		case <-turn.cancelCh:
+			return cancel("turn cancelled")
+		default:
+		}
 		event := &PermissionEvent{
 			ToolCallID: string(req.ToolCall.ToolCallId),
 			Title:      title,
@@ -1695,9 +1745,22 @@ func (c *agentClient) RequestPermission(ctx context.Context, req acp.RequestPerm
 			Reason:     decision.Reason,
 		}
 		if decision.Allow {
-			event.Decision = "allowed"
+			response, allowed := allowOnceOption(req.Options)
+			if allowed {
+				event.Decision = "allowed"
+			} else {
+				event.Decision = "denied"
+				event.Reason = "agent offered no allow_once permission option"
+			}
 			turn.emit(TurnUpdate{Kind: UpdatePermission, Permission: event})
-			return allowOnce(req.Options)
+			select {
+			case <-ctx.Done():
+				return cancel("permission callback cancelled")
+			case <-turn.cancelCh:
+				return cancel("turn cancelled")
+			default:
+			}
+			return response, nil
 		}
 		event.Decision = "denied"
 		turn.emit(TurnUpdate{Kind: UpdatePermission, Permission: event})
@@ -1819,12 +1882,18 @@ func permissionMode(req TurnRequest) string {
 }
 
 func allowOnce(options []acp.PermissionOption) (acp.RequestPermissionResponse, error) {
+	response, _ := allowOnceOption(options)
+	return response, nil
+}
+
+func allowOnceOption(options []acp.PermissionOption) (acp.RequestPermissionResponse, bool) {
 	for _, opt := range options {
-		if opt.Kind == acp.PermissionOptionKindAllowOnce || opt.Kind == acp.PermissionOptionKindAllowAlways {
-			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeSelected(opt.OptionId)}, nil
+		if opt.Kind == acp.PermissionOptionKindAllowOnce {
+			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeSelected(opt.OptionId)}, true
 		}
 	}
-	return denyOnce(options)
+	response, _ := denyOnce(options)
+	return response, false
 }
 
 func denyOnce(options []acp.PermissionOption) (acp.RequestPermissionResponse, error) {

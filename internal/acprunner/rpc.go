@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -518,7 +519,10 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 	case MethodShutdown:
 		if err = s.requireBridge(conn); err == nil {
 			result = ShutdownResponse{Accepted: true}
-			_ = conn.sendResult(f.ID, result)
+			if sendErr := conn.sendResult(f.ID, result); sendErr != nil {
+				conn.fail(sendErr)
+				return
+			}
 			go func() {
 				shutdownCtx, cancel := context.WithTimeout(context.Background(), s.limits.ShutdownGrace+s.limits.KillTimeout)
 				defer cancel()
@@ -530,10 +534,14 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 		err = &Error{Code: CodeUnknownMethod, Message: "unknown method " + f.Method}
 	}
 	if err != nil {
-		_ = conn.sendError(f.ID, errorToRPC(err))
+		if sendErr := conn.sendError(f.ID, errorToRPC(err)); sendErr != nil {
+			conn.fail(sendErr)
+		}
 		return
 	}
-	_ = conn.sendResult(f.ID, result)
+	if sendErr := conn.sendResult(f.ID, result); sendErr != nil {
+		conn.fail(sendErr)
+	}
 }
 
 func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, error) {
@@ -552,6 +560,12 @@ func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, e
 		return nil, &Error{Code: CodeUnauthorized, Message: "bridgeId does not match the configured bridge identity"}
 	}
 	conn.mu.Lock()
+	conn.maxFrameBytes = s.limits.MaxFrameBytes
+	if req.MaxFrameBytes > 0 && req.MaxFrameBytes < conn.maxFrameBytes {
+		conn.maxFrameBytes = req.MaxFrameBytes
+	}
+	conn.mu.Unlock()
+	conn.mu.Lock()
 	conn.initialized = true
 	conn.mu.Unlock()
 	var profiles []ProfileInfo
@@ -565,6 +579,7 @@ func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, e
 		Profiles:        profiles,
 		CredentialDirOK: true,
 		StartedAt:       s.startedAt,
+		Limits:          s.limits,
 	}, nil
 }
 
@@ -632,15 +647,15 @@ func (s *Server) handleRevoke(ctx context.Context, conn *serverConn, raw json.Ra
 	if err := decodeParams(raw, &req); err != nil {
 		return nil, err
 	}
-	res, err := s.creds.Revoke(req)
-	if err != nil {
-		return nil, err
+	res, revokeErr := s.creds.Revoke(req)
+	if revokeErr != nil && len(res.CancelledLeases) == 0 {
+		return nil, revokeErr
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
 	defer cancel()
-	cancelled, err := s.manager.CancelLeases(cancelCtx, res.CancelledLeases)
-	if err != nil {
-		return nil, err
+	cancelled, cancelErr := s.manager.CancelLeases(cancelCtx, res.CancelledLeases)
+	if cancelErr != nil || revokeErr != nil {
+		return nil, errors.Join(revokeErr, cancelErr)
 	}
 	return RevokeResponse{
 		Info:           res.Info,
@@ -676,15 +691,12 @@ func (s *Server) handleReconcile(ctx context.Context, conn *serverConn, raw json
 	if err := decodeParams(raw, &req); err != nil {
 		return nil, err
 	}
-	res, err := s.creds.Reconcile(req)
-	if err != nil {
-		return nil, err
-	}
+	res, reconcileErr := s.creds.Reconcile(req)
 	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
 	defer cancel()
-	cancelled, err := s.manager.CancelLeases(cancelCtx, res.ExpiredLeases)
-	if err != nil {
-		return nil, err
+	cancelled, cancelErr := s.manager.CancelLeases(cancelCtx, res.ExpiredLeases)
+	if cancelErr != nil || reconcileErr != nil {
+		return nil, errors.Join(reconcileErr, cancelErr)
 	}
 	return ReconcileResponse{ReconcileResult: res, CancelledTurns: cancelled}, nil
 }
@@ -722,13 +734,13 @@ func (s *Server) handleTurnStart(ctx context.Context, conn *serverConn, f frame)
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	if err := conn.sendResult(f.ID, start); err != nil {
-		conn.tls.Close()
+		conn.fail(err)
 		return err
 	}
 	sink.ready = true
 	for _, n := range sink.pending {
 		if err := conn.notify(n.method, n.payload); err != nil {
-			conn.tls.Close()
+			conn.fail(err)
 			return err
 		}
 	}
@@ -834,10 +846,11 @@ func (s *Server) sweeper(ctx context.Context) {
 // --- server connection ----------------------------------------------------
 
 type serverConn struct {
-	srv  *Server
-	tls  *tls.Conn
-	id   uint64
-	role string
+	srv           *Server
+	tls           *tls.Conn
+	id            uint64
+	role          string
+	maxFrameBytes int
 
 	dispatchWG sync.WaitGroup
 
@@ -876,6 +889,14 @@ func (c *serverConn) markClosed() {
 	c.mu.Unlock()
 }
 
+// fail makes a framing or write failure visible to the read loop and all
+// in-flight requests. A stream that cannot deliver its response is unusable.
+func (c *serverConn) fail(err error) {
+	c.markClosed()
+	_ = c.tls.Close()
+	c.srv.log.Warn("acprunner closing connection after response write failure", "conn", c.id, "error", err)
+}
+
 func (c *serverConn) sendResult(id uint64, result any) error {
 	payload, err := json.Marshal(result)
 	if err != nil {
@@ -908,7 +929,13 @@ func (c *serverConn) write(f frame) error {
 	if err := c.tls.SetWriteDeadline(time.Now().Add(c.srv.limits.StartupTimeout)); err != nil {
 		return err
 	}
-	return writeFrame(c.tls, c.srv.limits.MaxFrameBytes, f)
+	maxFrameBytes := c.srv.limits.MaxFrameBytes
+	c.mu.Lock()
+	if c.maxFrameBytes > 0 {
+		maxFrameBytes = c.maxFrameBytes
+	}
+	c.mu.Unlock()
+	return writeFrame(c.tls, maxFrameBytes, f)
 }
 
 // connSink is the turn update sink for one connection. A write failure (closed
@@ -931,7 +958,13 @@ func (s *connSink) send(method string, v any) error {
 		s.pending = append(s.pending, notification{method, v})
 		return nil
 	}
-	return s.conn.notify(method, v)
+	if err := s.conn.notify(method, v); err != nil {
+		// A client waiting for a terminal must never be left on an open
+		// connection after an oversized/malformed notification cannot be sent.
+		s.conn.fail(err)
+		return err
+	}
+	return nil
 }
 func (s *connSink) Update(u TurnUpdate) error   { return s.send(NotifyTurnUpdate, u) }
 func (s *connSink) Terminal(r TurnResult) error { return s.send(NotifyTurnTerminal, r) }
@@ -943,6 +976,7 @@ func (s *connSink) Terminal(r TurnResult) error { return s.send(NotifyTurnTermin
 type InitializeRequest struct {
 	ProtocolVersion int    `json:"protocolVersion"`
 	BridgeID        string `json:"bridgeId"`
+	MaxFrameBytes   int    `json:"maxFrameBytes,omitempty"`
 }
 
 // InitializeResponse is the runner's contract acceptance.
@@ -953,6 +987,7 @@ type InitializeResponse struct {
 	Profiles        []ProfileInfo `json:"profiles"`
 	CredentialDirOK bool          `json:"credentialDirOk"`
 	StartedAt       time.Time     `json:"startedAt"`
+	Limits          Limits        `json:"limits"`
 }
 
 // Health is the readiness and liveness view. It carries no secrets.
@@ -1075,18 +1110,30 @@ type DialConfig struct {
 	BridgeID      string
 	RunnerID      string
 	MaxFrameBytes int
-	Logger        *slog.Logger
+	// These ceilings bound runner-advertised startup and cleanup waits. Zero
+	// selects the client maximum; runner values are clamped to the ceiling.
+	MaxStartupTimeout time.Duration
+	MaxCancelGrace    time.Duration
+	MaxKillTimeout    time.Duration
+	Logger            *slog.Logger
 }
+
+const (
+	maxClientStartupTimeout = 5 * time.Minute
+	maxClientCancelGrace    = 2 * time.Minute
+	maxClientKillTimeout    = time.Minute
+)
 
 // Client is the gateway-side runner connection. Story 3C uses it for
 // enrollment, probe, discovery, rotation and revocation; story 4C uses it for
 // turns.
 type Client struct {
-	cfg    DialConfig
-	log    *slog.Logger
-	conn   *tls.Conn
-	limits Limits
-	hand   InitializeResponse
+	cfg        DialConfig
+	log        *slog.Logger
+	conn       *tls.Conn
+	limits     Limits
+	hand       InitializeResponse
+	frameLimit atomic.Int64
 
 	mu        sync.Mutex
 	nextID    uint64
@@ -1146,7 +1193,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Client, error) {
 			return nil, fmt.Errorf("%w: runner certificate does not match %q", errPeerNotBridge, cfg.RunnerID)
 		}
 	}
-	limits := Limits{MaxFrameBytes: cfg.MaxFrameBytes}.Sanitized()
+	limits := clientLimits(cfg)
 	c := &Client{
 		cfg:     cfg,
 		log:     log,
@@ -1156,11 +1203,12 @@ func Dial(ctx context.Context, cfg DialConfig) (*Client, error) {
 		turns:   map[string]*TurnStream{},
 		done:    make(chan struct{}),
 	}
+	c.frameLimit.Store(int64(limits.MaxFrameBytes))
 	go c.readLoop()
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var hand InitializeResponse
-	if err := c.call(initCtx, MethodInitialize, InitializeRequest{ProtocolVersion: ProtocolVersion, BridgeID: cfg.BridgeID}, &hand); err != nil {
+	if err := c.call(initCtx, MethodInitialize, InitializeRequest{ProtocolVersion: ProtocolVersion, BridgeID: cfg.BridgeID, MaxFrameBytes: limits.MaxFrameBytes}, &hand); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -1176,8 +1224,61 @@ func Dial(ctx context.Context, cfg DialConfig) (*Client, error) {
 		_ = c.Close()
 		return nil, &Error{Code: CodeUnavailable, Message: "runner reported no generation"}
 	}
+	c.limits = clampClientLimits(hand.Limits, limits)
 	c.hand = hand
+	c.hand.Limits = c.limits
+	c.frameLimit.Store(int64(c.limits.MaxFrameBytes))
 	return c, nil
+}
+
+func clientLimits(cfg DialConfig) Limits {
+	ceiling := func(value, fallback, hardMax time.Duration) time.Duration {
+		if value <= 0 {
+			value = fallback
+		}
+		return min(value, hardMax)
+	}
+	return Limits{
+		MaxFrameBytes:  cfg.MaxFrameBytes,
+		StartupTimeout: ceiling(cfg.MaxStartupTimeout, maxClientStartupTimeout, maxClientStartupTimeout),
+		CancelGrace:    ceiling(cfg.MaxCancelGrace, maxClientCancelGrace, maxClientCancelGrace),
+		KillTimeout:    ceiling(cfg.MaxKillTimeout, maxClientKillTimeout, maxClientKillTimeout),
+	}.Sanitized()
+}
+
+func clampClientLimits(remote, local Limits) Limits {
+	remote = remote.Sanitized()
+	local = local.Sanitized()
+	clampDuration := func(value, ceiling time.Duration) time.Duration {
+		if value > ceiling {
+			return ceiling
+		}
+		return value
+	}
+	remote.StartupTimeout = clampDuration(remote.StartupTimeout, local.StartupTimeout)
+	remote.TurnTimeout = clampDuration(remote.TurnTimeout, local.TurnTimeout)
+	remote.CancelGrace = clampDuration(remote.CancelGrace, local.CancelGrace)
+	remote.KillTimeout = clampDuration(remote.KillTimeout, local.KillTimeout)
+	remote.PermissionTimeout = clampDuration(remote.PermissionTimeout, local.PermissionTimeout)
+	remote.ShutdownGrace = clampDuration(remote.ShutdownGrace, local.ShutdownGrace)
+	remote.StageTimeout = clampDuration(remote.StageTimeout, local.StageTimeout)
+	remote.LeaseTTL = clampDuration(remote.LeaseTTL, local.LeaseTTL)
+	if remote.MaxFrameBytes > local.MaxFrameBytes {
+		remote.MaxFrameBytes = local.MaxFrameBytes
+	}
+	if remote.MaxUpdates > local.MaxUpdates {
+		remote.MaxUpdates = local.MaxUpdates
+	}
+	if remote.MaxDiagnostic > local.MaxDiagnostic {
+		remote.MaxDiagnostic = local.MaxDiagnostic
+	}
+	if remote.MaxConcurrent > local.MaxConcurrent {
+		remote.MaxConcurrent = local.MaxConcurrent
+	}
+	if remote.MaxPromptBytes > local.MaxPromptBytes {
+		remote.MaxPromptBytes = local.MaxPromptBytes
+	}
+	return remote
 }
 
 // Handshake returns the runner identity and inventory from initialize.
@@ -1294,8 +1395,20 @@ func (c *Client) StartTurn(ctx context.Context, req TurnRequest) (*TurnStream, e
 		stream.abandoned = true
 		stream.mu.Unlock()
 		go func() {
-			if err := <-response; err != nil {
-				forget()
+			ackTimeout := c.limits.StartupTimeout + c.limits.CancelGrace + c.limits.KillTimeout
+			timer := time.NewTimer(ackTimeout)
+			defer timer.Stop()
+			select {
+			case err := <-response:
+				if err != nil {
+					forget()
+					return
+				}
+			case <-timer.C:
+				// Without an acknowledgement, the client cannot safely identify
+				// the server-side lease to cancel. Closing the connection makes
+				// the server cancel every turn owned by this connection.
+				_ = c.Close()
 				return
 			}
 			if start.TurnID != req.TurnID || start.RunnerGeneration != c.Generation() {
@@ -1423,7 +1536,7 @@ func (c *Client) call(ctx context.Context, method string, req any, out any) erro
 
 func (c *Client) readLoop() {
 	for {
-		f, err := readFrame(c.conn, c.limits.MaxFrameBytes)
+		f, err := readFrame(c.conn, int(c.frameLimit.Load()))
 		if err != nil {
 			c.mu.Lock()
 			c.readErr = err

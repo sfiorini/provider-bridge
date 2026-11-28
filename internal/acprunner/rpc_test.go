@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -237,6 +239,9 @@ func TestHandshakeHealthAndIdentity(t *testing.T) {
 	}
 	if hand.Runner.RunnerID != "runner-1" || hand.Runner.Generation != 77 {
 		t.Fatalf("runner identity = %+v", hand.Runner)
+	}
+	if hand.Limits.StartupTimeout != tr.server.limits.StartupTimeout || hand.Limits.CancelGrace != tr.server.limits.CancelGrace || hand.Limits.KillTimeout != tr.server.limits.KillTimeout {
+		t.Fatalf("handshake limits = %+v, want runner limits %+v", hand.Limits, tr.server.limits)
 	}
 	if len(hand.Profiles) != 1 || hand.Profiles[0].ID != "helper" {
 		t.Fatalf("profiles = %+v", hand.Profiles)
@@ -1219,6 +1224,157 @@ func TestLateStartAckCancelsOnlyAcknowledgedLease(t *testing.T) {
 	if h, err := client.Health(ctx); err != nil || !h.OK {
 		t.Fatalf("late frames broke connection: %+v %v", h, err)
 	}
+}
+
+func TestAbandonedStartClosesConnectionWhenAckNeverArrives(t *testing.T) {
+	received := make(chan struct{})
+	release := make(chan struct{})
+	peer := startFakePeer(t, func(_ *fakePeer, conn *tls.Conn, f frame) bool {
+		switch f.Method {
+		case MethodInitialize:
+			fakeInitialize(t, conn, f)
+		case MethodTurnStart:
+			close(received)
+			<-release
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialConfig{Address: peer.addr, TLS: peer.ca.clientTLS(t, "bridge", "runner-1"), BridgeID: "bridge", RunnerID: "runner-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.limits.StartupTimeout = 30 * time.Millisecond
+	client.limits.CancelGrace = 20 * time.Millisecond
+	client.limits.KillTimeout = 20 * time.Millisecond
+	attempt, abandon := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { _, err := client.StartTurn(attempt, rpcTurnRequest("never-ack")); done <- err }()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal("turn/start did not reach fake runner")
+	}
+	abandon()
+	if err := <-done; !isRPCError(err, CodeCanceled) {
+		t.Fatalf("abandoned start error = %v, want cancelled", err)
+	}
+	select {
+	case <-client.done:
+	case <-time.After(time.Second):
+		t.Fatal("client left the unacknowledged start and connection pending indefinitely")
+	}
+	close(release)
+}
+
+func TestOversizedAgentUpdateClosesConnectionAndFailsStream(t *testing.T) {
+	tr := startTestRunner(t, "huge-text", func(cfg *ServerConfig) {
+		cfg.Limits.MaxFrameBytes = 4096
+	})
+	client := tr.dial(t)
+	bindTestCredential(t, client, testInstanceID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := client.StartTurn(ctx, rpcTurnRequest(testInstanceID))
+	if err != nil {
+		t.Fatalf("start turn: %v", err)
+	}
+	result, err := stream.Wait(ctx)
+	if err != nil {
+		t.Fatalf("wait for terminal: %v", err)
+	}
+	if result.Outcome != OutcomeFailure || result.Failure == nil || result.Failure.Code != "runner_disconnected" {
+		t.Fatalf("stream result = %+v, want typed runner_disconnected failure", result)
+	}
+	waitActiveTurns(t, tr.server, 0, 5*time.Second)
+}
+
+func TestNegotiatedLimitsNeverWidenGatewayBounds(t *testing.T) {
+	local := Limits{}.Sanitized()
+	remote := local
+	remote.MaxFrameBytes *= 4
+	remote.StartupTimeout *= 100
+	remote.CancelGrace *= 100
+	remote.KillTimeout *= 100
+	remote.MaxUpdates *= 100
+	got := clampClientLimits(remote, local)
+	if got.MaxFrameBytes != local.MaxFrameBytes || got.StartupTimeout != local.StartupTimeout || got.CancelGrace != local.CancelGrace || got.KillTimeout != local.KillTimeout || got.MaxUpdates != local.MaxUpdates {
+		t.Fatalf("remote limits widened local bounds: got %+v, local %+v", got, local)
+	}
+	remote.MaxFrameBytes = 1024
+	remote.StartupTimeout = time.Second
+	got = clampClientLimits(remote, local)
+	if got.MaxFrameBytes != 1024 || got.StartupTimeout != time.Second {
+		t.Fatalf("lower runner bounds were not respected: got %+v", got)
+	}
+}
+
+func TestHandshakeNegotiatesSharedFrameBound(t *testing.T) {
+	tr := startTestRunner(t, "text", nil)
+	client := tr.dial(t, func(cfg *DialConfig) { cfg.MaxFrameBytes = 4096 })
+	if got := client.Handshake().Limits.MaxFrameBytes; got != 4096 {
+		t.Fatalf("negotiated frame limit = %d, want 4096", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Profiles(ctx); err != nil {
+		t.Fatalf("profile response within negotiated bound: %v", err)
+	}
+}
+
+func TestDispatchClosesConnectionWhenErrorResponseCannotFit(t *testing.T) {
+	tr := startTestRunner(t, "text", func(cfg *ServerConfig) { cfg.Limits.MaxFrameBytes = 1024 })
+	serverRaw, clientRaw := net.Pipe()
+	t.Cleanup(func() { _ = clientRaw.Close() })
+	conn := &serverConn{srv: tr.server, tls: tls.Server(serverRaw, tr.server.cfg.TLS), id: 123, role: "bridge"}
+	tr.server.dispatch(context.Background(), conn, frame{ID: 1, Method: strings.Repeat("x", 4096)})
+	conn.mu.Lock()
+	closed := conn.closed
+	conn.mu.Unlock()
+	if !closed {
+		t.Fatal("oversized RPC error response left the connection open")
+	}
+}
+
+func TestRevokeCancelsTurnWhenSecretRemovalFails(t *testing.T) {
+	tr := startTestRunner(t, "ignore-signals", func(cfg *ServerConfig) {
+		cfg.Limits.CancelGrace = 100 * time.Millisecond
+		cfg.Limits.KillTimeout = 300 * time.Millisecond
+	})
+	client := tr.dial(t)
+	bound := bindTestCredential(t, client, testInstanceID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := client.StartTurn(ctx, rpcTurnRequest(testInstanceID))
+	if err != nil {
+		t.Fatalf("start turn: %v", err)
+	}
+	waitHelperEvent(t, helperLogPath(tr.profile), "prompt", 10*time.Second)
+
+	secret := tr.server.creds.secretPath(tr.server.creds.instanceDir(testInstanceID), bound.Version)
+	if err := os.Remove(secret); err != nil {
+		t.Fatalf("remove secret before fault injection: %v", err)
+	}
+	if err := os.Mkdir(secret, 0o700); err != nil {
+		t.Fatalf("replace secret with directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(secret, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("make secret directory non-empty: %v", err)
+	}
+
+	if _, err := client.Revoke(ctx, RevokeRequest{InstanceID: testInstanceID, Version: bound.Version}); err == nil {
+		t.Fatal("revoke RPC succeeded despite secret erase failure")
+	}
+	result, err := stream.Wait(ctx)
+	if err != nil {
+		t.Fatalf("wait for revoked turn: %v", err)
+	}
+	if result.Outcome != OutcomeCancelled {
+		t.Fatalf("terminal after failed secret cleanup = %+v, want cancelled", result)
+	}
+	waitActiveTurns(t, tr.server, 0, 5*time.Second)
 }
 
 func TestFullUpdateBufferReservesTerminal(t *testing.T) {

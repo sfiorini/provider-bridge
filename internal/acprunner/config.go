@@ -23,7 +23,7 @@ const (
 	DefaultPermissionTimeout = 20 * time.Second
 	DefaultShutdownGrace     = 30 * time.Second
 	DefaultStageTimeout      = 15 * time.Minute
-	DefaultLeaseTTL          = 20 * time.Minute
+	DefaultLeaseTTL          = time.Hour
 	DefaultMaxFrameBytes     = 4 << 20
 	DefaultMaxUpdates        = 200000
 	DefaultMaxDiagnostic     = 64 << 10
@@ -196,6 +196,10 @@ func sensitiveEnvName(name string) bool {
 // field so a container start failure is actionable.
 func (c *Config) Validate() error {
 	var problems []string
+	limits := c.EffectiveLimits()
+	if limits.LeaseTTL < limits.TurnTimeout+limits.CancelGrace+4*limits.KillTimeout {
+		problems = append(problems, "limits.leaseTTL must cover limits.turnTimeout plus cancellation and the bounded close/interrupt/kill reap window")
+	}
 	if strings.TrimSpace(c.Runner.ID) == "" {
 		problems = append(problems, "runner.id is required")
 	}

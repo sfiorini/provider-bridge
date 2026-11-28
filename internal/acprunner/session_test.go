@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	acp "github.com/coder/acp-go-sdk"
 )
 
 // ----------------------------------------------------------------------------
@@ -473,6 +475,70 @@ func TestPermissionPolicyDecisions(t *testing.T) {
 	})
 }
 
+func TestPermissionAllowSelectsOnlyAllowOnce(t *testing.T) {
+	response, err := allowOnce([]acp.PermissionOption{
+		{OptionId: "always", Kind: acp.PermissionOptionKindAllowAlways},
+		{OptionId: "once", Kind: acp.PermissionOptionKindAllowOnce},
+	})
+	if err != nil {
+		t.Fatalf("allowOnce: %v", err)
+	}
+	if response.Outcome.Selected == nil || string(response.Outcome.Selected.OptionId) != "once" {
+		t.Fatalf("selected outcome = %+v, want allow_once", response.Outcome)
+	}
+	response, err = allowOnce([]acp.PermissionOption{{OptionId: "always", Kind: acp.PermissionOptionKindAllowAlways}})
+	if err != nil {
+		t.Fatalf("allowOnce without allow_once: %v", err)
+	}
+	if response.Outcome.Cancelled == nil || response.Outcome.Cancelled.Outcome != "cancelled" {
+		t.Fatalf("allow_always-only response = %+v, want cancelled", response.Outcome)
+	}
+}
+
+func TestRedactionMatcherSurvivesInterleavedEventWithoutReordering(t *testing.T) {
+	sink := newRecordSink()
+	turn := &activeTurn{
+		id:              "redact-boundary",
+		sink:            sink,
+		redactedSecrets: []string{"secret"},
+		pendingText:     map[string]string{},
+		finished:        make(chan TurnResult, 1),
+	}
+	if !turn.emit(TurnUpdate{Kind: UpdateText, Text: "sec"}) {
+		t.Fatal("first text update failed")
+	}
+	if !turn.emit(TurnUpdate{Kind: UpdateTool, Tool: &ToolDiagnostic{Title: "tool"}}) {
+		t.Fatal("tool update failed")
+	}
+	if !turn.emit(TurnUpdate{Kind: UpdateText, Text: "ret"}) {
+		t.Fatal("second text update failed")
+	}
+	updates, _ := sink.snapshot()
+	if len(updates) != 1 || updates[0].Kind != UpdateTool {
+		t.Fatalf("updates = %+v, split credential leaked across event boundary", updates)
+	}
+
+	turn = &activeTurn{id: "redact-mismatch", sink: newRecordSink(), redactedSecrets: []string{"secret"}, pendingText: map[string]string{}, finished: make(chan TurnResult, 1)}
+	turn.emit(TurnUpdate{Kind: UpdateText, Text: "sec"})
+	turn.emit(TurnUpdate{Kind: UpdateTool, Tool: &ToolDiagnostic{Title: "tool"}})
+	turn.emit(TurnUpdate{Kind: UpdateText, Text: "XYZ"})
+	updates, _ = turn.sink.(*recordSink).snapshot()
+	if len(updates) != 2 || updates[0].Kind != UpdateTool || updates[1].Text != "XYZ" {
+		t.Fatalf("non-secret continuation was reordered or dropped: %+v", updates)
+	}
+
+	turn = &activeTurn{id: "redact-overlap", sink: newRecordSink(), redactedSecrets: []string{"abc", "abcd"}, pendingText: map[string]string{}, finished: make(chan TurnResult, 1)}
+	turn.emit(TurnUpdate{Kind: UpdateText, Text: "a"})
+	turn.emit(TurnUpdate{Kind: UpdateTool, Tool: &ToolDiagnostic{Title: "tool"}})
+	turn.emit(TurnUpdate{Kind: UpdateText, Text: "bc"})
+	turn.emit(TurnUpdate{Kind: UpdateReasoning, Text: "thinking"})
+	turn.emit(TurnUpdate{Kind: UpdateText, Text: "d"})
+	updates, _ = turn.sink.(*recordSink).snapshot()
+	if len(updates) != 2 || updates[0].Kind != UpdateTool || updates[1].Kind != UpdateReasoning {
+		t.Fatalf("overlapping split credential leaked or changed event order: %+v", updates)
+	}
+}
+
 func TestCancelDuringPermissionCallback(t *testing.T) {
 	policyStarted := make(chan struct{}, 1)
 	policy := func(ctx context.Context, req PermissionContext) (PermissionDecision, error) {
@@ -795,8 +861,8 @@ func TestAgentStderrSecretIsRedacted(t *testing.T) {
 	if strings.Contains(err.Error(), testSecret) {
 		t.Fatalf("error leaked the credential: %v", err)
 	}
-	if !strings.Contains(err.Error(), "******") {
-		t.Fatalf("error did not show redacted agent stderr: %v", err)
+	if !strings.Contains(err.Error(), "content omitted") {
+		t.Fatalf("error did not summarize agent stderr without content: %v", err)
 	}
 }
 
@@ -932,6 +998,12 @@ func TestConfigValidation(t *testing.T) {
 	}
 	if got := valid.EffectiveLimits(); got.StartupTimeout != DefaultStartupTimeout || got.MaxConcurrent != DefaultMaxConcurrent {
 		t.Fatalf("defaults not applied: %+v", got)
+	}
+	invalid = valid
+	invalid.Limits.TurnTimeout = Duration(30 * time.Minute)
+	invalid.Limits.LeaseTTL = Duration(20 * time.Minute)
+	if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "leaseTTL") {
+		t.Fatalf("lease shorter than turn plus cancellation grace accepted: %v", err)
 	}
 	invalid = valid
 	invalid.Profile = append([]ProfileSpec(nil), valid.Profile...)

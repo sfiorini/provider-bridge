@@ -282,8 +282,8 @@ func TestRotateDrainAndRevokeScope(t *testing.T) {
 	if len(res.CancelledLeases) != 1 || res.CancelledLeases[0].Owner != "turn-v2" {
 		t.Fatalf("revoke cancelled leases = %+v, want only turn-v2", res.CancelledLeases)
 	}
-	if _, _, err := store.Secret(leaseV2.ID); !errors.Is(err, ErrLeaseNotFound) {
-		t.Fatalf("revoked version secret error = %v", err)
+	if _, _, err := store.Secret(leaseV2.ID); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("revoked version secret error = %v, want revoked", err)
 	}
 	if secret, _, err := store.Secret(leaseV1.ID); err != nil || string(secret) != credSecretA {
 		t.Fatalf("revoking v2 disturbed v1: %q, %v", secret, err)
@@ -502,6 +502,91 @@ func TestReconcileAndSweepExpireLeases(t *testing.T) {
 	}
 }
 
+func TestReconcilePersistsPerInstanceAndReturnsExpiredLeasesOnFailure(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	a := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 3)
+	b := stageAndBind(t, store, credInstanceB, credProfile, credSecretB, 4)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceB, Version: b.Version, Owner: "turn-b", TTL: time.Second})
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	clock.Advance(2 * time.Second)
+
+	// A non-empty directory at state.json makes the atomic manifest rename fail
+	// for B, after A has already committed its independent reconciliation.
+	manifest := filepath.Join(store.instanceDir(credInstanceB), "state.json")
+	if err := os.Remove(manifest); err != nil {
+		t.Fatalf("remove B manifest: %v", err)
+	}
+	if err := os.Mkdir(manifest, 0o700); err != nil {
+		t.Fatalf("replace B manifest with directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(manifest, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("make B manifest directory non-empty: %v", err)
+	}
+
+	res, err := store.Reconcile(ReconcileRequest{References: []CredentialReference{{InstanceID: credInstanceB, Version: b.Version, GraphRevision: 4, ProfileID: credProfile}}})
+	if err == nil {
+		t.Fatal("Reconcile succeeded despite B manifest failure")
+	}
+	if len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].ID != lease.ID {
+		t.Fatalf("expired leases = %+v, want lease %s despite unrelated save failure", res.ExpiredLeases, lease.ID)
+	}
+	statusA, err := store.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status A: %v", err)
+	}
+	if len(statusA.Versions) != 0 {
+		t.Fatalf("A versions after committed reconciliation = %+v, want none", statusA.Versions)
+	}
+	statusB, err := store.Status(credInstanceB)
+	if err != nil {
+		t.Fatalf("status B: %v", err)
+	}
+	if len(statusB.Versions) != 1 || statusB.Versions[0].Leases != 1 {
+		t.Fatalf("B memory after failed save = %+v, want unchanged lease-bearing state", statusB.Versions)
+	}
+	if len(res.Removed) != 1 || res.Removed[0].InstanceID != credInstanceA || res.Removed[0].Version != a.Version {
+		t.Fatalf("removed entries = %+v, want only committed A removal", res.Removed)
+	}
+}
+
+func TestRevokeReturnsCancellationLeasesWhenSecretEraseFails(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 3)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-a", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	secret := store.secretPath(store.instanceDir(credInstanceA), bound.Version)
+	if err := os.Remove(secret); err != nil {
+		t.Fatalf("remove secret before fault injection: %v", err)
+	}
+	if err := os.Mkdir(secret, 0o700); err != nil {
+		t.Fatalf("replace secret with directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(secret, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("make secret directory non-empty: %v", err)
+	}
+
+	res, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA, Version: bound.Version})
+	if err == nil {
+		t.Fatal("Revoke succeeded despite secret erase failure")
+	}
+	if len(res.CancelledLeases) != 1 || res.CancelledLeases[0].ID != lease.ID {
+		t.Fatalf("cancelled leases = %+v, want lease %s to still be cancelled", res.CancelledLeases, lease.ID)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status.BoundVersion != 0 || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked {
+		t.Fatalf("revoked status = %+v, want revoked and unbound", status)
+	}
+}
+
 func TestRevokeAllVersionsAndTombstone(t *testing.T) {
 	clock := newFakeClock()
 	store := newCredentialStore(t, "", 1, clock)
@@ -632,7 +717,7 @@ func TestRecoveredStageRequiresDurableReferenceAndStageIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := newCredentialStore(t, dir, 2, clock)
-	clock.Advance(2 * defaultStagedTTL)
+	clock.Advance(time.Minute)
 	second.Sweep()
 	bind := BindRequest{InstanceID: credInstanceA, Version: stage.Version, StageID: stage.StageID, GraphRevision: 1}
 	if _, err := second.Bind(bind); err == nil {
@@ -656,5 +741,91 @@ func TestRecoveredStageRequiresDurableReferenceAndStageIdentity(t *testing.T) {
 	next, err := third.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: credSecretB})
 	if err != nil || next.Version <= stage.Version {
 		t.Fatalf("reused version: %+v %v", next, err)
+	}
+}
+
+func TestRecoveredStageWaitsForAuthoritativeReconcile(t *testing.T) {
+	clock := newFakeClock()
+	dir := t.TempDir()
+	first := newCredentialStore(t, dir, 1, clock)
+	stage, err := first.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, GraphRevision: 1, Secret: credSecretA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := newCredentialStore(t, dir, 2, clock)
+	clock.Advance(defaultStagedTTL + time.Second)
+	second.Sweep()
+	status, err := second.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].StageID != stage.StageID {
+		t.Fatalf("recovered stage was removed before graph reconciliation: %+v, %v", status, err)
+	}
+	ref := CredentialReference{InstanceID: credInstanceA, Version: stage.Version, GraphRevision: 1, ProfileID: credProfile}
+	if _, err := second.Reconcile(ReconcileRequest{References: []CredentialReference{ref}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Bind(BindRequest{InstanceID: credInstanceA, Version: stage.Version, StageID: stage.StageID, GraphRevision: 1}); err != nil {
+		t.Fatalf("committed recovered stage could not bind: %v", err)
+	}
+}
+
+func TestRevokeRetryRetainsLeaseUntilRelease(t *testing.T) {
+	store := newCredentialStore(t, t.TempDir(), 1, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn", TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := RevokeRequest{InstanceID: credInstanceA, Version: bound.Version}
+	first, err := store.Revoke(req)
+	if err != nil || len(first.CancelledLeases) != 1 || first.CancelledLeases[0].ID != lease.ID {
+		t.Fatalf("first revoke lost lease: %+v, %v", first, err)
+	}
+	second, err := store.Revoke(req)
+	if err != nil || len(second.CancelledLeases) != 1 || second.CancelledLeases[0].ID != lease.ID {
+		t.Fatalf("revoke retry lost live lease: %+v, %v", second, err)
+	}
+	store.ReleaseLease(lease.ID)
+	third, err := store.Revoke(req)
+	if err != nil || len(third.CancelledLeases) != 0 {
+		t.Fatalf("released lease was returned again: %+v, %v", third, err)
+	}
+}
+
+func TestReconcileRetriesFailedSecretDeletion(t *testing.T) {
+	store := newCredentialStore(t, t.TempDir(), 1, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	secretPath := store.secretPath(store.instanceDir(credInstanceA), bound.Version)
+	if err := os.Remove(secretPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secretPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(secretPath, "keep")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Reconcile(ReconcileRequest{}); err == nil {
+		t.Fatal("reconcile acknowledged failed secret unlink")
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked {
+		t.Fatalf("failed cleanup did not retain revoked tombstone: %+v, %v", status, err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(secretPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Reconcile(ReconcileRequest{}); err != nil {
+		t.Fatalf("reconcile retry: %v", err)
+	}
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("successful cleanup did not remove tombstone: %+v, %v", status, err)
 	}
 }
