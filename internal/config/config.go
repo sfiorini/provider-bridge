@@ -460,6 +460,12 @@ func (cfg Config) validateWrapperNamespace() error {
 				if name == "" {
 					continue
 				}
+				if def.Managed {
+					provider, model := modelref.Parse(key + "/" + name)
+					if provider != key || model != name {
+						return fmt.Errorf("providers.%s: model name %q cannot round-trip as a direct reference", key, name)
+					}
+				}
 				if prev, ok := names[name]; ok && def.Managed && prev != offer.Model {
 					return fmt.Errorf("providers.%s: ambiguous model name %q", key, name)
 				}

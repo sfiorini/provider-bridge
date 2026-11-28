@@ -144,16 +144,17 @@ type SettingRow struct {
 
 // ChangeRow represents a row in the config_store_changes table.
 type ChangeRow struct {
-	ID        int64
-	BatchID   string
-	Action    string // "create", "update", "delete"
-	Resource  string // "provider", "offer", "model", "route", "setting"
-	TargetKey string
-	Before    string // JSON-serialized "before" state (empty for create)
-	After     string // JSON-serialized "after" state (empty for delete)
-	Applied   bool
-	Error     string
-	Revision  int64
-	CreatedAt string
-	AppliedAt string
+	ID               int64
+	BatchID          string
+	Action           string // "create", "update", "delete"
+	Resource         string // "provider", "offer", "model", "route", "setting"
+	TargetKey        string
+	Before           string // JSON-serialized "before" state (empty for create)
+	After            string // JSON-serialized "after" state (empty for delete)
+	Applied          bool
+	Error            string
+	ExpectedRevision string `json:"-"` // Optional staging precondition for read-modify-write edits.
+	Revision         int64
+	CreatedAt        string
+	AppliedAt        string
 }

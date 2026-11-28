@@ -117,8 +117,8 @@ func (r *Router) handleGetProvider(w http.ResponseWriter, req *http.Request) {
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// PUT /providers/{key}
-func (r *Router) handlePutProvider(w http.ResponseWriter, req *http.Request) {
+// PUT and PATCH /providers/{key}
+func (r *Router) handleUpsertProvider(w http.ResponseWriter, req *http.Request) {
 	key := req.PathValue("key")
 	if key == "" {
 		respondError(w, http.StatusBadRequest, "invalid_key", "invalid provider key")
@@ -126,81 +126,30 @@ func (r *Router) handlePutProvider(w http.ResponseWriter, req *http.Request) {
 	}
 
 	var body struct {
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Version   string `json:"version"`
-		Protocol  string `json:"protocol"`
-		UserAgent string `json:"user_agent"`
+		BaseURL   string  `json:"base_url"`
+		APIKey    *string `json:"api_key"`
+		Version   string  `json:"version"`
+		Protocol  string  `json:"protocol"`
+		UserAgent string  `json:"user_agent"`
 	}
 
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
 		return
 	}
-	if body.BaseURL == "" {
-		respondError(w, http.StatusBadRequest, "validation_error", "base_url must not be empty")
-		return
-	}
-	if body.APIKey == "" {
-		respondError(w, http.StatusBadRequest, "validation_error", "api_key must not be empty")
-		return
-	}
-	if body.Protocol == "" {
-		body.Protocol = "anthropic"
-	}
 
-	afterJSON, _ := json.Marshal(map[string]any{
-		"base_url":   body.BaseURL,
-		"api_key":    body.APIKey,
-		"version":    body.Version,
-		"protocol":   body.Protocol,
-		"user_agent": body.UserAgent,
-	})
-
-	chID, err := r.store.StageChange(store.ChangeRow{
-		Action:    "create",
-		Resource:  "provider",
-		TargetKey: key,
-		After:     string(afterJSON),
-	})
+	cfg, revision, err := r.persistedStageBase()
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
+		respondStageError(w, err)
 		return
 	}
+	def, exists := cfg.ProviderDefs[key]
 
-	respondJSON(w, http.StatusAccepted, map[string]any{
-		"change_id": chID,
-		"status":    "pending",
-		"message":   "changes staged; call POST /changes/apply to apply",
-	})
-}
-
-// PATCH /providers/{key}
-func (r *Router) handlePatchProvider(w http.ResponseWriter, req *http.Request) {
-	key := req.PathValue("key")
-	if key == "" {
-		respondError(w, http.StatusBadRequest, "invalid_key", "invalid provider key")
-		return
+	apiKey := ""
+	if body.APIKey != nil {
+		apiKey = *body.APIKey
 	}
-
-	var body struct {
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Version   string `json:"version"`
-		Protocol  string `json:"protocol"`
-		UserAgent string `json:"user_agent"`
-	}
-
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body")
-		return
-	}
-
-	cfg := r.runtime.Current()
-	def, exists := cfg.Config.ProviderDefs[key]
-
-	apiKey := body.APIKey
-	if apiKey == "******" && exists {
+	if (body.APIKey == nil || apiKey == "******") && exists {
 		apiKey = def.APIKey
 	}
 
@@ -227,6 +176,23 @@ func (r *Router) handlePatchProvider(w http.ResponseWriter, req *http.Request) {
 	action := "update"
 	if !exists {
 		action = "create"
+		if apiKey == "******" {
+			respondError(w, http.StatusBadRequest, "validation_error", "a masked api_key cannot create a provider")
+			return
+		}
+		if req.Method == http.MethodPut {
+			if baseURL == "" {
+				respondError(w, http.StatusBadRequest, "validation_error", "base_url must not be empty")
+				return
+			}
+			if apiKey == "" {
+				respondError(w, http.StatusBadRequest, "validation_error", "api_key must not be empty")
+				return
+			}
+			if protocol == "" {
+				protocol = "anthropic"
+			}
+		}
 	}
 
 	afterJSON, _ := json.Marshal(map[string]any{
@@ -237,14 +203,14 @@ func (r *Router) handlePatchProvider(w http.ResponseWriter, req *http.Request) {
 		"user_agent": userAgent,
 	})
 
-	chID, err := r.store.StageChange(store.ChangeRow{
+	chID, err := r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
 		Action:    action,
 		Resource:  "provider",
 		TargetKey: key,
 		After:     string(afterJSON),
 	})
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
+		respondStageError(w, err)
 		return
 	}
 

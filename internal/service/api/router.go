@@ -74,8 +74,8 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	// Provider endpoints
 	mux.HandleFunc("GET /providers", r.handleListProviders)
 	mux.HandleFunc("GET /providers/{key}", r.handleGetProvider)
-	mux.HandleFunc("PUT /providers/{key}", r.handlePutProvider)
-	mux.HandleFunc("PATCH /providers/{key}", r.handlePatchProvider)
+	mux.HandleFunc("PUT /providers/{key}", r.handleUpsertProvider)
+	mux.HandleFunc("PATCH /providers/{key}", r.handleUpsertProvider)
 	mux.HandleFunc("DELETE /providers/{key}", r.handleDeleteProvider)
 	mux.HandleFunc("POST /providers/{key}/test", r.handleTestProvider)
 

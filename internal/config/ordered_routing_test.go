@@ -378,3 +378,27 @@ routes:
 		t.Fatalf("available pair = %s/%s, want agent-a/fast", route.Provider, route.Model)
 	}
 }
+
+func TestManagedOfferPublishedReferenceRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model string
+		valid           bool
+	}{
+		{"agent-a", "foo(other)", false},
+		{"agent/a", "foo", false},
+		{"agent-a", "nested/foo", true},
+		{"agent-a", "foo(v2)/text", true},
+	} {
+		t.Run(tc.provider+"/"+tc.model, func(t *testing.T) {
+			seed := strings.NewReplacer("agent-a", tc.provider, "fast", tc.model).Replace(strings.ReplaceAll(orderedRoutingLegacyYAML, "  legacy-shorthand: agent-a/fast", ""))
+			if _, err := config.LoadFromYAML([]byte(seed)); err != nil {
+				t.Fatalf("legacy: %v", err)
+			}
+			seed = strings.Replace(seed, "    offers:", "    managed: true\n    offers:", 1)
+			_, err := config.LoadFromYAML([]byte(seed))
+			if (err == nil) != tc.valid {
+				t.Fatalf("managed validation = %v, want valid=%t", err, tc.valid)
+			}
+		})
+	}
+}

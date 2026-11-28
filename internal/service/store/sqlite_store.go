@@ -939,10 +939,17 @@ func (s *SQLiteConfigStore) StageChanges(ctx context.Context, changes []ChangeRo
 			ts := nowStr()
 			result, err := tx.ExecContext(ctx,
 				"INSERT INTO "+changesTable+" (batch_id, action, resource, target_key, before, after, applied, error, revision, created_at)"+
-					" VALUES (?, ?, ?, ?, ?, ?, 0, '', COALESCE((SELECT value FROM "+s.table("settings")+" WHERE key = ?),0), ?)",
-				ch.BatchID, ch.Action, ch.Resource, ch.TargetKey, ch.Before, ch.After, graphRevisionSettingKey, ts)
+					" SELECT ?, ?, ?, ?, ?, ?, 0, '', rev, ? FROM (SELECT COALESCE((SELECT value FROM "+s.table("settings")+" WHERE key = ?),0) AS rev) WHERE ? = '' OR CAST(rev AS TEXT) = ?",
+				ch.BatchID, ch.Action, ch.Resource, ch.TargetKey, ch.Before, ch.After, ts, graphRevisionSettingKey, ch.ExpectedRevision, ch.ExpectedRevision)
 			if err != nil {
 				return fmt.Errorf("stage change: %w", err)
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return ErrRevisionConflict
 			}
 			id, err := result.LastInsertId()
 			if err != nil {

@@ -93,14 +93,18 @@ func (r *Router) handlePutWebSearch(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// If masked, keep existing values.
-	cfg := r.runtime.Current()
+	cfg, revision, err := r.persistedStageBase()
+	if err != nil {
+		respondStageError(w, err)
+		return
+	}
 	tavilyKey := body.TavilyAPIKey
 	if tavilyKey == "******" {
-		tavilyKey = cfg.Config.TavilyAPIKey
+		tavilyKey = cfg.TavilyAPIKey
 	}
 	firecrawlKey := body.FirecrawlAPIKey
 	if firecrawlKey == "******" {
-		firecrawlKey = cfg.Config.FirecrawlAPIKey
+		firecrawlKey = cfg.FirecrawlAPIKey
 	}
 
 	wsJSON, _ := json.Marshal(map[string]any{
@@ -111,14 +115,14 @@ func (r *Router) handlePutWebSearch(w http.ResponseWriter, req *http.Request) {
 		"search_max_rounds": body.SearchMaxRounds,
 	})
 
-	chID, err := r.store.StageChange(store.ChangeRow{
+	chID, err := r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
 		Action:    "update",
 		Resource:  "setting",
 		TargetKey: "web_search",
 		After:     string(wsJSON),
 	})
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
+		respondStageError(w, err)
 		return
 	}
 
@@ -445,4 +449,23 @@ func (r *Router) handlePostChangesDiscard(w http.ResponseWriter, req *http.Reque
 		"status":  "success",
 		"message": "changes discarded",
 	})
+}
+
+// persistedStageBase reads the revision first so a commit during or after
+// LoadAll invalidates the derived change at insertion.
+func (r *Router) persistedStageBase() (*config.Config, string, error) {
+	revision, err := r.store.CurrentRevision()
+	if err != nil {
+		return nil, "", err
+	}
+	cfg, err := r.store.LoadAll()
+	return cfg, revision, err
+}
+
+func respondStageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrRevisionConflict) {
+		respondError(w, http.StatusConflict, "revision_conflict", err.Error())
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
 }

@@ -8,6 +8,7 @@ import (
 	dbsqlite "providerbridge/internal/extension/db/sqlite"
 	"providerbridge/internal/extension/plugin"
 	"providerbridge/internal/service/configgraph"
+	"providerbridge/internal/service/store"
 )
 
 func TestGetConfigGraphReturnsCurrentResources(t *testing.T) {
@@ -214,4 +215,133 @@ func assertGraphResource(t *testing.T, graph configgraph.Graph, kind configgraph
 	}
 	t.Fatalf("missing graph resource %s/%s", kind, id)
 	return configgraph.Resource{}
+}
+
+func rotateRestartPendingProvider(t *testing.T, f *testFixture) {
+	t.Helper()
+	resp := f.request("PATCH", "/config/graph", configgraph.PatchRequest{
+		BaseRevision: currentGraphRevision(t, f),
+		Changes: []configgraph.PatchOp{
+			{Kind: configgraph.ResourceServer, ID: "main", Field: "addr", Value: "127.0.0.1:38441"},
+			{Kind: configgraph.ResourceProvider, ID: "anthropic", Field: "base_url", Value: "https://rotated.test"},
+			{Kind: configgraph.ResourceProvider, ID: "anthropic", Field: "api_key", Value: "rotated-key"},
+		},
+	})
+	var patch configgraph.PatchResponse
+	f.decode(resp, &patch)
+	if patch.Result != configgraph.ResultRestartRequired {
+		t.Fatalf("restart-pending patch: %s", resp.Body.String())
+	}
+}
+
+func TestLegacyProviderPutAfterRestartPendingEdit(t *testing.T) {
+	f := newFixture(t)
+	rotateRestartPendingProvider(t, f)
+	resp := f.request("PUT", "/providers/anthropic", map[string]string{"api_key": "******", "user_agent": "new-agent"})
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("stage: %s", resp.Body.String())
+	}
+	resp = f.request("POST", "/changes/apply", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("apply: %s", resp.Body.String())
+	}
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.ProviderDefs["anthropic"]
+	if p.BaseURL != "https://rotated.test" || p.APIKey != "rotated-key" || p.UserAgent != "new-agent" {
+		t.Fatal("partial provider edit lost persisted fields")
+	}
+}
+
+type pausedStageStore struct {
+	store.ConfigStore
+	ready  chan struct{}
+	resume chan struct{}
+}
+
+func (s *pausedStageStore) StageChange(ch store.ChangeRow) (int64, error) {
+	close(s.ready)
+	<-s.resume
+	return s.ConfigStore.StageChange(ch)
+}
+
+func TestLegacyPartialEditConflictsWithConcurrentCommit(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{"PUT", "/providers/anthropic"},
+		{"PATCH", "/providers/anthropic"},
+		{"PATCH", "/providers/anthropic/offers/claude-sonnet"},
+		{"PUT", "/web-search"},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			f := newFixture(t)
+			s := &pausedStageStore{f.store, make(chan struct{}), make(chan struct{})}
+			defer close(s.resume)
+			legacy := *f
+			legacy.handler = NewRouter(s, f.rt, nil, nil, &testServer{rt: f.rt})
+			status := make(chan int, 1)
+			go func() {
+				status <- legacy.request(tc.method, tc.path, map[string]string{"api_key": "******"}).Code
+			}()
+			select {
+			case <-s.ready:
+			case code := <-status:
+				t.Fatalf("request returned before staging: %d", code)
+			}
+			rotateRestartPendingProvider(t, f)
+			s.resume <- struct{}{}
+			if code := <-status; code != http.StatusConflict {
+				t.Fatalf("stage status = %d", code)
+			}
+			pending, err := f.store.ListPendingChanges()
+			if err != nil || len(pending) != 0 {
+				t.Fatalf("pending count = %d, error = %v", len(pending), err)
+			}
+		})
+	}
+}
+
+func TestLegacyOfferAndSearchPreserveRestartPendingFields(t *testing.T) {
+	f := newFixture(t)
+	resp := f.request("PATCH", "/config/graph", configgraph.PatchRequest{
+		BaseRevision: currentGraphRevision(t, f),
+		Changes: []configgraph.PatchOp{
+			{Kind: configgraph.ResourceServer, ID: "main", Field: "addr", Value: "127.0.0.1:38441"},
+			{Kind: configgraph.ResourceProviderOffer, ID: "anthropic/claude-sonnet", Field: "priority", Value: 42},
+			{Kind: configgraph.ResourceWebSearch, ID: "main", Field: "tavily_api_key", Value: "rotated-search-key"},
+		},
+	})
+	var patch configgraph.PatchResponse
+	f.decode(resp, &patch)
+	if patch.Result != configgraph.ResultRestartRequired {
+		t.Fatalf("patch: %s", resp.Body.String())
+	}
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"PATCH", "/providers/anthropic/offers/claude-sonnet", map[string]any{"input_price": 3}},
+		{"PUT", "/web-search", map[string]any{"tavily_api_key": "******"}},
+	} {
+		resp = f.request(tc.method, tc.path, tc.body)
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("stage: %s", resp.Body.String())
+		}
+	}
+	resp = f.request("POST", "/changes/apply", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("apply: %s", resp.Body.String())
+	}
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := findOffer(*cfg, "anthropic", "claude-sonnet")
+	if offer == nil || offer.Priority != 42 || offer.Pricing.InputPrice != 3 {
+		t.Fatalf("offer lost persisted fields: %+v", offer)
+	}
+	if cfg.TavilyAPIKey != "rotated-search-key" {
+		t.Fatal("search lost persisted secret")
+	}
 }

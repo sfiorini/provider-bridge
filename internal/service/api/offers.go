@@ -92,8 +92,12 @@ func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Read the current offer to fill in omitted fields.
-	cfg := r.runtime.Current()
-	currentOffer := findOffer(cfg.Config, providerKey, modelSlug)
+	cfg, revision, err := r.persistedStageBase()
+	if err != nil {
+		respondStageError(w, err)
+		return
+	}
+	currentOffer := findOffer(*cfg, providerKey, modelSlug)
 
 	after := map[string]any{
 		"provider_key": providerKey,
@@ -155,14 +159,14 @@ func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
 		action = "create"
 	}
 
-	chID, err := r.store.StageChange(store.ChangeRow{
+	chID, err := r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
 		Action:    action,
 		Resource:  "offer",
 		TargetKey: providerKey + "/" + modelSlug,
 		After:     string(afterJSON),
 	})
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
+		respondStageError(w, err)
 		return
 	}
 

@@ -198,7 +198,7 @@ extension init.
 ### Restoring the committed YAML mirror
 
 The example Compose service reads the read-only seed at `/config/config.yml`.
-After a configuration commit it writes `/app/data/config-mirror.yml` on the
+The pinned 0.2.5 release predates the separate mirror flag. When building this source or upgrading to a release with mirror support, add the two command arguments `-config-mirror` and `/app/data/config-mirror.yml` to the Compose service. Keep both volume mounts. After a configuration commit the upgraded service writes `/app/data/config-mirror.yml` on the
 writable data mount. Protect this file as a secret. To restore it, stop the
 service, preserve the entire existing data directory and copy the verified
 mirror over the host seed. Start with an empty writable data directory owned
