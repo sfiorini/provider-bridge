@@ -212,13 +212,13 @@ func TestCatalogOrderedRoutingAddsWrappersExactlyOnce(t *testing.T) {
 		ids[entry["id"].(string)]++
 	}
 	// Disabled and non-allowlisted offers are not catalog identity.
-	if _, ok := ids["anthropic/claude-opus-4"]; ok {
+	if _, ok := ids["anthropic/opus"]; ok {
 		t.Fatal("disabled offer listed in data[]")
 	}
-	if _, ok := ids["anthropic/claude-haiku-3-5"]; ok {
+	if _, ok := ids["anthropic/haiku"]; ok {
 		t.Fatal("non-allowlisted offer listed for a managed provider")
 	}
-	if _, ok := ids["anthropic/claude-sonnet-4"]; !ok {
+	if _, ok := ids["anthropic/sonnet"]; !ok {
 		t.Fatal("allowlisted offer missing from data[]")
 	}
 	if ids["coding"] != 1 {

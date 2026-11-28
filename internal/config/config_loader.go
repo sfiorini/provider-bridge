@@ -197,6 +197,19 @@ type ProviderDefFileConfig struct {
 	AllowedOffers []string `yaml:"allowed_offers,omitempty" json:"allowed_offers,omitempty"`
 }
 
+// MarshalYAML preserves an explicitly empty allowlist in backup mirrors.
+func (p ProviderDefFileConfig) MarshalYAML() (any, error) {
+	type plain ProviderDefFileConfig
+	var node yaml.Node
+	if err := node.Encode(plain(p)); err != nil {
+		return nil, err
+	}
+	if p.AllowedOffers != nil && len(p.AllowedOffers) == 0 {
+		node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "allowed_offers"}, &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Style: yaml.FlowStyle})
+	}
+	return &node, nil
+}
+
 // RouteFileConfig is the file form of a route. Members (present) selects
 // ordered wrapper resolution; otherwise the legacy single-target fields apply.
 type RouteFileConfig struct {
@@ -972,7 +985,8 @@ func buildWrapperRoute(alias string, routeCfg RouteFileConfig, rawRoutes map[str
 	if routeCfg.Description != "" {
 		entry.Description = strings.TrimSpace(routeCfg.Description)
 	}
-	if routeCfg.ContextWindow > 0 {
+	entry.wrapperContextLimit = routeCfg.ContextWindow
+	if routeCfg.ContextWindow > 0 && routeCfg.ContextWindow < entry.ContextWindow {
 		entry.ContextWindow = routeCfg.ContextWindow
 	}
 	if hasWebSearchFileConfig(routeCfg.WebSearch) {
@@ -997,7 +1011,6 @@ func buildWrapperRoute(alias string, routeCfg RouteFileConfig, rawRoutes map[str
 func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDefs map[string]ProviderDef, models map[string]ModelDef) {
 	var (
 		advertised    bool
-		priced        bool
 		contextWindow int
 		maxOutput     int
 		modalities    []string
@@ -1006,6 +1019,9 @@ func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDe
 	)
 	for _, member := range members {
 		def := providerDefs[member.Provider]
+		if def.OfferAvailability(member.Model) != OfferAvailable {
+			continue
+		}
 		offer, _ := def.Offer(member.Model)
 		meta := ModelDef{}
 		if modelDef, ok := models[member.Model]; ok {
@@ -1016,9 +1032,7 @@ func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDe
 		}
 
 		if !advertised {
-			// The first member supplies the legacy single-target pair and the
-			// descriptive metadata, whatever its availability: it is the pair
-			// an unqualified read of this route will see.
+			// Use the first eligible member for descriptive metadata and price.
 			entry.Provider = member.Provider
 			entry.Model = offer.UpstreamName
 			if entry.Model == "" {
@@ -1040,31 +1054,13 @@ func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDe
 			modalities = append([]string(nil), meta.InputModalities...)
 			supportReason, supportSumm = meta.SupportsReasoning, meta.SupportsReasoningSummaries
 			advertised = true
-			if !priced && def.OfferAvailability(member.Model) == OfferAvailable {
-				entry.InputPrice = offer.Pricing.InputPrice
-				entry.OutputPrice = offer.Pricing.OutputPrice
-				entry.CacheWritePrice = offer.Pricing.CacheWritePrice
-				entry.CacheReadPrice = offer.Pricing.CacheReadPrice
-				priced = true
-			}
-			continue
-		}
-
-		if def.OfferAvailability(member.Model) != OfferAvailable {
-			// A disabled or disallowed member never narrows the advertised
-			// capabilities: it is skipped at resolution, not promised.
-			continue
-		}
-		if !priced {
-			// The advertised price belongs to the first member that can
-			// actually serve, so the catalog never shows a disabled offer's
-			// pricing as this wrapper's price.
 			entry.InputPrice = offer.Pricing.InputPrice
 			entry.OutputPrice = offer.Pricing.OutputPrice
 			entry.CacheWritePrice = offer.Pricing.CacheWritePrice
 			entry.CacheReadPrice = offer.Pricing.CacheReadPrice
-			priced = true
+			continue
 		}
+
 		if meta.ContextWindow > 0 && (contextWindow == 0 || meta.ContextWindow < contextWindow) {
 			contextWindow = meta.ContextWindow
 		}
@@ -1072,6 +1068,7 @@ func applyWrapperMembership(entry *RouteEntry, members []RouteMember, providerDe
 			maxOutput = meta.MaxOutputTokens
 		}
 		modalities = intersectStrings(modalities, meta.InputModalities)
+		entry.SupportsImageDetailOriginal = entry.SupportsImageDetailOriginal && meta.SupportsImageDetailOriginal
 		supportReason = supportReason && meta.SupportsReasoning
 		supportSumm = supportSumm && meta.SupportsReasoningSummaries
 	}

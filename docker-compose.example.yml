@@ -12,6 +12,8 @@ services:
     command:
       - -config
       - /config/config.yml
+      - -config-mirror
+      - /app/data/config-mirror.yml
       - -addr
       - 0.0.0.0:38440
     ports:

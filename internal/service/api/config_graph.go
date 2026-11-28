@@ -22,11 +22,14 @@ type deleteConfigResourceRequest struct {
 }
 
 func (r *Router) configGraphService() *configgraph.Service {
-	svc := configgraph.NewService(r.store, r.runtime, slog.Default())
-	if r.registry != nil {
-		svc.WithExtensionSpecs(r.registry.ConfigSpecs())
-	}
-	return svc
+	r.graphOnce.Do(func() {
+		svc := configgraph.NewService(r.store, r.runtime, slog.Default())
+		if r.registry != nil {
+			svc.WithExtensionSpecs(r.registry.ConfigSpecs())
+		}
+		r.graph = svc
+	})
+	return r.graph
 }
 
 func (r *Router) handleGetConfigGraph(w http.ResponseWriter, req *http.Request) {

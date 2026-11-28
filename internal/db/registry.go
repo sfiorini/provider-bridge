@@ -92,6 +92,10 @@ func (r *Registry) Init(ctx context.Context, activeProviderName string) error {
 	// Validate and initialize each consumer.
 	for _, c := range r.consumers {
 		if err := r.initConsumer(ctx, c); err != nil {
+			if critical, ok := c.(interface{ RequiredWithPersistence() bool }); ok && critical.RequiredWithPersistence() {
+				active.Close()
+				return err
+			}
 			// Per-consumer failure: disable this consumer, continue with others.
 			r.logError("failed to initialize persistence consumer", "consumer", c.Name(), "error", err)
 			c.DisablePersistence(err)
@@ -148,24 +152,27 @@ func (r *Registry) initConsumer(ctx context.Context, c Consumer) error {
 		return fmt.Errorf("validate consumer %q tables: %w", c.Name(), err)
 	}
 
-	for _, t := range c.Tables() {
-		realTable := c.Name() + "_" + t.Name
-		ddl, err := RenderDDL(t.Schema, realTable, "")
-		if err != nil {
-			return fmt.Errorf("consumer %q table %q: %w", c.Name(), t.Name, err)
-		}
-		if _, err := r.active.DB().ExecContext(ctx, ddl); err != nil {
-			return fmt.Errorf("create table %q for consumer %q: %w", realTable, c.Name(), err)
-		}
-
-		for _, idx := range t.Indexes {
-			realIndex := fmt.Sprintf("idx_%s_%s_%s", c.Name(), t.Name, idx.Name)
-			ddl, err := RenderDDL(idx.SQL, realTable, realIndex)
+	// A versioned consumer creates its tables in its migration transaction.
+	if _, managed := c.(interface{ ManagesSchema() }); !managed {
+		for _, t := range c.Tables() {
+			realTable := c.Name() + "_" + t.Name
+			ddl, err := RenderDDL(t.Schema, realTable, "")
 			if err != nil {
-				return fmt.Errorf("consumer %q index %q: %w", c.Name(), idx.Name, err)
+				return fmt.Errorf("consumer %q table %q: %w", c.Name(), t.Name, err)
 			}
 			if _, err := r.active.DB().ExecContext(ctx, ddl); err != nil {
-				return fmt.Errorf("create index %q for consumer %q: %w", realIndex, c.Name(), err)
+				return fmt.Errorf("create table %q for consumer %q: %w", realTable, c.Name(), err)
+			}
+
+			for _, idx := range t.Indexes {
+				realIndex := fmt.Sprintf("idx_%s_%s_%s", c.Name(), t.Name, idx.Name)
+				ddl, err := RenderDDL(idx.SQL, realTable, realIndex)
+				if err != nil {
+					return fmt.Errorf("consumer %q index %q: %w", c.Name(), idx.Name, err)
+				}
+				if _, err := r.active.DB().ExecContext(ctx, ddl); err != nil {
+					return fmt.Errorf("create index %q for consumer %q: %w", realIndex, c.Name(), err)
+				}
 			}
 		}
 	}

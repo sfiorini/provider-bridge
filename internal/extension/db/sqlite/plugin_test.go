@@ -122,3 +122,28 @@ func TestInterfaceCompliance(t *testing.T) {
 	var _ plugin.ConfigSpecProvider = p
 	var _ plugin.DBProvider = p
 }
+
+func TestConnectionPoolEnforcesForeignKeys(t *testing.T) {
+	p := dbsqlite.NewPlugin()
+	cfg := &dbsqlite.Config{Path: filepath.Join(t.TempDir(), "bridge.db"), MaxOpenConns: 2}
+	if err := p.Init(plugin.PluginContext{Config: cfg}); err != nil {
+		t.Fatal(err)
+	}
+	provider := p.DBProvider()
+	ctx := context.Background()
+	if err := provider.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	for i := 0; i < 2; i++ {
+		conn, err := provider.DB().Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var enabled int
+		if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err != nil || enabled != 1 {
+			t.Fatalf("connection %d: foreign_keys=%d err=%v", i, enabled, err)
+		}
+	}
+}

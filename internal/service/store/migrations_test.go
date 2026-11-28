@@ -1,16 +1,20 @@
 package store
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"providerbridge/internal/config"
 	"providerbridge/internal/db"
+	dbsqlite "providerbridge/internal/extension/db/sqlite"
 
 	_ "modernc.org/sqlite"
 )
@@ -918,4 +922,173 @@ func containsText(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestStagedApplyConflictAndInvalidBatch(t *testing.T) {
+	_, cs := newHarnessForCurrentSchema(t)
+	cfg := orderedRoutingConfig()
+	ctx := context.Background()
+	rev, err := cs.SaveConfig(ctx, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := func(resource, key string) {
+		t.Helper()
+		if _, err := cs.StageChange(ChangeRow{Action: "delete", Resource: resource, TargetKey: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage("offer", "agent-a/fast")
+	rev, err = cs.SaveConfigIfRevision(ctx, &cfg, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.ApplyPendingChanges(ctx, nil); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale apply: %v", err)
+	}
+	if err := cs.DiscardPendingChanges(); err != nil {
+		t.Fatal(err)
+	}
+	stage("offer", "agent-a/fast")
+	stage("offer", "hosted/balanced")
+	if err := cs.ApplyPendingChanges(ctx, nil); err == nil {
+		t.Fatal("accepted empty wrapper")
+	}
+	current, err := cs.CurrentRevision()
+	if err != nil || current != rev {
+		t.Fatalf("revision after rejection %q, %v", current, err)
+	}
+	pending, err := cs.ListPendingChanges()
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending after rejection %v, %v", pending, err)
+	}
+	loaded, err := cs.LoadAll()
+	if err != nil || len(loaded.Routes["coding"].Members) != 2 {
+		t.Fatalf("lost committed members: %v", err)
+	}
+}
+
+func TestMirrorUsesPrivateUniqueTempAndRejectsOlderPublication(t *testing.T) {
+	_, cs := newHarnessForCurrentSchema(t)
+	path := filepath.Join(t.TempDir(), "config-mirror.yml")
+	cs.SetMirrorPath(path)
+	if err := os.WriteFile(path, []byte("seed"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".tmp", []byte("sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := orderedRoutingConfig()
+	if _, err := cs.SaveConfig(context.Background(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cs.publishMirror(config.FileConfig{}, "1")
+	if err := cs.LastMirrorError(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0400 {
+		t.Fatalf("mirror permissions: %v %v", info, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "coding") {
+		t.Fatalf("stale mirror: %v", err)
+	}
+	raw, err = os.ReadFile(path + ".tmp")
+	if err != nil || string(raw) != "sentinel" {
+		t.Fatal("overwrote unrelated temp file")
+	}
+}
+
+func TestPreparedStagedApplyLosesRaceToGraphCAS(t *testing.T) {
+	_, cs := newHarnessForCurrentSchema(t)
+	ctx := context.Background()
+	cfg := orderedRoutingConfig()
+	rev, err := cs.SaveConfig(ctx, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.StageChange(ChangeRow{Action: "update", Resource: "provider", TargetKey: "agent-a", After: `{"base_url":"https://loser.test"}`}); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- cs.ApplyPreparedChanges(ctx, func(*config.Config) error {
+			close(ready)
+			<-release
+			return nil
+		}, func() { t.Error("published stale candidate") })
+	}()
+	<-ready
+	_, saveErr := cs.SaveConfigIfRevision(ctx, &cfg, rev)
+	close(release)
+	if saveErr != nil {
+		t.Fatal(saveErr)
+	}
+	if err := <-result; !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("staged writer: %v", err)
+	}
+}
+
+// The compressed database was seeded and cleanly closed by aa7900b using
+// legacy-routing.yml, the SQLite extension, and fixture-only credentials.
+func TestUpgradeBinaryGeneratedLegacyDatabase(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		t.Run(map[bool]string{false: "valid", true: "orphan"}[corrupt], func(t *testing.T) {
+			source, err := os.Open(filepath.Join("..", "configgraph", "testdata", "legacy-routing.db.gz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			compressed, err := gzip.NewReader(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer compressed.Close()
+			data, err := io.ReadAll(compressed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "restored.db")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			database, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			database.SetMaxOpenConns(1)
+			if corrupt {
+				if _, err = database.Exec("UPDATE config_store_offers SET provider_key='missing' WHERE provider_key='agent-a'"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err = database.Exec("PRAGMA foreign_keys=ON"); err != nil {
+				t.Fatal(err)
+			}
+			consumer := NewConfigStoreConsumer(nil)
+			consumer.SetExtensionSpecs(dbsqlite.ConfigSpecs())
+			ts := &testStore{db: database, tables: map[string]string{}}
+			for _, spec := range consumer.Tables() {
+				ts.tables[spec.Name] = "config_store_" + spec.Name
+			}
+			err = consumer.BindStore(ts)
+			if corrupt {
+				if err == nil || schemaVersion(t, ts) != 0 || columnNames(t, ts, "config_store_routes")["kind"] {
+					t.Fatalf("invalid migration was not rolled back: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := consumer.Store().LoadAll()
+			if err != nil || cfg.Routes["legacy-single"].Model != "fast-upstream" {
+				t.Fatalf("upgraded legacy route: %v", err)
+			}
+		})
+	}
 }

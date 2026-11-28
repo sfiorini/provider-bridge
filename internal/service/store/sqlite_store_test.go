@@ -751,42 +751,18 @@ func TestSQLiteStoreApplyValidationFail(t *testing.T) {
 	if err == nil {
 		t.Fatal("ApplyPendingChanges() should return error when applier fails")
 	}
-	t.Logf("Expected apply error: %v", err)
-	if !strings.Contains(err.Error(), "DB is consistent") {
-		t.Fatalf("error should indicate DB is consistent, got: %v", err)
-	}
-
-	// DB changes ARE applied (transaction committed before applier ran).
 	cfg2, err := cs.LoadAll()
 	if err != nil {
-		t.Fatalf("LoadAll() after failed apply error = %v", err)
+		t.Fatal(err)
 	}
-	if cfg2.ProviderDefs["anthropic"].BaseURL != "https://updated.example.com" {
-		t.Fatalf("expected updated base_url %q after committed transaction, got %q", "https://updated.example.com", cfg2.ProviderDefs["anthropic"].BaseURL)
+	if cfg2.ProviderDefs["anthropic"].BaseURL != cfg.ProviderDefs["anthropic"].BaseURL {
+		t.Fatal("rejected change modified committed provider")
 	}
-
-	// The change should be marked as applied (happened inside the transaction).
 	pending, err := cs.ListPendingChanges()
-	if err != nil {
-		t.Fatalf("ListPendingChanges() error = %v", err)
+	if err != nil || len(pending) != 1 || pending[0].ID != chID {
+		t.Fatalf("rejected batch: pending=%v err=%v", pending, err)
 	}
-	if len(pending) != 0 {
-		t.Fatalf("expected 0 pending changes after committed transaction (changes applied), got %d", len(pending))
-	}
-
-	// Change ID and applied state: re-check by ID.
-	// The change should exist and be applied.
-	changesTable := "config_store_changes"
-	var applied int
-	var errMsg string
-	err = ts.QueryRowContext(context.Background(),
-		"SELECT applied, COALESCE(error,'') FROM "+changesTable+" WHERE id = ?", chID).Scan(&applied, &errMsg)
-	if err != nil {
-		t.Fatalf("query change #%d: %v", chID, err)
-	}
-	if applied != 1 {
-		t.Fatal("change should be marked as applied=1 after committed transaction")
-	}
+	errMsg := pending[0].Error
 	if errMsg != "" {
 		t.Fatalf("change should not have an error (applied=1); got error: %s", errMsg)
 	}

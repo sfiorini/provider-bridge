@@ -34,6 +34,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	flags := flag.NewFlagSet(defaultProgName, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 
+	mirrorPath := flags.String("config-mirror", "", "Path for the committed YAML mirror (defaults to the seed path)")
 	configPath := flags.String("config", "", "Path to config.yml")
 	addr := flags.String("addr", "", "Override server listen address")
 	mode := flags.String("mode", "", "Override mode: CaptureAnthropic, CaptureResponse, or Transform")
@@ -150,7 +151,10 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	if err := app.RunServerWithOptions(ctx, cfg, stderr, app.ServerOptions{ConfigPath: resolvedConfigPath}); err != nil {
+	if *mirrorPath == "" {
+		*mirrorPath = resolvedConfigPath
+	}
+	if err := app.RunServerWithOptions(ctx, cfg, stderr, app.ServerOptions{ConfigPath: *mirrorPath}); err != nil {
 		writeStartupError(stderr, "server run failed", resolvedConfigPath, err,
 			"Check whether the listen address is in use and that the upstream provider config is usable.")
 		return exitRuntimeErr

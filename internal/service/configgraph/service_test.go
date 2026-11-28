@@ -236,6 +236,7 @@ func TestServicePatchSavesRestartRequiredChangeWithoutReload(t *testing.T) {
 		BaseRevision: "rev-1",
 		Changes: []PatchOp{
 			{Kind: ResourceServer, ID: mainResourceID, Field: "auth_token", Value: "new-console-token"},
+			{Kind: ResourceServer, ID: mainResourceID, Field: "addr", Value: "127.0.0.1:38441"},
 		},
 	})
 
@@ -256,6 +257,14 @@ func TestServicePatchSavesRestartRequiredChangeWithoutReload(t *testing.T) {
 	}
 	if store.cfg.AuthToken != "new-console-token" {
 		t.Fatalf("stored AuthToken = %q, want new-console-token", store.cfg.AuthToken)
+	}
+	graph, err := svc.Graph(context.Background())
+	if err != nil || graph.Revision != resp.Revision {
+		t.Fatalf("committed graph read: %s %v", graph.Revision, err)
+	}
+	server := assertResource(t, graph, ResourceServer, mainResourceID)
+	if server.Value["addr"] != "127.0.0.1:38441" {
+		t.Fatal("graph returned a stale runtime address with a committed revision")
 	}
 	if rt.current.AuthToken != cfg.AuthToken {
 		t.Fatalf("runtime AuthToken = %q, want unchanged %q", rt.current.AuthToken, cfg.AuthToken)

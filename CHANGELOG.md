@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write transaction, under one writer lock. A concurrent edit that lost the race
   reports `revisionConflict` instead of overwriting the winner.
 - Config graph mutations mirror the committed revision back to the YAML config
-  file (`app.ServerOptions.ConfigPath`, wired from `-config`) using an atomic
+  file (`app.ServerOptions.ConfigPath`, configured by `-config-mirror`, defaulting to `-config`) using an atomic
   temp-write-and-rename. The mirror is only written for committed graph edits
   (never for the initial seed, so seed comments survive), and a mirror failure is
   logged while the database stays authoritative.

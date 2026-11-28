@@ -46,7 +46,8 @@ type Service struct {
 	// writeMu serializes "validate -> prepare -> commit -> publish" so two
 	// editors cannot interleave a stale snapshot with a newer revision. The
 	// store's revision CAS remains the authority across processes.
-	writeMu sync.Mutex
+	writeMu        sync.Mutex
+	restartPending bool
 }
 
 func NewService(store Store, rt Runtime, logger *slog.Logger) *Service {
@@ -67,16 +68,48 @@ func (s *Service) WithExtensionSpecs(specs []config.ExtensionConfigSpec) *Servic
 	return s
 }
 
-func (s *Service) Graph(context.Context) (Graph, error) {
-	revision, err := s.store.CurrentRevision()
-	if err != nil {
-		return Graph{}, fmt.Errorf("config graph revision: %w", err)
+func (s *Service) Graph(ctx context.Context) (Graph, error) {
+	for ctx.Err() == nil {
+		rev, err := s.store.CurrentRevision()
+		if err != nil {
+			return Graph{}, err
+		}
+		cfg, err := s.store.LoadAll()
+		if err != nil {
+			return Graph{}, err
+		}
+		after, err := s.store.CurrentRevision()
+		if err != nil {
+			return Graph{}, err
+		}
+		if after == rev {
+			return BuildGraph(*cfg, rev), nil
+		}
 	}
-	snapshot := s.runtime.Current()
-	if snapshot == nil {
-		return Graph{}, errors.New("config graph runtime snapshot is nil")
+	return Graph{}, ctx.Err()
+}
+
+func (s *Service) ApplyPending(ctx context.Context) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	st, ok := s.store.(interface {
+		ApplyPreparedChanges(context.Context, storepkg.ReloadFunc, func()) error
+	})
+	rt, prepared := s.runtime.(PreparedRuntime)
+	if !ok || !prepared {
+		return errors.New("staged changes require prepared runtime publication")
 	}
-	return BuildGraph(snapshot.Config, revision), nil
+	var snapshot *runtimepkg.ConfigSnapshot
+	prepare := func(cfg *config.Config) error {
+		var err error
+		snapshot, err = rt.Prepare(*cfg)
+		return err
+	}
+	return st.ApplyPreparedChanges(ctx, prepare, func() {
+		if !s.restartPending {
+			rt.Publish(snapshot)
+		}
+	})
 }
 
 func (s *Service) Patch(ctx context.Context, req PatchRequest) (PatchResponse, error) {
@@ -243,7 +276,8 @@ func (s *Service) acceptCandidate(ctx context.Context, fc config.FileConfig, rev
 		return PatchResponse{}, fmt.Errorf("save config graph: %w", err)
 	}
 
-	if requiresRestart(ops) {
+	if s.restartPending || requiresRestart(ops) {
+		s.restartPending = true
 		// Restart-bound changes are committed but deliberately not published:
 		// the running process keeps its current snapshot (a new address or auth
 		// token cannot take effect without a restart) and the response says so.

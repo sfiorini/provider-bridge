@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -239,37 +240,34 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 	}
 
 	// Parse the YAML via LoadFromYAML which validates and returns a full Config.
-	cfg, err := config.LoadFromYAML([]byte(body.YAML))
+	var opts config.LoadOptions
+	if r.registry != nil {
+		opts.ExtensionSpecs = r.registry.ConfigSpecs()
+	}
+	cfg, err := config.LoadFromYAMLWithOptions([]byte(body.YAML), opts)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, "parse_error", fmt.Sprintf("failed to parse YAML: %v", err))
 		return
 	}
 
 	// Create pending changes from the parsed config so that POST /changes/apply can apply them.
-	var changes []map[string]any
+	var staged []store.ChangeRow
 
 	for key, def := range cfg.ProviderDefs {
 		afterJSON, _ := json.Marshal(map[string]any{
-			"base_url":   def.BaseURL,
-			"api_key":    def.APIKey,
-			"version":    def.Version,
-			"protocol":   def.Protocol,
-			"user_agent": def.UserAgent,
+			"managed":        def.Managed,
+			"allowed_offers": def.AllowedOffers,
+			"base_url":       def.BaseURL,
+			"api_key":        def.APIKey,
+			"version":        def.Version,
+			"protocol":       def.Protocol,
+			"user_agent":     def.UserAgent,
 		})
-		chID, err := r.store.StageChange(store.ChangeRow{
+		staged = append(staged, store.ChangeRow{
 			Action:    "create",
 			Resource:  "provider",
 			TargetKey: key,
 			After:     string(afterJSON),
-		})
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage provider %q: %v", key, err))
-			return
-		}
-		changes = append(changes, map[string]any{
-			"change_id": chID,
-			"resource":  "provider",
-			"target":    key,
 		})
 
 		// Stage offers for each provider.
@@ -278,79 +276,49 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 				"provider_key":  key,
 				"model_slug":    offer.Model,
 				"upstream_name": offer.UpstreamName,
+				"enabled":       !offer.Disabled,
 				"priority":      offer.Priority,
 				"input_price":   offer.Pricing.InputPrice,
 				"output_price":  offer.Pricing.OutputPrice,
 				"cache_write":   offer.Pricing.CacheWritePrice,
 				"cache_read":    offer.Pricing.CacheReadPrice,
 			})
-			chID, err := r.store.StageChange(store.ChangeRow{
+			staged = append(staged, store.ChangeRow{
 				Action:    "create",
 				Resource:  "offer",
 				TargetKey: key + "/" + offer.Model,
 				After:     string(offerJSON),
 			})
-			if err != nil {
-				respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage offer %q: %v", key+"/"+offer.Model, err))
-				return
-			}
-			changes = append(changes, map[string]any{
-				"change_id": chID,
-				"resource":  "offer",
-				"target":    key + "/" + offer.Model,
-			})
 		}
 	}
 
-	for slug, def := range cfg.Models {
-		meta := map[string]any{
-			"display_name":      def.DisplayName,
-			"description":       def.Description,
-			"context_window":    def.ContextWindow,
-			"max_output_tokens": def.MaxOutputTokens,
-		}
-		metaJSON, _ := json.Marshal(meta)
+	fileConfig := cfg.ToFileConfig()
+	for slug, def := range fileConfig.Models {
+		metaJSON, _ := json.Marshal(def)
 		afterJSON, _ := json.Marshal(map[string]any{
 			"metadata": string(metaJSON),
 		})
-		chID, err := r.store.StageChange(store.ChangeRow{
+		staged = append(staged, store.ChangeRow{
 			Action:    "create",
 			Resource:  "model",
 			TargetKey: slug,
 			After:     string(afterJSON),
 		})
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage model %q: %v", slug, err))
-			return
-		}
-		changes = append(changes, map[string]any{
-			"change_id": chID,
-			"resource":  "model",
-			"target":    slug,
-		})
 	}
 
-	for alias, route := range cfg.Routes {
+	for alias, route := range fileConfig.Routes {
 		afterJSON, _ := json.Marshal(map[string]any{
+			"members":        route.Members,
 			"model_slug":     route.Model,
 			"provider_key":   route.Provider,
 			"display_name":   route.DisplayName,
 			"context_window": route.ContextWindow,
 		})
-		chID, err := r.store.StageChange(store.ChangeRow{
+		staged = append(staged, store.ChangeRow{
 			Action:    "create",
 			Resource:  "route",
 			TargetKey: alias,
 			After:     string(afterJSON),
-		})
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage route %q: %v", alias, err))
-			return
-		}
-		changes = append(changes, map[string]any{
-			"change_id": chID,
-			"resource":  "route",
-			"target":    alias,
 		})
 	}
 
@@ -361,20 +329,11 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 			"max_tokens":    cfg.Defaults.MaxTokens,
 			"system_prompt": cfg.Defaults.SystemPrompt,
 		})
-		chID, err := r.store.StageChange(store.ChangeRow{
+		staged = append(staged, store.ChangeRow{
 			Action:    "update",
 			Resource:  "setting",
 			TargetKey: "defaults",
 			After:     string(defaultsJSON),
-		})
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage defaults: %v", err))
-			return
-		}
-		changes = append(changes, map[string]any{
-			"change_id": chID,
-			"resource":  "setting",
-			"target":    "defaults",
 		})
 	}
 
@@ -387,23 +346,24 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 			"firecrawl_api_key": cfg.FirecrawlAPIKey,
 			"search_max_rounds": cfg.SearchMaxRounds,
 		})
-		chID, err := r.store.StageChange(store.ChangeRow{
+		staged = append(staged, store.ChangeRow{
 			Action:    "update",
 			Resource:  "setting",
 			TargetKey: "web_search",
 			After:     string(wsJSON),
 		})
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage web_search: %v", err))
-			return
-		}
-		changes = append(changes, map[string]any{
-			"change_id": chID,
-			"resource":  "setting",
-			"target":    "web_search",
-		})
 	}
 
+	ids, err := r.store.StageChanges(req.Context(), staged)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "stage_error", err.Error())
+		return
+	}
+	changes := make([]map[string]any, 0, len(ids))
+	for i, id := range ids {
+		ch := staged[i]
+		changes = append(changes, map[string]any{"change_id": id, "resource": ch.Resource, "target": ch.TargetKey})
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"changes": changes,
 		"count":   len(changes),
@@ -458,10 +418,11 @@ func (r *Router) handleListChanges(w http.ResponseWriter, req *http.Request) {
 
 // POST /changes/apply
 func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request) {
-	// Wrap runtime.Reload to convert *config.Config to config.Config.
-	err := r.store.ApplyPendingChanges(req.Context(), func(cfg *config.Config) error {
-		return r.runtime.Reload(*cfg)
-	})
+	err := r.configGraphService().ApplyPending(req.Context())
+	if errors.Is(err, store.ErrRevisionConflict) {
+		respondError(w, http.StatusConflict, "revisionConflict", err.Error())
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to apply changes: %v", err))
 		return

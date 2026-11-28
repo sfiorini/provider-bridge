@@ -177,7 +177,9 @@ func toProviderDefFileConfig(def ProviderDef) ProviderDefFileConfig {
 	if def.Managed || def.AllowedOffers != nil {
 		managed := def.Managed
 		p.Managed = &managed
-		p.AllowedOffers = append([]string{}, def.AllowedOffers...)
+		if def.AllowedOffers != nil {
+			p.AllowedOffers = append([]string{}, def.AllowedOffers...)
+		}
 	}
 
 	return p
@@ -218,6 +220,7 @@ func toRouteFileConfig(entry RouteEntry) RouteFileConfig {
 	}
 
 	if entry.Members != nil {
+		r.ContextWindow = entry.wrapperContextLimit
 		r.Members = make([]RouteMemberFileConfig, 0, len(entry.Members))
 		for _, member := range entry.Members {
 			r.Members = append(r.Members, RouteMemberFileConfig{Provider: member.Provider, Model: member.Model})

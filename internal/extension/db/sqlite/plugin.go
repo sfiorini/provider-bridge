@@ -52,6 +52,15 @@ func (p *sqliteProvider) Open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	bt := p.cfg.BusyTimeoutMS
+	if bt <= 0 {
+		bt = 5000
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	dsn += fmt.Sprintf("%s_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)", sep, bt)
 	d, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("sql open: %w", err)
@@ -63,14 +72,9 @@ func (p *sqliteProvider) Open(ctx context.Context) error {
 		maxOpen = 1
 	}
 	p.db.SetMaxOpenConns(maxOpen)
-
-	bt := p.cfg.BusyTimeoutMS
-	if bt <= 0 {
-		bt = 5000
-	}
-	if _, err := p.db.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", bt)); err != nil {
-		p.db.Close()
-		return fmt.Errorf("set busy_timeout: %w", err)
+	if err := p.db.PingContext(ctx); err != nil {
+		d.Close()
+		return fmt.Errorf("open sqlite: %w", err)
 	}
 
 	if p.cfg.WAL == nil || *p.cfg.WAL {

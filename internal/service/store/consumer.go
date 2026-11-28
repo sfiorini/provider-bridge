@@ -17,8 +17,7 @@ type ConfigStoreConsumer struct {
 	extensionSpecs      []config.ExtensionConfigSpec
 	logger              *slog.Logger
 	configStore         ConfigStore
-	// mirrorPath, when set, is the YAML seed/mirror this deployment was
-	// started with. Committed graph revisions are mirrored to it.
+	// mirrorPath is the destination for committed graph revisions.
 	mirrorPath string
 }
 
@@ -176,6 +175,10 @@ func (c *ConfigStoreConsumer) BindStore(s db.Store) error {
 	}
 	return nil
 }
+
+func (*ConfigStoreConsumer) ManagesSchema() {}
+
+func (*ConfigStoreConsumer) RequiredWithPersistence() bool { return true }
 
 // DisablePersistence is called when persistence is unavailable.
 func (c *ConfigStoreConsumer) DisablePersistence(reason error) {

@@ -373,8 +373,8 @@ routes:
 	if route.InputPrice != 1.0 {
 		t.Fatalf("advertised input price = %v, want the first available member's 1.0", route.InputPrice)
 	}
-	// The unqualified single-target pair still names the first saved member.
-	if route.Provider != "hosted" || route.Model != "balanced" {
-		t.Fatalf("legacy pair = %s/%s, want hosted/balanced (first saved member)", route.Provider, route.Model)
+	// Public metadata follows the first eligible member.
+	if route.Provider != "agent-a" || route.Model != "fast" || route.ContextWindow != 128000 {
+		t.Fatalf("available pair = %s/%s, want agent-a/fast", route.Provider, route.Model)
 	}
 }

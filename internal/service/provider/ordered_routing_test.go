@@ -162,10 +162,9 @@ func TestResolveModelDirectRefRejectsDisabledAndNonAllowlisted(t *testing.T) {
 	if len(resolved.Candidates) != 1 {
 		t.Fatalf("candidates = %v, want exactly one", resolved.Candidates)
 	}
-	// A direct reference keeps naming the upstream model literally (legacy
-	// behavior); the offer slug is reported separately for allowlist/billing.
-	if resolved.Candidates[0].ModelSlug != "fast" || resolved.Candidates[0].UpstreamModel != "fast" {
-		t.Fatalf("resolved candidate = %+v, want slug fast / upstream fast", resolved.Candidates[0])
+	// A public managed slug names its configured upstream.
+	if resolved.Candidates[0].ModelSlug != "fast" || resolved.Candidates[0].UpstreamModel != "fast-upstream" {
+		t.Fatalf("resolved candidate = %+v, want slug fast / upstream fast-upstream", resolved.Candidates[0])
 	}
 
 	// A legacy single-target alias to an allowlisted offer still works.
@@ -353,5 +352,31 @@ func TestModelIdentityHelpersFollowTheAvailableMember(t *testing.T) {
 	// rather than panicking; resolution itself already reports the failure.
 	if got := manager.ProtocolForModel("all-disabled"); got != "openai-chat" {
 		t.Fatalf("ProtocolForModel(all-disabled) = %q, want openai-chat (stored first member)", got)
+	}
+}
+
+func TestArbitraryReferencesAndEmptyManagedCatalog(t *testing.T) {
+	pm := orderedRoutingManager(t)
+	for _, name := range []string{"fast", "fast-upstream", "agent-a/fast", "fast(agent-a)"} {
+		resolved, err := pm.ResolveModel(name)
+		if err != nil || resolved.Candidates[0].UpstreamModel != "fast-upstream" {
+			t.Fatalf("managed lookup %q: %v %v", name, resolved, err)
+		}
+	}
+	pm.defaultK = "hosted"
+	for _, name := range []string{"hosted/arbitrary", "arbitrary(hosted)", "arbitrary"} {
+		upstream, _, err := pm.ClientFor(name)
+		if err != nil || upstream != "arbitrary" {
+			t.Fatalf("legacy %q: %q %v", name, upstream, err)
+		}
+	}
+	empty := pm.providers["agent-a"]
+	empty.Offers = nil
+	pm.providers["agent-a"] = empty
+	pm.defaultK = "agent-a"
+	for _, name := range []string{"agent-a/fast", "fast(agent-a)", "fast", "legacy-single"} {
+		if _, _, err := pm.ClientFor(name); err == nil {
+			t.Fatalf("empty managed provider accepted %q", name)
+		}
 	}
 }

@@ -525,6 +525,14 @@ func (s *Server) listModels() []map[string]any {
 	}
 
 	for key, def := range providerDefs {
+		if def.Managed {
+			for _, offer := range def.Offers {
+				if def.OfferAvailability(offer.Model) == config.OfferAvailable {
+					models = append(models, map[string]any{"slug": key + "/" + offer.Model, "name": valueOrOfferName(offer), "provider": key})
+				}
+			}
+			continue
+		}
 		for modelName := range def.Models {
 			// Disabled offers and offers outside a managed allowlist are not
 			// catalog identity: they are unavailable, so they are not listed.
@@ -540,6 +548,9 @@ func (s *Server) listModels() []map[string]any {
 	}
 
 	for alias, route := range routes {
+		if def, ok := providerDefs[route.Provider]; ok && !route.IsWrapper() && catalogOfferAvailability(def, route.Model) != config.OfferAvailable {
+			continue
+		}
 		displayName := route.DisplayName
 		if displayName == "" {
 			// When no explicit display_name is configured for this route,
@@ -567,20 +578,25 @@ func (s *Server) listModels() []map[string]any {
 	return models
 }
 
+func valueOrOfferName(offer config.OfferEntry) string {
+	if offer.UpstreamName != "" {
+		return offer.UpstreamName
+	}
+	return offer.Model
+}
+
 // catalogOfferAvailability classifies one provider model entry for the catalog.
 // Providers without an offer catalog, or entries that do not map to an offer,
 // keep the legacy passthrough unless the provider is managed (then only
 // verified offers may be advertised).
 func catalogOfferAvailability(def config.ProviderDef, upstreamName string) config.OfferAvailability {
-	if len(def.Offers) == 0 {
-		return config.OfferAvailable
-	}
+
 	for _, offer := range def.Offers {
 		name := offer.UpstreamName
 		if name == "" {
 			name = offer.Model
 		}
-		if name == upstreamName {
+		if name == upstreamName || def.Managed && offer.Model == upstreamName {
 			return def.OfferAvailability(offer.Model)
 		}
 	}

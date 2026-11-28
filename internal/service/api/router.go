@@ -2,6 +2,8 @@ package api
 
 import (
 	"net/http"
+	"providerbridge/internal/service/configgraph"
+	"sync"
 
 	"providerbridge/internal/extension/plugin"
 	"providerbridge/internal/service/runtime"
@@ -16,11 +18,13 @@ type ConfigStore interface {
 
 // Router holds dependencies for all API handlers.
 type Router struct {
-	store    store.ConfigStore
-	runtime  *runtime.Runtime
-	stats    *stats.SessionStats
-	registry *plugin.Registry
-	server   interface {
+	graphOnce sync.Once
+	graph     *configgraph.Service
+	store     store.ConfigStore
+	runtime   *runtime.Runtime
+	stats     *stats.SessionStats
+	registry  *plugin.Registry
+	server    interface {
 		ListSessions() []SessionInfo
 		CurrentConfig() ConfigAccessor
 	}

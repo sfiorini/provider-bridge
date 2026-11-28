@@ -1190,6 +1190,10 @@ type fakeConfigStore struct {
 	revision string
 }
 
+func (s *fakeConfigStore) StageChanges(context.Context, []store.ChangeRow) ([]int64, error) {
+	return nil, nil
+}
+
 func (s *fakeConfigStore) StageChange(store.ChangeRow) (int64, error) {
 	return 0, nil
 }

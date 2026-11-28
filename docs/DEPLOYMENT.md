@@ -194,3 +194,13 @@ extension init.
   (`/api/v1/config/graph`). See [CONFIGURATION.md](CONFIGURATION.md) for the
   graph-vs-YAML model and the Console resource mapping.
 - Persistence defaults to SQLite locally; Cloudflare deployments use D1.
+
+### Restoring the committed YAML mirror
+
+The example Compose service reads the read-only seed at `/config/config.yml`.
+After a configuration commit it writes `/app/data/config-mirror.yml` on the
+writable data mount. Protect this file as a secret. To restore it, stop the
+service, preserve the entire existing data directory and copy the verified
+mirror over the host seed. Start with an empty writable data directory owned
+by UID 65532. An existing database takes precedence over the seed. For rollback
+restore the pre-upgrade binary, seed and matching clean database backup together.

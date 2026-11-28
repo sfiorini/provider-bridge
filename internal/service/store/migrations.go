@@ -36,44 +36,58 @@ var ErrSchemaTooNew = fmt.Errorf("config store schema is newer than this binary 
 
 // Migrate brings an existing config_store schema to CurrentSchemaVersion.
 //
-// The runner is idempotent: table creation (which happens before BindStore) may
-// already have produced the current shape on a fresh database, so each step
-// inspects the live schema instead of trusting the recorded version alone.
+// Schema creation, upgrade, integrity checking and version recording share one transaction.
 func Migrate(ctx context.Context, s db.Store, logger *slog.Logger) error {
 	table, err := s.Table("schema_migrations")
 	if err != nil {
 		return fmt.Errorf("migrate config store: %w", err)
 	}
 
-	version, err := recordedVersion(ctx, s, table)
-	if err != nil {
-		return err
-	}
-	if version > CurrentSchemaVersion {
-		return ErrSchemaTooNew
-	}
-
-	if version < SchemaVersionBaseline {
-		// The unversioned original schema is the baseline. Record it before
-		// applying anything so a failed later step leaves a coherent record.
-		if err := recordVersion(ctx, s, table, SchemaVersionBaseline, logger); err != nil {
+	return s.WithTx(ctx, func(tx db.Tx) error {
+		specs := NewConfigStoreConsumer(logger).Tables()
+		// Initialize the ledger first so a future version is rejected before any other DDL.
+		if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+table+" (version INTEGER PRIMARY KEY, applied_at TEXT)"); err != nil {
 			return err
 		}
-		version = SchemaVersionBaseline
-	}
-
-	if version < SchemaVersionOrderedRouting {
-		if err := applyOrderedRouting(ctx, s); err != nil {
+		version, err := recordedVersion(ctx, tx, table)
+		if err != nil {
+			return err
+		}
+		if version > CurrentSchemaVersion {
+			return ErrSchemaTooNew
+		}
+		if version == CurrentSchemaVersion {
+			return checkForeignKeys(ctx, tx)
+		}
+		for _, spec := range specs {
+			name, err := tx.Table(spec.Name)
+			if err != nil {
+				return err
+			}
+			ddl, err := db.RenderDDL(spec.Schema, name, "")
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("initialize %s: %w", name, err)
+			}
+		}
+		if version < SchemaVersionBaseline {
+			if err := recordVersion(ctx, tx, table, SchemaVersionBaseline, logger); err != nil {
+				return err
+			}
+		}
+		if err := applyOrderedRouting(ctx, tx); err != nil {
 			return fmt.Errorf("apply schema version %d: %w", SchemaVersionOrderedRouting, err)
 		}
-		if err := recordVersion(ctx, s, table, SchemaVersionOrderedRouting, logger); err != nil {
+		if err := checkForeignKeys(ctx, tx); err != nil {
 			return err
 		}
-	}
-	return nil
+		return recordVersion(ctx, tx, table, SchemaVersionOrderedRouting, logger)
+	})
 }
 
-func recordedVersion(ctx context.Context, s db.Store, table string) (int, error) {
+func recordedVersion(ctx context.Context, s db.Tx, table string) (int, error) {
 	var version int
 	if err := s.QueryRowContext(ctx,
 		"SELECT COALESCE(MAX(version), 0) FROM "+table).Scan(&version); err != nil {
@@ -82,7 +96,7 @@ func recordedVersion(ctx context.Context, s db.Store, table string) (int, error)
 	return version, nil
 }
 
-func recordVersion(ctx context.Context, s db.Store, table string, version int, logger *slog.Logger) error {
+func recordVersion(ctx context.Context, s db.Tx, table string, version int, logger *slog.Logger) error {
 	if _, err := s.ExecContext(ctx,
 		"INSERT OR REPLACE INTO "+table+" (version, applied_at) VALUES (?, ?)",
 		version, nowStr()); err != nil {
@@ -97,74 +111,89 @@ func recordVersion(ctx context.Context, s db.Store, table string, version int, l
 // applyOrderedRouting performs the version 2 upgrade. Every statement is
 // guarded by schema inspection so a partially-correct database (fresh create
 // plus an interrupted upgrade) converges instead of failing.
-func applyOrderedRouting(ctx context.Context, s db.Store) error {
-	providersTable, err := s.Table("providers")
+func applyOrderedRouting(ctx context.Context, tx db.Tx) error {
+	providersTable, err := tx.Table("providers")
 	if err != nil {
 		return err
 	}
-	routesTable, err := s.Table("routes")
+	routesTable, err := tx.Table("routes")
 	if err != nil {
 		return err
 	}
-	membersTable, err := s.Table("route_members")
+	membersTable, err := tx.Table("route_members")
 	if err != nil {
 		return err
 	}
-	offersTable, err := s.Table("offers")
+	offersTable, err := tx.Table("offers")
 	if err != nil {
 		return err
 	}
 
-	return s.WithTx(ctx, func(tx db.Tx) error {
-		managed, err := hasColumn(ctx, tx, providersTable, "managed")
-		if err != nil {
-			return err
+	managed, err := hasColumn(ctx, tx, providersTable, "managed")
+	if err != nil {
+		return err
+	}
+	if !managed {
+		if _, err := tx.ExecContext(ctx,
+			"ALTER TABLE "+providersTable+" ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add providers.managed: %w", err)
 		}
-		if !managed {
-			if _, err := tx.ExecContext(ctx,
-				"ALTER TABLE "+providersTable+" ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"); err != nil {
-				return fmt.Errorf("add providers.managed: %w", err)
-			}
+	}
+	allowed, err := hasColumn(ctx, tx, providersTable, "allowed_offers")
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		if _, err := tx.ExecContext(ctx,
+			"ALTER TABLE "+providersTable+" ADD COLUMN allowed_offers TEXT"); err != nil {
+			return fmt.Errorf("add providers.allowed_offers: %w", err)
 		}
-		allowed, err := hasColumn(ctx, tx, providersTable, "allowed_offers")
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			if _, err := tx.ExecContext(ctx,
-				"ALTER TABLE "+providersTable+" ADD COLUMN allowed_offers TEXT"); err != nil {
-				return fmt.Errorf("add providers.allowed_offers: %w", err)
-			}
-		}
+	}
 
-		offerEnabled, err := hasColumn(ctx, tx, offersTable, "enabled")
-		if err != nil {
+	offerEnabled, err := hasColumn(ctx, tx, offersTable, "enabled")
+	if err != nil {
+		return err
+	}
+	if !offerEnabled {
+		// Existing offers are enabled: legacy providers keep serving
+		// exactly the offers they served before the upgrade.
+		if _, err := tx.ExecContext(ctx,
+			"ALTER TABLE "+offersTable+" ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return fmt.Errorf("add offers.enabled: %w", err)
+		}
+	}
+
+	ordered, err := hasColumn(ctx, tx, routesTable, "kind")
+	if err != nil {
+		return err
+	}
+	if !ordered {
+		if err := rebuildRoutesTable(ctx, tx, routesTable); err != nil {
 			return err
 		}
-		if !offerEnabled {
-			// Existing offers are enabled: legacy providers keep serving
-			// exactly the offers they served before the upgrade.
-			if _, err := tx.ExecContext(ctx,
-				"ALTER TABLE "+offersTable+" ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"); err != nil {
-				return fmt.Errorf("add offers.enabled: %w", err)
-			}
-		}
+	}
 
-		ordered, err := hasColumn(ctx, tx, routesTable, "kind")
-		if err != nil {
-			return err
-		}
-		if !ordered {
-			if err := rebuildRoutesTable(ctx, tx, routesTable); err != nil {
-				return err
-			}
-		}
+	if _, err := tx.ExecContext(ctx, createRouteMembersSQL(membersTable, routesTable, offersTable)); err != nil {
+		return fmt.Errorf("create route members table: %w", err)
+	}
+	return nil
+}
 
-		if _, err := tx.ExecContext(ctx, createRouteMembersSQL(membersTable, routesTable, offersTable)); err != nil {
-			return fmt.Errorf("create route members table: %w", err)
-		}
-		return nil
-	})
+func checkForeignKeys(ctx context.Context, tx db.Tx) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	if rows.Next() {
+		rows.Close()
+		return fmt.Errorf("foreign key violation during config migration")
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	return nil
 }
 
 // rebuildRoutesTable makes the legacy single-target columns nullable and adds

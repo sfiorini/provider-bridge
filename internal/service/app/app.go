@@ -46,7 +46,7 @@ func WelcomeMessage() string {
 
 // ServerOptions carries deployment metadata that is not part of the config file.
 type ServerOptions struct {
-	// ConfigPath is the YAML config file this process was started with. When
+	// ConfigPath is the destination for the committed YAML mirror. When
 	// set, every committed config-graph revision is mirrored back to it so the
 	// file stays a usable seed and a rollback artifact. The database remains
 	// authoritative; a mirror write failure is logged, never fatal.
@@ -196,45 +196,37 @@ func runTransform(ctx context.Context, cfg config.Config, errors io.Writer, opts
 	cs := configStoreConsumer.Store()
 	if cs != nil {
 		if dbCfg, loadErr := cs.LoadAll(); loadErr == nil {
-			if len(dbCfg.ProviderDefs) > 0 || len(dbCfg.Routes) > 0 {
-				// DB has existing configuration: use it as the active config.
-				logger.Info("loading config from persistent store",
-					"providers", len(dbCfg.ProviderDefs),
-					"routes", len(dbCfg.Routes))
-				cfg = *dbCfg
-				dbProviderCfg := config.ProviderFromGlobalConfig(&cfg)
+			// DB has existing configuration: use it as the active config.
+			logger.Info("loading config from persistent store",
+				"providers", len(dbCfg.ProviderDefs),
+				"routes", len(dbCfg.Routes))
+			cfg = *dbCfg
+			dbProviderCfg := config.ProviderFromGlobalConfig(&cfg)
 
-				// Rebuild provider manager and pricing from DB-loaded config.
-				providerDefs = provider.BuildProviderDefsFromConfig(dbProviderCfg)
-				modelRoutes = provider.BuildModelRoutesFromConfig(dbProviderCfg)
-				// Inject proxy client before rebuilding provider manager.
-				if proxyHTTPClient != nil {
-					for key := range providerDefs {
-						def := providerDefs[key]
-						def.ClientOverride = proxyHTTPClient
-						providerDefs[key] = def
-					}
-				}
-				providerMgr, err = provider.NewProviderManager(providerDefs, modelRoutes)
-
-				if err != nil {
-					return fmt.Errorf("rebuild provider manager from DB: %w", err)
-				}
-				_ = resolveDefaultClient(providerMgr, errors)
-				resolvePerProviderWebSearch(ctx, cfg, providerMgr)
-
-				pricing = provider.BuildPricingFromConfig(dbProviderCfg)
-				if len(pricing) > 0 {
-					sessionStats.SetPricing(pricing)
-				}
-				serverCfg = config.ServerFromGlobalConfig(&cfg)
-			} else {
-				// DB is empty: seed from YAML config.
-				logger.Info("persistent store empty; importing seed config from YAML")
-				if err := cs.SeedFromConfig(&cfg); err != nil {
-					logger.Warn("config store seed import failed", "error", err)
+			// Rebuild provider manager and pricing from DB-loaded config.
+			providerDefs = provider.BuildProviderDefsFromConfig(dbProviderCfg)
+			modelRoutes = provider.BuildModelRoutesFromConfig(dbProviderCfg)
+			// Inject proxy client before rebuilding provider manager.
+			if proxyHTTPClient != nil {
+				for key := range providerDefs {
+					def := providerDefs[key]
+					def.ClientOverride = proxyHTTPClient
+					providerDefs[key] = def
 				}
 			}
+			providerMgr, err = provider.NewProviderManager(providerDefs, modelRoutes)
+
+			if err != nil {
+				return fmt.Errorf("rebuild provider manager from DB: %w", err)
+			}
+			_ = resolveDefaultClient(providerMgr, errors)
+			resolvePerProviderWebSearch(ctx, cfg, providerMgr)
+
+			pricing = provider.BuildPricingFromConfig(dbProviderCfg)
+			if len(pricing) > 0 {
+				sessionStats.SetPricing(pricing)
+			}
+			serverCfg = config.ServerFromGlobalConfig(&cfg)
 		} else if loadErr != nil {
 			if stderrors.Is(loadErr, store.ErrConfigNotSeeded) {
 				logger.Info("persistent store empty; importing seed config from YAML")
@@ -242,7 +234,7 @@ func runTransform(ctx context.Context, cfg config.Config, errors io.Writer, opts
 					return fmt.Errorf("seed config store from YAML: %w", err)
 				}
 			} else {
-				logger.Warn("failed to load config store", "error", loadErr)
+				return fmt.Errorf("load persisted configuration: %w", loadErr)
 			}
 		}
 	} else {

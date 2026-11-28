@@ -27,6 +27,7 @@ type ConfigStore interface {
 	// StageChange writes a pending change to the changes table.
 	// Returns the change ID.
 	StageChange(ChangeRow) (int64, error)
+	StageChanges(context.Context, []ChangeRow) ([]int64, error)
 
 	// ListPendingChanges returns all changes that have not been applied.
 	ListPendingChanges() ([]ChangeRow, error)
@@ -152,7 +153,7 @@ type ChangeRow struct {
 	After     string // JSON-serialized "after" state (empty for delete)
 	Applied   bool
 	Error     string
-	Revision  int
+	Revision  int64
 	CreatedAt string
 	AppliedAt string
 }

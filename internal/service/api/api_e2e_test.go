@@ -575,3 +575,56 @@ func TestE2EChangesAppliedConfigConsistency(t *testing.T) {
 		t.Fatal("timestamp-provider should be in effective config after apply")
 	}
 }
+
+func TestImportManagedWrapperAndIncrementalRename(t *testing.T) {
+	f := newFixture(t)
+	input := `mode: Transform
+providers:
+  managed:
+    base_url: https://managed.example.test
+    api_key: fixture
+    managed: true
+    allowed_offers: [second]
+    offers:
+      - model: first
+        enabled: false
+      - model: second
+models:
+  first: {}
+  second: {}
+routes:
+  ordered:
+    members:
+      - {provider: managed, model: first}
+      - {provider: managed, model: second}
+`
+	post := func(path string, body any) {
+		t.Helper()
+		r := f.request("POST", path, body)
+		if r.Code != 200 {
+			t.Fatalf("%s: %d %s", path, r.Code, r.Body.String())
+		}
+	}
+	post("/config/import", map[string]string{"yaml": input})
+	post("/changes/apply", nil)
+	if _, err := f.store.StageChange(store.ChangeRow{Resource: "route", Action: "update", TargetKey: "ordered", After: `{"display_name":"Renamed"}`}); err != nil {
+		t.Fatal(err)
+	}
+	post("/changes/apply", nil)
+	cfg := f.rt.Current().Config
+	provider := cfg.ProviderDefs["managed"]
+	route := cfg.Routes["ordered"]
+	if !provider.Managed || len(provider.AllowedOffers) != 1 || provider.AllowedOffers[0] != "second" || provider.OfferAvailability("first") != config.OfferDisabled || route.DisplayName != "Renamed" || len(route.Members) != 2 || route.Members[0].Model != "first" || route.Members[1].Model != "second" {
+		t.Fatalf("imported routing mismatch: members=%v allowlist=%v", route.Members, provider.AllowedOffers)
+	}
+	legacy := strings.Replace(input, "    managed: true\n    allowed_offers: [second]\n", "", 1)
+	legacy = strings.Replace(legacy, "        enabled: false\n", "", 1)
+	legacy = legacy[:strings.Index(legacy, "    members:")] + "    provider: managed\n    model: first\n"
+	post("/config/import", map[string]string{"yaml": legacy})
+	post("/changes/apply", nil)
+	cfg = f.rt.Current().Config
+	if cfg.ProviderDefs["managed"].Managed || cfg.ProviderDefs["managed"].OfferAvailability("first") != config.OfferAvailable || cfg.Routes["ordered"].IsWrapper() {
+		t.Fatal("full import retained superseded offer or membership settings")
+	}
+
+}

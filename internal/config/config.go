@@ -133,6 +133,8 @@ type RouteEntry struct {
 	// Provider/Model pair above is the only target. Non-nil (possibly empty
 	// only on unvalidated in-memory values) selects ordered resolution.
 	Members []RouteMember
+	// wrapperContextLimit preserves the administrator’s cap independently of the derived catalog limit.
+	wrapperContextLimit int
 }
 
 // IsWrapper reports whether the route resolves to an ordered membership list
@@ -451,17 +453,30 @@ func validateWrapperRoute(cfg Config, alias string, route RouteEntry) error {
 // behavior; only new wrappers must be unambiguous across every accepted
 // addressing syntax.
 func (cfg Config) validateWrapperNamespace() error {
-	for alias, route := range cfg.Routes {
-		if !route.IsWrapper() {
-			continue
-		}
-		for providerKey, def := range cfg.ProviderDefs {
-			for _, offer := range def.Offers {
-				slashForm := providerKey + "/" + offer.Model
-				parenForm := offer.Model + "(" + providerKey + ")"
-				if alias == slashForm || alias == parenForm {
-					return fmt.Errorf("routes.%s: wrapper id collides with directly addressable model %q", alias, slashForm)
+	for key, def := range cfg.ProviderDefs {
+		names := map[string]string{}
+		for _, offer := range def.Offers {
+			for _, name := range []string{offer.Model, offer.UpstreamName} {
+				if name == "" {
+					continue
 				}
+				if prev, ok := names[name]; ok && def.Managed && prev != offer.Model {
+					return fmt.Errorf("providers.%s: ambiguous model name %q", key, name)
+				}
+				names[name] = offer.Model
+			}
+		}
+		for alias, route := range cfg.Routes {
+			if !route.IsWrapper() && !def.Managed {
+				continue
+			}
+			for name := range names {
+				if alias == key+"/"+name || alias == name+"("+key+")" || (route.IsWrapper() && alias == name) {
+					return fmt.Errorf("routes.%s: route id collides with directly addressable model %q", alias, key+"/"+name)
+				}
+			}
+			if route.IsWrapper() && !def.Managed && (strings.HasPrefix(alias, key+"/") || strings.HasSuffix(alias, "("+key+")")) {
+				return fmt.Errorf("routes.%s: wrapper id collides with directly addressable model", alias)
 			}
 		}
 	}

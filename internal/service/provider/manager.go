@@ -306,7 +306,7 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 		}
 		// Index from ModelNames (backward compat), skipping models already in Offers.
 		for _, modelName := range cfg.ModelNames {
-			if offerModels[modelName] {
+			if cfg.Managed || offerModels[modelName] {
 				continue
 			}
 			pm.modelProviders[modelName] = append(pm.modelProviders[modelName], modelProviderEntry{providerKey: key, modelSlug: modelName, priority: 0})
@@ -318,7 +318,11 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 				modelName = offer.UpstreamName
 			}
 			if modelName != "" {
-				pm.modelProviders[modelName] = append(pm.modelProviders[modelName], modelProviderEntry{providerKey: key, modelSlug: offer.Model, priority: offer.Priority})
+				entry := modelProviderEntry{providerKey: key, modelSlug: offer.Model, priority: offer.Priority}
+				pm.modelProviders[modelName] = append(pm.modelProviders[modelName], entry)
+				if cfg.Managed && offer.UpstreamName != "" && offer.UpstreamName != modelName {
+					pm.modelProviders[offer.UpstreamName] = append(pm.modelProviders[offer.UpstreamName], entry)
+				}
 			}
 		}
 	}
@@ -418,7 +422,7 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 			if err := pm.checkDirectRefAvailability(provider, upstream, modelAlias); err != nil {
 				return "", nil, err
 			}
-			return upstream, client, nil
+			return pm.directUpstream(provider, upstream), client, nil
 		}
 	}
 
@@ -432,7 +436,7 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 		if err := pm.checkDirectRefAvailability(pm.defaultK, modelAlias, modelAlias); err != nil {
 			return "", nil, err
 		}
-		return modelAlias, client, nil
+		return pm.directUpstream(pm.defaultK, modelAlias), client, nil
 	}
 
 	if route.Members != nil {
@@ -455,7 +459,7 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 	if err := pm.checkLegacyAliasAvailability(providerKey, route.Name, modelAlias); err != nil {
 		return "", nil, err
 	}
-	return route.Name, client, nil
+	return pm.directUpstream(providerKey, route.Name), client, nil
 }
 
 // ResolveModel resolves a model name to a ResolvedRoute with candidate providers.
@@ -492,7 +496,7 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 		return &ResolvedRoute{
 			Candidates: []ProviderCandidate{{
 				ProviderKey:   providerKey,
-				UpstreamModel: route.Name,
+				UpstreamModel: pm.directUpstream(providerKey, route.Name),
 				ModelSlug:     pm.offerSlugInline(providerKey, route.Name),
 				Protocol:      pm.protocolForKeyInline(providerKey),
 				Client:        client,
@@ -512,7 +516,7 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 		return &ResolvedRoute{
 			Candidates: []ProviderCandidate{{
 				ProviderKey:   providerKey,
-				UpstreamModel: upstreamModel,
+				UpstreamModel: pm.directUpstream(providerKey, upstreamModel),
 				ModelSlug:     pm.offerSlugInline(providerKey, upstreamModel),
 				Protocol:      pm.protocolForKeyInline(providerKey),
 				Client:        client,
@@ -539,12 +543,12 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 			if client == nil {
 				continue
 			}
-			if pm.offerAvailabilityInline(entry.providerKey, entry.modelSlug) != config.OfferAvailable {
+			if pm.checkDirectRefAvailability(entry.providerKey, entry.modelSlug, modelName) != nil {
 				continue
 			}
 			candidates = append(candidates, ProviderCandidate{
 				ProviderKey:   entry.providerKey,
-				UpstreamModel: modelName,
+				UpstreamModel: pm.directUpstream(entry.providerKey, modelName),
 				ModelSlug:     entry.modelSlug,
 				Protocol:      pm.protocolForKeyInline(entry.providerKey),
 				Client:        client,
@@ -604,7 +608,7 @@ func (pm *ProviderManager) offerAvailabilityInline(providerKey, modelSlug string
 	if !ok {
 		return config.OfferUnknown
 	}
-	if len(cfg.Offers) == 0 {
+	if !cfg.Managed && len(cfg.Offers) == 0 {
 		return config.OfferAvailable
 	}
 	return cfg.OfferAvailability(modelSlug)
@@ -618,11 +622,22 @@ func (pm *ProviderManager) offerUpstreamInline(providerKey, modelSlug string) st
 	return cfg.UpstreamNameFor(modelSlug)
 }
 
+func (pm *ProviderManager) directUpstream(key, name string) string {
+	cfg := pm.providers[key]
+	if cfg.Managed {
+		return cfg.UpstreamNameFor(name)
+	}
+	return name
+}
+
 // offerSlugInline maps an upstream model name back to its offer slug so callers
 // can report the addressed model identity. Unknown names stay as they are.
 func (pm *ProviderManager) offerSlugInline(providerKey, upstreamName string) string {
 	cfg, ok := pm.providers[providerKey]
 	if !ok || len(cfg.Offers) == 0 {
+		return upstreamName
+	}
+	if cfg.Managed && cfg.OfferAvailability(upstreamName) != config.OfferUnknown {
 		return upstreamName
 	}
 	if slug, ok := cfg.OfferSlugForUpstream(upstreamName); ok {
@@ -644,8 +659,8 @@ func (pm *ProviderManager) checkDirectRefAvailability(providerKey, upstreamModel
 	case config.OfferNotAllowed:
 		return &UnavailableOfferError{Requested: requested, Provider: providerKey, Model: slug, Reason: config.OfferNotAllowed}
 	default:
-		if len(pm.providers[providerKey].Offers) == 0 {
-			// No offer catalog: legacy passthrough of an arbitrary model name.
+		if !pm.providers[providerKey].Managed {
+			// Unmanaged providers permit arbitrary upstream names.
 			return nil
 		}
 		return &UnavailableOfferError{Requested: requested, Provider: providerKey, Model: slug, Reason: config.OfferUnknown}
@@ -656,21 +671,7 @@ func (pm *ProviderManager) checkDirectRefAvailability(providerKey, upstreamModel
 // disabled or disallowed offer. Legacy aliases whose provider declares no offer
 // catalog are unaffected.
 func (pm *ProviderManager) checkLegacyAliasAvailability(providerKey, upstreamModel, alias string) error {
-	cfg, ok := pm.providers[providerKey]
-	if !ok || len(cfg.Offers) == 0 {
-		return nil
-	}
-	slug := pm.offerSlugInline(providerKey, upstreamModel)
-	switch cfg.OfferAvailability(slug) {
-	case config.OfferAvailable:
-		return nil
-	case config.OfferDisabled, config.OfferNotAllowed:
-		return &UnavailableOfferError{Requested: alias, Provider: providerKey, Model: slug, Reason: cfg.OfferAvailability(slug)}
-	default:
-		// The alias may reference an upstream name the provider no longer
-		// declares; keep the legacy passthrough rather than breaking it.
-		return nil
-	}
+	return pm.checkDirectRefAvailability(providerKey, upstreamModel, alias)
 }
 
 // ProbeWebSearch probes a specific model's provider for web_search support.
@@ -875,19 +876,23 @@ func (pm *ProviderManager) UpstreamModelFor(modelAlias string) string {
 	defer pm.mu.RUnlock()
 	if provider, upstream := ParseModelRef(modelAlias); provider != "" {
 		if _, ok := pm.clients[provider]; ok {
-			return upstream
+			return pm.directUpstream(provider, upstream)
 		}
 	}
 	route, ok := pm.routes[modelAlias]
 	if !ok || route.Name == "" {
-		return modelAlias
+		return pm.directUpstream(pm.defaultK, modelAlias)
 	}
 	if route.Members != nil {
 		if resolved, err := pm.resolveWrapperInline(modelAlias, route); err == nil {
 			return resolved.Candidates[0].UpstreamModel
 		}
 	}
-	return route.Name
+	key := route.Provider
+	if key == "" {
+		key = pm.defaultK
+	}
+	return pm.directUpstream(key, route.Name)
 }
 
 // ProviderBaseURL returns the base URL for a given provider key.
@@ -1147,7 +1152,7 @@ func (pm *ProviderManager) ProviderAndUpstreamForModel(modelAlias string) (provi
 	defer pm.mu.RUnlock()
 	if provider, upstream := ParseModelRef(modelAlias); provider != "" {
 		if _, exists := pm.clients[provider]; exists {
-			return provider, upstream, true
+			return provider, pm.directUpstream(provider, upstream), true
 		}
 	}
 	if route, exists := pm.routes[modelAlias]; exists {
@@ -1160,12 +1165,12 @@ func (pm *ProviderManager) ProviderAndUpstreamForModel(modelAlias string) (provi
 		if providerKey == "" {
 			providerKey = pm.defaultK
 		}
-		return providerKey, route.Name, true
+		return providerKey, pm.directUpstream(providerKey, route.Name), true
 	}
 	if pm.defaultK == "" {
 		return "", "", false
 	}
-	return pm.defaultK, modelAlias, true
+	return pm.defaultK, pm.directUpstream(pm.defaultK, modelAlias), true
 }
 
 // ParseModelRef parses a model reference that may be in "provider/model" or "model(provider)" format.

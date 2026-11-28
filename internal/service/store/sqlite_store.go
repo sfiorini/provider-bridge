@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -411,22 +412,33 @@ func (s *SQLiteConfigStore) LastMirrorError() error {
 // Callers invoke it only after the transaction committed.
 func (s *SQLiteConfigStore) publishMirror(fc config.FileConfig, revision string) {
 	s.mirrorMu.Lock()
+	defer s.mirrorMu.Unlock()
 	path := s.mirrorPath
-	s.mirrorMu.Unlock()
 	if path == "" {
 		return
 	}
 
 	var err error
 	for attempt := 0; attempt < mirrorPublishAttempts; attempt++ {
-		if err = writeMirror(path, fc); err == nil {
+		// Take the SQLite writer lock during rename. Other store instances
+		// sharing this database cannot publish an older file after a newer commit.
+		err = s.db.WithTx(context.Background(), func(tx db.Tx) error {
+			result, err := tx.ExecContext(context.Background(), "UPDATE "+s.table("settings")+" SET value=value WHERE key=? AND value=?", graphRevisionSettingKey, revision)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil || n == 0 {
+				return err
+			}
+			return writeMirror(path, fc)
+		})
+		if err == nil {
 			break
 		}
 	}
 
-	s.mirrorMu.Lock()
 	s.mirrorErr = err
-	s.mirrorMu.Unlock()
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Error("config graph mirror write failed; database remains authoritative",
@@ -448,13 +460,30 @@ func writeMirror(path string, fc config.FileConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal mirror: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return fmt.Errorf("write mirror temp: %w", err)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-mirror-*")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("rename mirror: %w", err)
+	defer os.Remove(tmp.Name())
+	mode := os.FileMode(0600)
+	if info, err := os.Stat(path); err == nil {
+		mode &= info.Mode().Perm()
+	}
+	if err = tmp.Chmod(mode); err == nil {
+		_, err = tmp.Write(raw)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return err
 	}
 	return nil
 }
@@ -604,11 +633,21 @@ func (s *SQLiteConfigStore) LoadAll() (*config.Config, error) {
 }
 
 func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
+	var fc config.FileConfig
+	err := s.db.WithTx(context.Background(), func(tx db.Tx) error {
+		var err error
+		fc, err = s.readFileConfig(tx)
+		return err
+	})
+	return fc, err
+}
+
+func (s *SQLiteConfigStore) readFileConfig(tx db.Tx) (config.FileConfig, error) {
 	fc := config.FileConfig{}
 
 	// Read settings.
 	settingsTable := s.table("settings")
-	srows, err := s.db.QueryContext(context.Background(), "SELECT key, value FROM "+settingsTable)
+	srows, err := tx.QueryContext(context.Background(), "SELECT key, value FROM "+settingsTable)
 	if err != nil {
 		return fc, fmt.Errorf("query settings: %w", err)
 	}
@@ -626,7 +665,7 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 
 	// Read models.
 	modelsTable := s.table("models")
-	mrows, err := s.db.QueryContext(context.Background(), "SELECT slug, metadata FROM "+modelsTable)
+	mrows, err := tx.QueryContext(context.Background(), "SELECT slug, metadata FROM "+modelsTable)
 	if err != nil {
 		return fc, fmt.Errorf("query models: %w", err)
 	}
@@ -653,7 +692,7 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 	// Read providers.
 	fc.Providers = make(map[string]config.ProviderDefFileConfig)
 	providersTable := s.table("providers")
-	prows, err := s.db.QueryContext(context.Background(),
+	prows, err := tx.QueryContext(context.Background(),
 		"SELECT key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers FROM "+providersTable)
 	if err != nil {
 		return fc, fmt.Errorf("query providers: %w", err)
@@ -696,7 +735,7 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 
 	// Read offers and merge into providers.
 	offersTable := s.table("offers")
-	orows, err := s.db.QueryContext(context.Background(),
+	orows, err := tx.QueryContext(context.Background(),
 		"SELECT provider_key, model_slug, upstream_name, priority, input_price, output_price, cache_write, cache_read, overrides, enabled FROM "+offersTable)
 	if err != nil {
 		return fc, fmt.Errorf("query offers: %w", err)
@@ -748,7 +787,7 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 
 	// Read routes.
 	routesTable := s.table("routes")
-	rrows, err := s.db.QueryContext(context.Background(),
+	rrows, err := tx.QueryContext(context.Background(),
 		"SELECT alias, kind, model_slug, provider_key, display_name, context_window, max_output_tokens, extensions, web_search FROM "+routesTable)
 	if err != nil {
 		return fc, fmt.Errorf("query routes: %w", err)
@@ -793,7 +832,7 @@ func (s *SQLiteConfigStore) loadFileConfig() (config.FileConfig, error) {
 
 	if len(wrappers) > 0 {
 		membersTable := s.table("route_members")
-		mrows, err := s.db.QueryContext(context.Background(),
+		mrows, err := tx.QueryContext(context.Background(),
 			"SELECT route_alias, provider_key, model_slug FROM "+membersTable+" ORDER BY route_alias ASC, ordinal ASC")
 		if err != nil {
 			return fc, fmt.Errorf("query route members: %w", err)
@@ -884,16 +923,36 @@ func applySetting(fc *config.FileConfig, key, value string) {
 // --- StageChange ---
 
 func (s *SQLiteConfigStore) StageChange(ch ChangeRow) (int64, error) {
-	changesTable := s.table("changes")
-	ts := nowStr()
-	result, err := s.db.ExecContext(context.Background(),
-		"INSERT INTO "+changesTable+" (batch_id, action, resource, target_key, before, after, applied, error, revision, created_at)"+
-			" VALUES (?, ?, ?, ?, ?, ?, 0, '', 0, ?)",
-		ch.BatchID, ch.Action, ch.Resource, ch.TargetKey, ch.Before, ch.After, ts)
+	ids, err := s.StageChanges(context.Background(), []ChangeRow{ch})
 	if err != nil {
-		return 0, fmt.Errorf("stage change: %w", err)
+		return 0, err
 	}
-	return result.LastInsertId()
+	return ids[0], nil
+}
+
+// StageChanges makes an entire import visible together, pinned to one revision.
+func (s *SQLiteConfigStore) StageChanges(ctx context.Context, changes []ChangeRow) ([]int64, error) {
+	ids := make([]int64, 0, len(changes))
+	err := s.db.WithTx(ctx, func(tx db.Tx) error {
+		for _, ch := range changes {
+			changesTable := s.table("changes")
+			ts := nowStr()
+			result, err := tx.ExecContext(ctx,
+				"INSERT INTO "+changesTable+" (batch_id, action, resource, target_key, before, after, applied, error, revision, created_at)"+
+					" VALUES (?, ?, ?, ?, ?, ?, 0, '', COALESCE((SELECT value FROM "+s.table("settings")+" WHERE key = ?),0), ?)",
+				ch.BatchID, ch.Action, ch.Resource, ch.TargetKey, ch.Before, ch.After, graphRevisionSettingKey, ts)
+			if err != nil {
+				return fmt.Errorf("stage change: %w", err)
+			}
+			id, err := result.LastInsertId()
+			if err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	return ids, err
 }
 
 // --- ListPendingChanges ---
@@ -924,14 +983,16 @@ func (s *SQLiteConfigStore) ListPendingChanges() ([]ChangeRow, error) {
 
 // --- ApplyPendingChanges ---
 
-// ApplyPendingChanges applies pending changes atomically:
-//  1. Begin transaction, apply changes to main tables, mark applied=1, commit.
-//  2. LoadAll and call applier (runtime reload) outside the transaction.
-//  3. If applier fails, DB is in a consistent state with changes committed.
-func (s *SQLiteConfigStore) ApplyPendingChanges(ctx context.Context, applier ReloadFunc) error {
+// ApplyPendingChanges validates the complete candidate before committing it.
+func (s *SQLiteConfigStore) ApplyPendingChanges(ctx context.Context, validate ReloadFunc) error {
+	return s.ApplyPreparedChanges(ctx, validate, nil)
+}
+
+// ApplyPreparedChanges prepares a runtime candidate before the durable CAS,
+// then publishes only after the staged batch and graph have committed together.
+func (s *SQLiteConfigStore) ApplyPreparedChanges(ctx context.Context, prepare ReloadFunc, publish func()) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-
 	pending, err := s.ListPendingChanges()
 	if err != nil {
 		return fmt.Errorf("list pending changes: %w", err)
@@ -940,40 +1001,72 @@ func (s *SQLiteConfigStore) ApplyPendingChanges(ctx context.Context, applier Rel
 		return nil
 	}
 
-	// Transaction: apply changes to main tables, mark as applied, commit.
-	if err := s.db.WithTx(ctx, func(tx db.Tx) error {
+	expected, err := s.CurrentRevision()
+	if err != nil {
+		return err
+	}
+	for _, ch := range pending {
+		if ch.Revision != 0 && strconv.FormatInt(ch.Revision, 10) != expected {
+			return ErrRevisionConflict
+		}
+	}
+	// Materialize the exact legacy SQL edits in an isolated transaction. Roll it
+	// back before preparing the runtime so other writers can advance concurrently.
+	var fc config.FileConfig
+	previewComplete := errors.New("staged configuration materialized")
+	err = s.db.WithTx(ctx, func(tx db.Tx) error {
 		for _, ch := range pending {
 			if err := s.applyChangeTx(ctx, tx, ch); err != nil {
-				return fmt.Errorf("change #%d (%s/%s/%s): %w",
-					ch.ID, ch.Action, ch.Resource, ch.TargetKey, err)
+				return fmt.Errorf("change #%d (%s/%s): %w", ch.ID, ch.Resource, ch.TargetKey, err)
 			}
 		}
-		changesTable, err := tx.Table("changes")
+		var err error
+		fc, err = s.readFileConfig(tx)
 		if err != nil {
 			return err
 		}
-		ts := nowStr()
+		return previewComplete
+	})
+	if !errors.Is(err, previewComplete) {
+		return err
+	}
+	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
+	if err != nil {
+		return err
+	}
+	if prepare != nil {
+		if err := prepare(&cfg); err != nil {
+			return err
+		}
+	}
+	var revision string
+	err = s.db.WithTx(ctx, func(tx db.Tx) error {
+		var err error
+		revision, err = bumpRevisionTx(ctx, tx, s.table("settings"), expected)
+		if err != nil {
+			return err
+		}
 		for _, ch := range pending {
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE "+changesTable+" SET applied = 1, applied_at = ? WHERE id = ?",
-				ts, ch.ID); err != nil {
-				return fmt.Errorf("mark change #%d: %w", ch.ID, err)
+			result, err := tx.ExecContext(ctx, "UPDATE "+s.table("changes")+" SET applied=1, applied_at=? WHERE id=? AND applied=0", nowStr(), ch.ID)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return ErrRevisionConflict
 			}
 		}
-		return nil
-	}); err != nil {
+		return replaceConfigTx(ctx, tx, fc, revision)
+	})
+	if err != nil {
 		return fmt.Errorf("apply transaction: %w", err)
 	}
-
-	// Load config and call applier (outside transaction).
-	cfg, err := s.LoadAll()
-	if err != nil {
-		return fmt.Errorf("load config after apply: %w", err)
-	}
-	if applier != nil {
-		if err := applier(cfg); err != nil {
-			return fmt.Errorf("changes applied to DB but applier rejected: %w (DB is consistent)", err)
-		}
+	s.publishMirror(fc, revision)
+	if publish != nil {
+		publish()
 	}
 	return nil
 }
@@ -1171,8 +1264,10 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 			}
 			// The route kind always follows the membership payload, so a
 			// wrapper cannot keep a stale kind after its members are cleared.
-			setClauses = append(setClauses, "kind = ?")
-			args = append(args, routeKindFromFields(fields))
+			if _, present := fields["members"]; present {
+				setClauses = append(setClauses, "kind = ?")
+				args = append(args, routeKindFromFields(fields))
+			}
 			setClauses = append(setClauses, "updated_at = ?")
 			args = append(args, ts)
 			args = append(args, key)
@@ -1191,7 +1286,9 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 				return fmt.Errorf("insert route %s: %w", key, err)
 			}
 		}
-		return s.replaceRouteMembersTx(ctx, tx, key, fields)
+		if _, present := fields["members"]; present {
+			return s.replaceRouteMembersTx(ctx, tx, key, fields)
+		}
 
 	case "setting":
 		table, err := tx.Table("settings")
