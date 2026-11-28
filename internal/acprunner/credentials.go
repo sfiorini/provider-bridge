@@ -1,0 +1,1072 @@
+package acprunner
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Credential lifecycle states. A version moves forward only:
+//
+//	staged  --bind-->  bound  --replacement-->  retired  --drain-->  (removed)
+//	   |                 |                        |
+//	   +--stage TTL----- +--revoke---------------+--> revoked (secret erased)
+//
+// "staged" exists between Stage and Bind: the gateway writes the secret to the
+// runner first, commits the graph revision, then binds the version. A staged
+// version is therefore never durable and is reclaimed when it ages out or when
+// a crash reconciliation finds it.
+type credentialState string
+
+const (
+	credentialStaged  credentialState = "staged"
+	credentialBound   credentialState = "bound"
+	credentialRetired credentialState = "retired"
+	credentialRevoked credentialState = "revoked"
+)
+
+const (
+	maxSecretBytes     = 8 << 10
+	credentialDirPerm  = 0o700
+	credentialFilePerm = 0o600
+	// defaultStagedTTL bounds how long a staged-but-unbound secret may exist.
+	defaultStagedTTL = 15 * time.Minute
+	// defaultMaxLeaseTTL caps a single turn lease.
+	defaultMaxLeaseTTL = 6 * time.Hour
+	maxLeaseIDBytes    = 32
+)
+
+// Credential errors are typed so the RPC layer can map them to stable codes
+// without inspecting strings.
+var (
+	ErrCredentialNotFound  = errors.New("acprunner: credential not found")
+	ErrCredentialNotStaged = errors.New("acprunner: credential version is not staged")
+	ErrCredentialNotBound  = errors.New("acprunner: credential version is not bound")
+	ErrCredentialRevoked   = errors.New("acprunner: credential version is revoked")
+	ErrCredentialProfile   = errors.New("acprunner: credential version belongs to another profile")
+	ErrGraphRevision       = errors.New("acprunner: graph revision does not match the staged version")
+	ErrSecretEmpty         = errors.New("acprunner: credential secret is empty")
+	ErrSecretTooLarge      = errors.New("acprunner: credential secret exceeds the size limit")
+	ErrUnsupportedAuth     = errors.New("acprunner: profile does not support the requested authentication method")
+	ErrLeaseNotFound       = errors.New("acprunner: lease not found")
+	ErrLeaseExpired        = errors.New("acprunner: lease expired")
+	ErrLeaseGeneration     = errors.New("acprunner: lease belongs to another runner generation")
+	ErrLeaseTTL            = errors.New("acprunner: invalid lease lifetime")
+	ErrCredentialStore     = errors.New("acprunner: credential store is closed")
+)
+
+// CredentialInfo is the redacted view of one credential version. It never
+// carries the secret or any prefix of it: the fingerprint is a SHA-256 prefix
+// used to correlate a stage with an evidence record, nothing more.
+type CredentialInfo struct {
+	InstanceID       string          `json:"instanceId"`
+	ProfileID        string          `json:"profileId"`
+	Version          uint64          `json:"version"`
+	State            credentialState `json:"state"`
+	GraphRevision    uint64          `json:"graphRevision"`
+	AuthMethod       string          `json:"authMethod"`
+	Fingerprint      string          `json:"fingerprint"`
+	RunnerGeneration uint64          `json:"runnerGeneration"`
+	StagedAt         time.Time       `json:"stagedAt"`
+	BoundAt          *time.Time      `json:"boundAt,omitempty"`
+	RevokedAt        *time.Time      `json:"revokedAt,omitempty"`
+	Leases           int             `json:"leases"`
+}
+
+// StageRequest writes one write-only secret version for an instance. The
+// gateway then commits the graph revision it passed here and calls Bind with
+// the same revision.
+type StageRequest struct {
+	InstanceID    string
+	ProfileID     string
+	AuthMethod    string
+	Secret        string
+	GraphRevision uint64
+}
+
+// BindRequest activates a previously staged version.
+type BindRequest struct {
+	InstanceID    string
+	Version       uint64
+	GraphRevision uint64
+}
+
+// RevokeRequest revokes one version, or every version of an instance when
+// Version is zero. Matching live leases are returned so the caller can cancel
+// exactly the turns that hold them.
+type RevokeRequest struct {
+	InstanceID string
+	Version    uint64
+}
+
+// RevokeResult reports what revocation affected.
+type RevokeResult struct {
+	Info             []CredentialInfo `json:"info"`
+	CancelledLeases  []Lease          `json:"cancelledLeases"`
+	AlreadyRevoked   bool             `json:"alreadyRevoked"`
+	InstanceProvided bool             `json:"instanceKnown"`
+}
+
+// LeaseRequest acquires a generation-scoped credential lease for one turn.
+// Owner is the opaque turn ID; it is the only handle revocation needs.
+type LeaseRequest struct {
+	InstanceID string
+	Version    uint64
+	ProfileID  string
+	Owner      string
+	TTL        time.Duration
+}
+
+// Lease is one live generation-scoped credential lease. A turn holds its lease
+// until workspace and process cleanup completes.
+type Lease struct {
+	ID         string    `json:"id"`
+	InstanceID string    `json:"instanceId"`
+	Version    uint64    `json:"version"`
+	ProfileID  string    `json:"profileId"`
+	Owner      string    `json:"owner"`
+	Generation uint64    `json:"generation"`
+	AcquiredAt time.Time `json:"acquiredAt"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+}
+
+// CredentialReference is one durable reference the gateway holds in its config
+// graph: instance, version and the graph revision that references it.
+type CredentialReference struct {
+	InstanceID    string `json:"instanceId"`
+	Version       uint64 `json:"version"`
+	GraphRevision uint64 `json:"graphRevision"`
+	ProfileID     string `json:"profileId"`
+}
+
+// ReconcileRequest is sent by the gateway after either side restarts.
+// References is the complete set of credentials the committed graph uses.
+type ReconcileRequest struct {
+	References []CredentialReference `json:"references"`
+}
+
+// ReconcileResult reports what crash reconciliation removed, retained and
+// found missing or mismatched. ExpiredLeases names turns whose lease outlived
+// its TTL and must be cancelled by the caller.
+type ReconcileResult struct {
+	Removed        []CredentialInfo      `json:"removed"`
+	Retained       []CredentialInfo      `json:"retained"`
+	Missing        []CredentialReference `json:"missing"`
+	Mismatched     []CredentialReference `json:"mismatched"`
+	ExpiredLeases  []Lease               `json:"expiredLeases"`
+	RemovedSecrets int                   `json:"removedSecrets"`
+}
+
+// CredentialStatus is the per-instance status view.
+type CredentialStatus struct {
+	InstanceID   string           `json:"instanceId"`
+	BoundVersion uint64           `json:"boundVersion"`
+	Versions     []CredentialInfo `json:"versions"`
+}
+
+// CredentialStore is the runner's write-only credential volume. All mutations
+// are persisted atomically before they are acknowledged. Secrets never leave
+// the store except through Secret, which requires a live lease.
+type CredentialStore struct {
+	dir        string
+	generation uint64
+	stagedTTL  time.Duration
+	maxLease   time.Duration
+	now        func() time.Time
+	log        *slog.Logger
+
+	mu        sync.Mutex
+	instances map[string]*instanceCredentials
+	closed    bool
+}
+
+type instanceCredentials struct {
+	instanceID   string
+	nextVersion  uint64
+	boundVersion uint64
+	versions     map[uint64]*credentialVersion
+}
+
+type credentialVersion struct {
+	credentialMeta
+	leases map[string]*Lease
+}
+
+// credentialMeta is the persisted, secret-free part of a version.
+type credentialMeta struct {
+	Version          uint64          `json:"version"`
+	ProfileID        string          `json:"profileId"`
+	State            credentialState `json:"state"`
+	GraphRevision    uint64          `json:"graphRevision"`
+	AuthMethod       string          `json:"authMethod"`
+	Fingerprint      string          `json:"fingerprint"`
+	RunnerGeneration uint64          `json:"runnerGeneration"`
+	StagedAt         time.Time       `json:"stagedAt"`
+	BoundAt          *time.Time      `json:"boundAt,omitempty"`
+	RevokedAt        *time.Time      `json:"revokedAt,omitempty"`
+}
+
+// instanceManifest is the persisted per-instance index.
+type instanceManifest struct {
+	InstanceID   string           `json:"instanceId"`
+	NextVersion  uint64           `json:"nextVersion"`
+	BoundVersion uint64           `json:"boundVersion"`
+	Versions     []credentialMeta `json:"versions"`
+}
+
+// CredentialStoreOption customizes a store (tests inject the clock).
+type CredentialStoreOption func(*CredentialStore)
+
+// WithClock overrides the store clock. It exists for tests only.
+func WithClock(now func() time.Time) CredentialStoreOption {
+	return func(s *CredentialStore) {
+		if now != nil {
+			s.now = now
+		}
+	}
+}
+
+// WithLogger sets the store logger.
+func WithLogger(log *slog.Logger) CredentialStoreOption {
+	return func(s *CredentialStore) {
+		if log != nil {
+			s.log = log
+		}
+	}
+}
+
+// OpenCredentialStore opens (creating when needed) the credential volume.
+// Loading performs the crash sweep: staged-but-never-bound versions are
+// abandoned, retired versions have no live leases after a restart, and bound
+// versions whose secret file is gone are downgraded to revoked rather than
+// silently serving.
+func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreOption) (*CredentialStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("%w: credential directory is empty", ErrCredentialStore)
+	}
+	if generation == 0 {
+		return nil, fmt.Errorf("%w: runner generation must be non-zero", ErrCredentialStore)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve credential directory: %v", ErrCredentialStore, err)
+	}
+	if err := os.MkdirAll(abs, credentialDirPerm); err != nil {
+		return nil, fmt.Errorf("%w: create credential directory: %v", ErrCredentialStore, err)
+	}
+	if err := os.Chmod(abs, credentialDirPerm); err != nil {
+		return nil, fmt.Errorf("%w: restrict credential directory: %v", ErrCredentialStore, err)
+	}
+	s := &CredentialStore{
+		dir:        abs,
+		generation: generation,
+		stagedTTL:  defaultStagedTTL,
+		maxLease:   defaultMaxLeaseTTL,
+		now:        func() time.Time { return time.Now().UTC() },
+		log:        slog.Default(),
+		instances:  map[string]*instanceCredentials{},
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Generation returns the runner generation this store is bound to.
+func (s *CredentialStore) Generation() uint64 { return s.generation }
+
+// Dir returns the credential volume root (used for container setup checks).
+func (s *CredentialStore) Dir() string { return s.dir }
+
+func (s *CredentialStore) load() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return fmt.Errorf("%w: read credential directory: %v", ErrCredentialStore, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "i-") {
+			continue
+		}
+		dir := filepath.Join(s.dir, entry.Name())
+		raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Orphaned directory (crash between mkdir and manifest write):
+				// remove any secret files so nothing unaccounted for survives.
+				s.removeOrphanSecrets(dir)
+				continue
+			}
+			return fmt.Errorf("%w: read credential manifest: %v", ErrCredentialStore, err)
+		}
+		var manifest instanceManifest
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return fmt.Errorf("%w: decode credential manifest: %v", ErrCredentialStore, err)
+		}
+		inst := &instanceCredentials{
+			instanceID:   manifest.InstanceID,
+			nextVersion:  manifest.NextVersion,
+			boundVersion: manifest.BoundVersion,
+			versions:     map[uint64]*credentialVersion{},
+		}
+		if inst.instanceID == "" {
+			continue
+		}
+		dirty := false
+		for _, meta := range manifest.Versions {
+			switch meta.State {
+			case credentialStaged:
+				// Never durable: this stage was interrupted by a crash.
+				s.removeSecret(dir, meta.Version)
+				dirty = true
+				continue
+			case credentialRetired:
+				// Leases are in-memory; after a restart none can be live.
+				s.removeSecret(dir, meta.Version)
+				dirty = true
+				continue
+			case credentialRevoked:
+				s.removeSecret(dir, meta.Version)
+				inst.versions[meta.Version] = &credentialVersion{credentialMeta: meta, leases: map[string]*Lease{}}
+			case credentialBound:
+				if _, err := os.Stat(s.secretPath(dir, meta.Version)); err != nil {
+					// The durable reference outlived its secret: surface it as
+					// revoked instead of failing the whole volume.
+					meta.State = credentialRevoked
+					meta.RevokedAt = ptrTime(s.now())
+					dirty = true
+					if inst.boundVersion == meta.Version {
+						inst.boundVersion = 0
+					}
+					s.log.Warn("acprunner credential secret missing on load; marking version revoked",
+						"instance", manifest.InstanceID, "version", meta.Version)
+				}
+				inst.versions[meta.Version] = &credentialVersion{credentialMeta: meta, leases: map[string]*Lease{}}
+			default:
+				dirty = true
+			}
+		}
+		if inst.nextVersion == 0 {
+			inst.nextVersion = 1
+			dirty = true
+		}
+		if len(inst.versions) == 0 {
+			// Everything in this instance was abandoned during the crash.
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		s.instances[inst.instanceID] = inst
+		if dirty {
+			s.saveInstance(inst)
+		}
+	}
+	return nil
+}
+
+func (s *CredentialStore) removeOrphanSecrets(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".secret") || strings.HasSuffix(name, ".tmp") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+// Stage writes one write-only secret version. The secret is fingerprinted for
+// correlation and never returned.
+func (s *CredentialStore) Stage(req StageRequest) (CredentialInfo, error) {
+	if strings.TrimSpace(req.InstanceID) == "" {
+		return CredentialInfo{}, fmt.Errorf("%w: instance id is empty", ErrCredentialStore)
+	}
+	if strings.TrimSpace(req.ProfileID) == "" {
+		return CredentialInfo{}, fmt.Errorf("%w: profile id is empty", ErrCredentialStore)
+	}
+	if req.Secret == "" {
+		return CredentialInfo{}, ErrSecretEmpty
+	}
+	if len(req.Secret) > maxSecretBytes {
+		return CredentialInfo{}, ErrSecretTooLarge
+	}
+	if strings.ContainsAny(req.Secret, "\x00\n\r") {
+		return CredentialInfo{}, fmt.Errorf("%w: secret contains control characters", ErrSecretEmpty)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return CredentialInfo{}, ErrCredentialStore
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		inst = &instanceCredentials{instanceID: req.InstanceID, nextVersion: 1, versions: map[uint64]*credentialVersion{}}
+		s.instances[req.InstanceID] = inst
+	}
+	version := inst.nextVersion
+	if version == 0 {
+		version = 1
+	}
+	now := s.now()
+	meta := credentialMeta{
+		Version:          version,
+		ProfileID:        req.ProfileID,
+		State:            credentialStaged,
+		GraphRevision:    req.GraphRevision,
+		AuthMethod:       req.AuthMethod,
+		Fingerprint:      secretFingerprint(req.Secret),
+		RunnerGeneration: s.generation,
+		StagedAt:         now,
+	}
+	dir := s.instanceDir(req.InstanceID)
+	if err := os.MkdirAll(dir, credentialDirPerm); err != nil {
+		return CredentialInfo{}, fmt.Errorf("%w: create instance credential directory: %v", ErrCredentialStore, err)
+	}
+	if err := writeSecretFile(s.secretPath(dir, version), []byte(req.Secret)); err != nil {
+		return CredentialInfo{}, err
+	}
+	inst.nextVersion = version + 1
+	inst.versions[version] = &credentialVersion{credentialMeta: meta, leases: map[string]*Lease{}}
+	if err := s.saveInstance(inst); err != nil {
+		delete(inst.versions, version)
+		inst.nextVersion = version
+		s.removeSecret(dir, version)
+		return CredentialInfo{}, err
+	}
+	return infoOf(inst, inst.versions[version]), nil
+}
+
+// Bind activates a staged version. Binding a new version retires the previous
+// bound version: it keeps serving turns that already hold leases, refuses new
+// ones, and is removed once its leases drain.
+func (s *CredentialStore) Bind(req BindRequest) (CredentialInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return CredentialInfo{}, ErrCredentialStore
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		return CredentialInfo{}, ErrCredentialNotFound
+	}
+	ver := inst.versions[req.Version]
+	if ver == nil {
+		return CredentialInfo{}, ErrCredentialNotFound
+	}
+	switch ver.State {
+	case credentialBound:
+		if ver.GraphRevision != req.GraphRevision {
+			return CredentialInfo{}, ErrGraphRevision
+		}
+		return infoOf(inst, ver), nil
+	case credentialStaged:
+	case credentialRevoked:
+		return CredentialInfo{}, ErrCredentialRevoked
+	default:
+		return CredentialInfo{}, ErrCredentialNotStaged
+	}
+	if ver.GraphRevision != req.GraphRevision {
+		return CredentialInfo{}, ErrGraphRevision
+	}
+	now := s.now()
+	if old := inst.versions[inst.boundVersion]; old != nil && old.Version != ver.Version {
+		old.State = credentialRetired
+	}
+	ver.State = credentialBound
+	ver.BoundAt = ptrTime(now)
+	inst.boundVersion = ver.Version
+	if err := s.saveInstance(inst); err != nil {
+		return CredentialInfo{}, err
+	}
+	s.collectDrained(inst, nil)
+	return infoOf(inst, ver), nil
+}
+
+// Revoke erases the secret of one version (or of every version of an instance)
+// and returns the leases that must be cancelled. It cancels only matching
+// instance/version leases: turns on a rotated replacement keep running.
+func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return RevokeResult{}, ErrCredentialStore
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		return RevokeResult{}, ErrCredentialNotFound
+	}
+	res := RevokeResult{InstanceProvided: true}
+	targets := make([]*credentialVersion, 0, len(inst.versions))
+	if req.Version != 0 {
+		ver := inst.versions[req.Version]
+		if ver == nil {
+			return RevokeResult{}, ErrCredentialNotFound
+		}
+		targets = append(targets, ver)
+	} else {
+		versions := make([]uint64, 0, len(inst.versions))
+		for v := range inst.versions {
+			versions = append(versions, v)
+		}
+		sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+		for _, v := range versions {
+			targets = append(targets, inst.versions[v])
+		}
+	}
+	now := s.now()
+	dir := s.instanceDir(req.InstanceID)
+	allRevoked := true
+	for _, ver := range targets {
+		if ver.State == credentialRevoked {
+			res.Info = append(res.Info, infoOf(inst, ver))
+			continue
+		}
+		allRevoked = false
+		ver.State = credentialRevoked
+		ver.RevokedAt = ptrTime(now)
+		if inst.boundVersion == ver.Version {
+			inst.boundVersion = 0
+		}
+		for id, lease := range ver.leases {
+			res.CancelledLeases = append(res.CancelledLeases, *lease)
+			delete(ver.leases, id)
+		}
+		s.removeSecret(dir, ver.Version)
+		res.Info = append(res.Info, infoOf(inst, ver))
+	}
+	sort.Slice(res.CancelledLeases, func(i, j int) bool {
+		if res.CancelledLeases[i].InstanceID != res.CancelledLeases[j].InstanceID {
+			return res.CancelledLeases[i].InstanceID < res.CancelledLeases[j].InstanceID
+		}
+		return res.CancelledLeases[i].Version < res.CancelledLeases[j].Version
+	})
+	res.AlreadyRevoked = allRevoked && len(targets) > 0
+	if err := s.saveInstance(inst); err != nil {
+		return RevokeResult{}, err
+	}
+	return res, nil
+}
+
+// AcquireLease takes a generation-scoped lease on a bound version for one
+// turn. Retired versions refuse new leases (they only drain existing turns),
+// and revoked versions refuse every lease.
+func (s *CredentialStore) AcquireLease(req LeaseRequest) (Lease, error) {
+	if req.TTL <= 0 || req.TTL > s.maxLease {
+		return Lease{}, ErrLeaseTTL
+	}
+	if strings.TrimSpace(req.Owner) == "" {
+		return Lease{}, fmt.Errorf("%w: lease owner is empty", ErrCredentialStore)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Lease{}, ErrCredentialStore
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		return Lease{}, ErrCredentialNotFound
+	}
+	ver := inst.versions[req.Version]
+	if ver == nil {
+		return Lease{}, ErrCredentialNotFound
+	}
+	switch ver.State {
+	case credentialBound:
+	case credentialRetired:
+		return Lease{}, ErrCredentialNotBound
+	case credentialRevoked:
+		return Lease{}, ErrCredentialRevoked
+	default:
+		return Lease{}, ErrCredentialNotBound
+	}
+	if req.ProfileID != "" && ver.ProfileID != req.ProfileID {
+		return Lease{}, ErrCredentialProfile
+	}
+	id, err := randomID()
+	if err != nil {
+		return Lease{}, err
+	}
+	now := s.now()
+	lease := &Lease{
+		ID:         id,
+		InstanceID: req.InstanceID,
+		Version:    req.Version,
+		ProfileID:  ver.ProfileID,
+		Owner:      req.Owner,
+		Generation: s.generation,
+		AcquiredAt: now,
+		ExpiresAt:  now.Add(req.TTL),
+	}
+	ver.leases[id] = lease
+	return *lease, nil
+}
+
+// RenewLease extends a live lease. Only the owner generation may renew.
+func (s *CredentialStore) RenewLease(leaseID string, ttl time.Duration) (Lease, error) {
+	if ttl <= 0 || ttl > s.maxLease {
+		return Lease{}, ErrLeaseTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ver, lease, err := s.findLeaseLocked(leaseID)
+	if err != nil {
+		return Lease{}, err
+	}
+	now := s.now()
+	if !now.Before(lease.ExpiresAt) {
+		delete(ver.leases, leaseID)
+		return Lease{}, ErrLeaseExpired
+	}
+	lease.ExpiresAt = now.Add(ttl)
+	return *lease, nil
+}
+
+// ReleaseLease releases a lease and garbage-collects a retired version whose
+// last lease just drained.
+func (s *CredentialStore) ReleaseLease(leaseID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ver, lease, err := s.findLeaseLocked(leaseID)
+	if err != nil {
+		return
+	}
+	delete(ver.leases, leaseID)
+	inst := s.instances[lease.InstanceID]
+	if inst != nil {
+		s.collectDrained(inst, nil)
+	}
+}
+
+// Secret returns a copy of the secret behind a live lease. The caller owns the
+// returned bytes and must zero them after use. Only bound (or draining
+// retired) versions with a matching live lease can yield a secret.
+func (s *CredentialStore) Secret(leaseID string) ([]byte, CredentialInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, CredentialInfo{}, ErrCredentialStore
+	}
+	ver, lease, err := s.findLeaseLocked(leaseID)
+	if err != nil {
+		return nil, CredentialInfo{}, err
+	}
+	if !s.now().Before(lease.ExpiresAt) {
+		delete(ver.leases, leaseID)
+		return nil, CredentialInfo{}, ErrLeaseExpired
+	}
+	if ver.State == credentialRevoked {
+		return nil, CredentialInfo{}, ErrCredentialRevoked
+	}
+	dir := s.instanceDir(lease.InstanceID)
+	raw, err := os.ReadFile(s.secretPath(dir, ver.Version))
+	if err != nil {
+		return nil, CredentialInfo{}, fmt.Errorf("%w: read credential secret: %v", ErrCredentialStore, err)
+	}
+	inst := s.instances[lease.InstanceID]
+	return raw, infoOf(inst, ver), nil
+}
+
+// Status reports one instance without exposing secrets.
+func (s *CredentialStore) Status(instanceID string) (CredentialStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.instances[instanceID]
+	if inst == nil {
+		return CredentialStatus{}, ErrCredentialNotFound
+	}
+	return statusOf(inst), nil
+}
+
+// StatusAll reports every instance, ordered by instance ID.
+func (s *CredentialStore) StatusAll() []CredentialStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0, len(s.instances))
+	for id := range s.instances {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]CredentialStatus, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, statusOf(s.instances[id]))
+	}
+	return out
+}
+
+// Reconcile checks the store against the durable references the gateway holds.
+// It removes abandoned stages and unreferenced versions that have no live
+// lease, reports references the runner cannot satisfy, and returns leases that
+// outlived their TTL so the caller can cancel those turns.
+func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ReconcileResult{}, ErrCredentialStore
+	}
+	now := s.now()
+	referenced := make(map[string]CredentialReference, len(req.References))
+	for _, ref := range req.References {
+		referenced[refKey(ref.InstanceID, ref.Version)] = ref
+	}
+	var res ReconcileResult
+	ids := make([]string, 0, len(s.instances))
+	for id := range s.instances {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		inst := s.instances[id]
+		versions := make([]uint64, 0, len(inst.versions))
+		for v := range inst.versions {
+			versions = append(versions, v)
+		}
+		sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+		for _, v := range versions {
+			ver := inst.versions[v]
+			ref, ok := referenced[refKey(id, v)]
+			switch {
+			case ver.State == credentialStaged:
+				if s.generation != ver.RunnerGeneration || now.Sub(ver.StagedAt) >= s.stagedTTL {
+					s.dropVersion(inst, ver)
+					res.Removed = append(res.Removed, infoOf(inst, ver))
+					res.RemovedSecrets++
+					continue
+				}
+			case ver.State == credentialRevoked:
+				if !ok {
+					s.dropVersion(inst, ver)
+					res.Removed = append(res.Removed, infoOf(inst, ver))
+					continue
+				}
+			default:
+				if !ok {
+					if len(ver.leases) == 0 {
+						s.dropVersion(inst, ver)
+						res.Removed = append(res.Removed, infoOf(inst, ver))
+						res.RemovedSecrets++
+						continue
+					}
+					ver.State = credentialRetired
+					res.Retained = append(res.Retained, infoOf(inst, ver))
+					continue
+				}
+				if ref.GraphRevision != 0 && ver.GraphRevision != ref.GraphRevision {
+					res.Mismatched = append(res.Mismatched, ref)
+				}
+				res.Retained = append(res.Retained, infoOf(inst, ver))
+			}
+		}
+	}
+	for key, ref := range referenced {
+		found := false
+		if inst := s.instances[ref.InstanceID]; inst != nil {
+			if ver := inst.versions[ref.Version]; ver != nil && ver.State != credentialRevoked {
+				found = true
+			}
+		}
+		if !found {
+			res.Missing = append(res.Missing, referenced[key])
+		}
+	}
+	for _, inst := range s.instances {
+		for _, ver := range inst.versions {
+			for id, lease := range ver.leases {
+				if !now.Before(lease.ExpiresAt) {
+					res.ExpiredLeases = append(res.ExpiredLeases, *lease)
+					delete(ver.leases, id)
+				}
+			}
+		}
+	}
+	sort.Slice(res.ExpiredLeases, func(i, j int) bool { return res.ExpiredLeases[i].ID < res.ExpiredLeases[j].ID })
+	sort.Slice(res.Missing, func(i, j int) bool {
+		if res.Missing[i].InstanceID != res.Missing[j].InstanceID {
+			return res.Missing[i].InstanceID < res.Missing[j].InstanceID
+		}
+		return res.Missing[i].Version < res.Missing[j].Version
+	})
+	if err := s.saveAllLocked(); err != nil {
+		return ReconcileResult{}, err
+	}
+	return res, nil
+}
+
+// Sweep expires overdue leases, reclaims stale stages and removes drained
+// retired versions. The server calls it periodically.
+func (s *CredentialStore) Sweep() []Lease {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	now := s.now()
+	var expired []Lease
+	for _, inst := range s.instances {
+		for _, ver := range inst.versions {
+			for id, lease := range ver.leases {
+				if !now.Before(lease.ExpiresAt) {
+					expired = append(expired, *lease)
+					delete(ver.leases, id)
+				}
+			}
+			if ver.State == credentialStaged && now.Sub(ver.StagedAt) >= s.stagedTTL {
+				s.dropVersion(inst, ver)
+			}
+			if ver.State == credentialRetired && len(ver.leases) == 0 {
+				s.dropVersion(inst, ver)
+			}
+		}
+	}
+	sort.Slice(expired, func(i, j int) bool { return expired[i].ID < expired[j].ID })
+	if len(expired) > 0 {
+		_ = s.saveAllLocked()
+	}
+	return expired
+}
+
+// Close marks the store closed. Secrets remain on disk for the next
+// generation; only live leases are dropped.
+func (s *CredentialStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	for _, inst := range s.instances {
+		for _, ver := range inst.versions {
+			ver.leases = map[string]*Lease{}
+		}
+	}
+	return nil
+}
+
+// --- internals ------------------------------------------------------------
+
+func (s *CredentialStore) findLeaseLocked(leaseID string) (*credentialVersion, *Lease, error) {
+	if s.closed {
+		return nil, nil, ErrCredentialStore
+	}
+	for _, inst := range s.instances {
+		for _, ver := range inst.versions {
+			if lease, ok := ver.leases[leaseID]; ok {
+				if lease.Generation != s.generation {
+					return nil, nil, ErrLeaseGeneration
+				}
+				return ver, lease, nil
+			}
+		}
+	}
+	return nil, nil, ErrLeaseNotFound
+}
+
+func (s *CredentialStore) collectDrained(inst *instanceCredentials, keep *credentialVersion) {
+	for _, ver := range inst.versions {
+		if ver == keep {
+			continue
+		}
+		if ver.State == credentialRetired && len(ver.leases) == 0 {
+			s.dropVersion(inst, ver)
+		}
+	}
+}
+
+func (s *CredentialStore) dropVersion(inst *instanceCredentials, ver *credentialVersion) {
+	s.removeSecret(s.instanceDir(inst.instanceID), ver.Version)
+	if inst.boundVersion == ver.Version {
+		inst.boundVersion = 0
+	}
+	delete(inst.versions, ver.Version)
+}
+
+func (s *CredentialStore) removeSecret(dir string, version uint64) {
+	_ = os.Remove(s.secretPath(dir, version))
+}
+
+func (s *CredentialStore) instanceDir(instanceID string) string {
+	sum := sha256.Sum256([]byte(instanceID))
+	return filepath.Join(s.dir, "i-"+hex.EncodeToString(sum[:12]))
+}
+
+func (s *CredentialStore) secretPath(dir string, version uint64) string {
+	return filepath.Join(dir, fmt.Sprintf("v%06d.secret", version))
+}
+
+func (s *CredentialStore) saveAllLocked() error {
+	ids := make([]string, 0, len(s.instances))
+	for id := range s.instances {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err := s.saveInstance(s.instances[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *CredentialStore) saveInstance(inst *instanceCredentials) error {
+	manifest := instanceManifest{
+		InstanceID:   inst.instanceID,
+		NextVersion:  inst.nextVersion,
+		BoundVersion: inst.boundVersion,
+		Versions:     make([]credentialMeta, 0, len(inst.versions)),
+	}
+	versions := make([]uint64, 0, len(inst.versions))
+	for v := range inst.versions {
+		versions = append(versions, v)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	for _, v := range versions {
+		manifest.Versions = append(manifest.Versions, inst.versions[v].credentialMeta)
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%w: encode credential manifest: %v", ErrCredentialStore, err)
+	}
+	dir := s.instanceDir(inst.instanceID)
+	if err := os.MkdirAll(dir, credentialDirPerm); err != nil {
+		return fmt.Errorf("%w: create instance credential directory: %v", ErrCredentialStore, err)
+	}
+	return writeFileAtomic(filepath.Join(dir, "state.json"), raw)
+}
+
+func infoOf(inst *instanceCredentials, ver *credentialVersion) CredentialInfo {
+	info := CredentialInfo{
+		InstanceID:       inst.instanceID,
+		ProfileID:        ver.ProfileID,
+		Version:          ver.Version,
+		State:            ver.State,
+		GraphRevision:    ver.GraphRevision,
+		AuthMethod:       ver.AuthMethod,
+		Fingerprint:      ver.Fingerprint,
+		RunnerGeneration: ver.RunnerGeneration,
+		StagedAt:         ver.StagedAt,
+		BoundAt:          ver.BoundAt,
+		RevokedAt:        ver.RevokedAt,
+		Leases:           len(ver.leases),
+	}
+	return info
+}
+
+func statusOf(inst *instanceCredentials) CredentialStatus {
+	versions := make([]uint64, 0, len(inst.versions))
+	for v := range inst.versions {
+		versions = append(versions, v)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	status := CredentialStatus{InstanceID: inst.instanceID, BoundVersion: inst.boundVersion}
+	for _, v := range versions {
+		status.Versions = append(status.Versions, infoOf(inst, inst.versions[v]))
+	}
+	return status
+}
+
+func secretFingerprint(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:8])
+}
+
+func writeSecretFile(path string, secret []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, credentialFilePerm)
+	if err != nil {
+		return fmt.Errorf("%w: create credential secret: %v", ErrCredentialStore, err)
+	}
+	if err := f.Chmod(credentialFilePerm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: restrict credential secret: %v", ErrCredentialStore, err)
+	}
+	if _, err := f.Write(secret); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: write credential secret: %v", ErrCredentialStore, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: sync credential secret: %v", ErrCredentialStore, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: close credential secret: %v", ErrCredentialStore, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: publish credential secret: %v", ErrCredentialStore, err)
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+func writeFileAtomic(path string, payload []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, credentialFilePerm)
+	if err != nil {
+		return fmt.Errorf("%w: create credential manifest: %v", ErrCredentialStore, err)
+	}
+	if err := f.Chmod(credentialFilePerm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: restrict credential manifest: %v", ErrCredentialStore, err)
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: write credential manifest: %v", ErrCredentialStore, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: sync credential manifest: %v", ErrCredentialStore, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: close credential manifest: %v", ErrCredentialStore, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: publish credential manifest: %v", ErrCredentialStore, err)
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
+func refKey(instanceID string, version uint64) string {
+	return fmt.Sprintf("%s#%d", instanceID, version)
+}
+
+func randomID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("%w: generate lease id: %v", ErrCredentialStore, err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }

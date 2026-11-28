@@ -1,0 +1,577 @@
+package acprunner
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	credInstanceA = "instance-a"
+	credInstanceB = "instance-b"
+	credProfile   = "opencode"
+	credSecretA   = "sk-credential-a-0123456789"
+	credSecretB   = "sk-credential-b-9876543210"
+)
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func newCredentialStore(t *testing.T, dir string, generation uint64, clock *fakeClock) *CredentialStore {
+	t.Helper()
+	if dir == "" {
+		dir = filepath.Join(t.TempDir(), "credential-volume")
+	}
+	store, err := OpenCredentialStore(dir, generation, WithClock(clock.Now))
+	if err != nil {
+		t.Fatalf("open credential store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func stageAndBind(t *testing.T, store *CredentialStore, instanceID, profileID, secret string, revision uint64) CredentialInfo {
+	t.Helper()
+	staged, err := store.Stage(StageRequest{
+		InstanceID:    instanceID,
+		ProfileID:     profileID,
+		AuthMethod:    "api-key",
+		Secret:        secret,
+		GraphRevision: revision,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	bound, err := store.Bind(BindRequest{InstanceID: instanceID, Version: staged.Version, GraphRevision: revision})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	return bound
+}
+
+func TestStageIsWriteOnly(t *testing.T) {
+	clock := newFakeClock()
+	root := t.TempDir()
+	store := newCredentialStore(t, root, 1, clock)
+	staged, err := store.Stage(StageRequest{
+		InstanceID:    credInstanceA,
+		ProfileID:     credProfile,
+		AuthMethod:    "api-key",
+		Secret:        credSecretA,
+		GraphRevision: 3,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if staged.State != credentialStaged {
+		t.Fatalf("state = %q, want staged", staged.State)
+	}
+	if staged.Fingerprint == "" || strings.Contains(staged.Fingerprint, credSecretA) {
+		t.Fatalf("fingerprint = %q", staged.Fingerprint)
+	}
+	if len(staged.Fingerprint) != 16 {
+		t.Fatalf("fingerprint length = %d, want 16", len(staged.Fingerprint))
+	}
+	raw, err := json.Marshal(staged)
+	if err != nil {
+		t.Fatalf("marshal info: %v", err)
+	}
+	if strings.Contains(string(raw), credSecretA) {
+		t.Fatalf("credential info serialized the secret")
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	raw, _ = json.Marshal(status)
+	if strings.Contains(string(raw), credSecretA) {
+		t.Fatalf("status serialized the secret")
+	}
+
+	// The secret exists only in the protected volume, with owner-only modes.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("read volume: %v", err)
+	}
+	if len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("volume entries = %+v", entries)
+	}
+	info, err := os.Stat(filepath.Join(root, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("stat instance dir: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("instance dir mode = %v, want 0700", info.Mode().Perm())
+	}
+	files, _ := os.ReadDir(filepath.Join(root, entries[0].Name()))
+	sawSecret := false
+	for _, f := range files {
+		path := filepath.Join(root, entries[0].Name(), f.Name())
+		stat, err := f.Info()
+		if err != nil {
+			continue
+		}
+		if stat.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %v, want 0600", f.Name(), stat.Mode().Perm())
+		}
+		body, _ := os.ReadFile(path)
+		if strings.Contains(string(body), credSecretA) {
+			sawSecret = true
+			if !strings.HasSuffix(f.Name(), ".secret") {
+				t.Fatalf("%s contains the secret", f.Name())
+			}
+		}
+	}
+	if !sawSecret {
+		t.Fatalf("secret file was not written")
+	}
+}
+
+func TestStageValidation(t *testing.T) {
+	store := newCredentialStore(t, "", 1, newFakeClock())
+	cases := []struct {
+		name string
+		req  StageRequest
+		want error
+	}{
+		{"empty secret", StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: ""}, ErrSecretEmpty},
+		{"control characters", StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: "sk\nkey"}, ErrSecretEmpty},
+		{"oversized", StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: strings.Repeat("x", maxSecretBytes+1)}, ErrSecretTooLarge},
+		{"missing instance", StageRequest{ProfileID: credProfile, Secret: credSecretA}, ErrCredentialStore},
+		{"missing profile", StageRequest{InstanceID: credInstanceA, Secret: credSecretA}, ErrCredentialStore},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.Stage(tc.req); !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBindLifecycle(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	staged, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretA, GraphRevision: 5})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, Owner: "turn-1", TTL: time.Hour}); !errors.Is(err, ErrCredentialNotBound) {
+		t.Fatalf("lease on staged version error = %v, want ErrCredentialNotBound", err)
+	}
+	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 6}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("bind with a stale revision error = %v, want ErrGraphRevision", err)
+	}
+	bound, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 5})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if bound.State != credentialBound || bound.BoundAt == nil {
+		t.Fatalf("bound info = %+v", bound)
+	}
+	if again, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 5}); err != nil || again.State != credentialBound {
+		t.Fatalf("idempotent bind = %+v, %v", again, err)
+	}
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, ProfileID: credProfile, Owner: "turn-1", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	if lease.Generation != 1 || lease.Owner != "turn-1" {
+		t.Fatalf("lease = %+v", lease)
+	}
+	secret, info, err := store.Secret(lease.ID)
+	if err != nil {
+		t.Fatalf("read secret: %v", err)
+	}
+	if string(secret) != credSecretA {
+		t.Fatalf("secret mismatch")
+	}
+	if info.Fingerprint != staged.Fingerprint {
+		t.Fatalf("lease secret fingerprint changed")
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, ProfileID: "other-profile", Owner: "turn-2", TTL: time.Hour}); !errors.Is(err, ErrCredentialProfile) {
+		t.Fatalf("cross-profile lease error = %v, want ErrCredentialProfile", err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, Owner: "turn-2", TTL: 0}); !errors.Is(err, ErrLeaseTTL) {
+		t.Fatalf("zero TTL error = %v, want ErrLeaseTTL", err)
+	}
+}
+
+func TestLeaseIsGenerationScoped(t *testing.T) {
+	clock := newFakeClock()
+	dir := filepath.Join(t.TempDir(), "volume")
+	first := newCredentialStore(t, dir, 11, clock)
+	staged := stageAndBind(t, first, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := first.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, Owner: "turn-1", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	// A restarted runner has a new generation: the old lease cannot be used.
+	second := newCredentialStore(t, dir, 12, clock)
+	if _, _, err := second.Secret(lease.ID); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("stale-generation secret error = %v, want ErrLeaseNotFound", err)
+	}
+	fresh, err := second.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, Owner: "turn-2", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire after restart: %v", err)
+	}
+	if fresh.Generation != 12 {
+		t.Fatalf("lease generation = %d, want 12", fresh.Generation)
+	}
+}
+
+func TestRotateDrainAndRevokeScope(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	v1 := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	leaseV1, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v1.Version, Owner: "turn-v1", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire v1: %v", err)
+	}
+	// Rotation: v2 binds, v1 drains.
+	staged2, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretB, GraphRevision: 2})
+	if err != nil {
+		t.Fatalf("stage v2: %v", err)
+	}
+	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged2.Version, GraphRevision: 2})
+	if err != nil {
+		t.Fatalf("bind v2: %v", err)
+	}
+	if v2.Version == v1.Version {
+		t.Fatalf("versions are not distinct")
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v1.Version, Owner: "turn-new", TTL: time.Hour}); !errors.Is(err, ErrCredentialNotBound) {
+		t.Fatalf("new lease on retired version error = %v, want ErrCredentialNotBound", err)
+	}
+	leaseV2, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v2.Version, Owner: "turn-v2", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire v2: %v", err)
+	}
+	// The retired version still serves its live turn.
+	if secret, _, err := store.Secret(leaseV1.ID); err != nil || string(secret) != credSecretA {
+		t.Fatalf("retired version secret = %q, %v", secret, err)
+	}
+
+	res, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA, Version: v2.Version})
+	if err != nil {
+		t.Fatalf("revoke v2: %v", err)
+	}
+	if len(res.CancelledLeases) != 1 || res.CancelledLeases[0].Owner != "turn-v2" {
+		t.Fatalf("revoke cancelled leases = %+v, want only turn-v2", res.CancelledLeases)
+	}
+	if _, _, err := store.Secret(leaseV2.ID); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("revoked version secret error = %v", err)
+	}
+	if secret, _, err := store.Secret(leaseV1.ID); err != nil || string(secret) != credSecretA {
+		t.Fatalf("revoking v2 disturbed v1: %q, %v", secret, err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v2.Version, Owner: "turn-x", TTL: time.Hour}); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("lease on revoked version error = %v, want ErrCredentialRevoked", err)
+	}
+	res, err = store.Revoke(RevokeRequest{InstanceID: credInstanceA, Version: v1.Version})
+	if err != nil {
+		t.Fatalf("revoke v1: %v", err)
+	}
+	if len(res.CancelledLeases) != 1 || res.CancelledLeases[0].Owner != "turn-v1" {
+		t.Fatalf("revoke v1 leases = %+v", res.CancelledLeases)
+	}
+	if res, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA, Version: v1.Version}); err != nil || !res.AlreadyRevoked {
+		t.Fatalf("idempotent revoke = %+v, %v", res, err)
+	}
+}
+
+func TestRetiredVersionCollectedAfterLeaseDrain(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	v1 := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v1.Version, Owner: "turn-1", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	v2 := stageAndBind(t, store, credInstanceA, credProfile, credSecretB, 2)
+	if v2.Version == v1.Version {
+		t.Fatalf("versions are not distinct")
+	}
+	store.ReleaseLease(lease.ID)
+	status, err := store.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	for _, v := range status.Versions {
+		if v.Version == v1.Version {
+			t.Fatalf("drained retired version still present: %+v", status.Versions)
+		}
+	}
+	if status.BoundVersion != v2.Version {
+		t.Fatalf("bound version = %d, want %d", status.BoundVersion, v2.Version)
+	}
+}
+
+func TestReconcileDropsAbandonedStageAfterCrash(t *testing.T) {
+	clock := newFakeClock()
+	dir := filepath.Join(t.TempDir(), "volume")
+	first := newCredentialStore(t, dir, 1, clock)
+	if _, err := first.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretA, GraphRevision: 1}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	// Simulate a crash between stage and bind: a new generation loads the
+	// volume and must not keep the abandoned secret.
+	second := newCredentialStore(t, dir, 2, clock)
+	if _, err := second.Status(credInstanceA); !errors.Is(err, ErrCredentialNotFound) {
+		t.Fatalf("abandoned stage survived restart: %v", err)
+	}
+	var secrets int
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasSuffix(path, ".secret") {
+			secrets++
+		}
+		return nil
+	})
+	if secrets != 0 {
+		t.Fatalf("abandoned secret file survived: %d", secrets)
+	}
+}
+
+func TestReconcileDropsStageByTTL(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	staged, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretA, GraphRevision: 1})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	res, err := store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Removed) != 0 {
+		t.Fatalf("fresh stage was reclaimed too early: %+v", res.Removed)
+	}
+	clock.Advance(defaultStagedTTL + time.Second)
+	res, err = store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Removed) != 1 || res.Removed[0].Version != staged.Version {
+		t.Fatalf("stale stage not reclaimed: %+v", res.Removed)
+	}
+	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 1}); !errors.Is(err, ErrCredentialNotFound) {
+		t.Fatalf("bind of a reclaimed stage error = %v", err)
+	}
+}
+
+func TestBoundCredentialSurvivesRestart(t *testing.T) {
+	clock := newFakeClock()
+	dir := filepath.Join(t.TempDir(), "volume")
+	first := newCredentialStore(t, dir, 1, clock)
+	bound := stageAndBind(t, first, credInstanceA, credProfile, credSecretA, 9)
+	_ = first.Close()
+
+	second := newCredentialStore(t, dir, 2, clock)
+	status, err := second.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status after restart: %v", err)
+	}
+	if status.BoundVersion != bound.Version {
+		t.Fatalf("bound version after restart = %d, want %d", status.BoundVersion, bound.Version)
+	}
+	lease, err := second.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-restart", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire after restart: %v", err)
+	}
+	secret, _, err := second.Secret(lease.ID)
+	if err != nil || string(secret) != credSecretA {
+		t.Fatalf("secret after restart = %q, %v", secret, err)
+	}
+}
+
+func TestReconcileReportsMissingAndMismatched(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 7)
+	res, err := store.Reconcile(ReconcileRequest{References: []CredentialReference{
+		{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 7, ProfileID: credProfile},
+		{InstanceID: credInstanceB, Version: 1, GraphRevision: 7, ProfileID: credProfile},
+	}})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Retained) != 1 || res.Retained[0].Version != bound.Version {
+		t.Fatalf("retained = %+v", res.Retained)
+	}
+	if len(res.Missing) != 1 || res.Missing[0].InstanceID != credInstanceB {
+		t.Fatalf("missing = %+v", res.Missing)
+	}
+	if len(res.Mismatched) != 0 {
+		t.Fatalf("mismatched = %+v", res.Mismatched)
+	}
+	res, err = store.Reconcile(ReconcileRequest{References: []CredentialReference{
+		{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 8, ProfileID: credProfile},
+	}})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Mismatched) != 1 {
+		t.Fatalf("revision mismatch not reported: %+v", res)
+	}
+}
+
+func TestReconcileRemovesUnreferencedBoundVersion(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-live", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	res, err := store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Removed) != 0 || len(res.Retained) != 1 {
+		t.Fatalf("live lease version was removed or not retained: %+v", res)
+	}
+	// Releasing the last lease drains the retained version immediately.
+	store.ReleaseLease(lease.ID)
+	status, err := store.Status(credInstanceA)
+	if err == nil && len(status.Versions) != 0 {
+		t.Fatalf("drained version still reported: %+v", status.Versions)
+	}
+	res, err = store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.Removed) != 0 {
+		t.Fatalf("already-drained version reported as removed: %+v", res)
+	}
+}
+
+func TestReconcileAndSweepExpireLeases(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-expired", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	clock.Advance(2 * time.Minute)
+	res, err := store.Reconcile(ReconcileRequest{References: []CredentialReference{{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 1}}})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].Owner != "turn-expired" && res.ExpiredLeases[0].ID != lease.ID {
+		t.Fatalf("expired leases = %+v", res.ExpiredLeases)
+	}
+	if _, _, err := store.Secret(lease.ID); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("expired lease secret error = %v", err)
+	}
+
+	lease2, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-sweep", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	clock.Advance(2 * time.Minute)
+	expired := store.Sweep()
+	if len(expired) != 1 || expired[0].ID != lease2.ID {
+		t.Fatalf("sweep expired = %+v", expired)
+	}
+}
+
+func TestRevokeAllVersionsAndTombstone(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 1, clock)
+	v1 := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v1.Version, Owner: "turn-1", TTL: time.Hour}); err != nil {
+		t.Fatalf("acquire v1: %v", err)
+	}
+	staged, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretB, GraphRevision: 2})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 2})
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: v2.Version, Owner: "turn-2", TTL: time.Hour}); err != nil {
+		t.Fatalf("acquire v2: %v", err)
+	}
+	res, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA})
+	if err != nil {
+		t.Fatalf("revoke all: %v", err)
+	}
+	if len(res.Info) != 2 || len(res.CancelledLeases) != 2 {
+		t.Fatalf("revoke all result = %+v", res)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status.BoundVersion != 0 {
+		t.Fatalf("bound version after revoke = %d", status.BoundVersion)
+	}
+	for _, v := range status.Versions {
+		if v.State != credentialRevoked {
+			t.Fatalf("version %d state = %q, want revoked", v.Version, v.State)
+		}
+		if v.Version != v1.Version && v.Version != v2.Version {
+			t.Fatalf("unexpected version %d", v.Version)
+		}
+	}
+	if _, err := store.Revoke(RevokeRequest{InstanceID: "unknown"}); !errors.Is(err, ErrCredentialNotFound) {
+		t.Fatalf("unknown instance revoke error = %v", err)
+	}
+	if _, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA, Version: 99}); !errors.Is(err, ErrCredentialNotFound) {
+		t.Fatalf("unknown version revoke error = %v", err)
+	}
+}
+
+func TestSecretRequiresLiveLease(t *testing.T) {
+	store := newCredentialStore(t, "", 1, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	if _, _, err := store.Secret("not-a-lease"); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("secret without lease error = %v", err)
+	}
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-1", TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	store.ReleaseLease(lease.ID)
+	if _, _, err := store.Secret(lease.ID); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("released lease secret error = %v", err)
+	}
+}
+
+func TestClosedStoreRejectsWork(t *testing.T) {
+	store := newCredentialStore(t, "", 1, newFakeClock())
+	if err := store.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: credSecretA}); !errors.Is(err, ErrCredentialStore) {
+		t.Fatalf("stage on closed store error = %v", err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: 1, Owner: "x", TTL: time.Minute}); !errors.Is(err, ErrCredentialStore) {
+		t.Fatalf("lease on closed store error = %v", err)
+	}
+}

@@ -1,0 +1,88 @@
+# ACP runner example configuration (story 3A contract, 2026-11-28).
+#
+# Copy next to the runner container, keep it read-only, and mount the three
+# mutable paths separately:
+#   credentialDir  -> protected, write-only volume (never shared with agents)
+#   workspaceDir   -> size-limited ephemeral mount (erased per turn)
+#   tls.*          -> runner certificate, key and the bridge CA
+#
+# The private listener must be reachable only by the gateway on the runner
+# network. No consumer, agent or MCP server may reach it.
+#
+# Contract: docs/ACP-RUNNER-RPC.md
+
+runner:
+  # Identity presented in the runner certificate (common name / DNS name).
+  id: acp-runner
+  # Private-network address; never publish this port.
+  listen: 0.0.0.0:38441
+  # The only peer identity allowed the full RPC surface.
+  bridgeIdentity: provider-bridge
+  # 0 derives a fresh generation from process start. Every lease and turn is
+  # tagged with it, so a restart invalidates stale work.
+  generation: 0
+  # Allow the runner certificate itself to call runner/health, so the container
+  # readiness probe needs no bridge credential. Set false to disable.
+  selfHealth: true
+  tls:
+    certFile: /run/secrets/acp-runner/tls.crt
+    keyFile: /run/secrets/acp-runner/tls.key
+    clientCAFile: /run/secrets/acp-runner/bridge-ca.crt
+    serverName: acp-runner
+  credentialDir: /var/lib/acp-runner/credentials
+  workspaceDir: /var/lib/acp-runner/workspaces
+
+limits:
+  startupTimeout: 60s
+  turnTimeout: 15m
+  cancelGrace: 10s
+  killTimeout: 5s
+  permissionTimeout: 20s
+  shutdownGrace: 30s
+  stageTimeout: 15m
+  leaseTTL: 20m
+  maxFrameBytes: 4194304
+  maxUpdatesPerTurn: 200000
+  maxDiagnosticBytes: 65536
+  maxConcurrentTurns: 8
+  maxPromptBytes: 1048576
+
+profiles:
+  - id: opencode
+    # Pinned agent build; see packaging/opencode/ for the digest-verified
+    # image recipe and internal/e2e/acpqualification for the evidence.
+    agentVersion: "2.4.2"
+    executable: /usr/local/bin/opencode
+    args: ["acp"]
+    # Only the staged provider key reaches the agent, as this variable.
+    credentialEnv: OPENCODE_API_KEY
+    authMethods: ["api-key"]
+    # ACP session config option that selects the exact model value.
+    modelConfigId: model
+    promptCaps:
+      text: true
+      # Images only when end-to-end image support has been qualified.
+      image: false
+      # Agent reasoning is exposed to the wire only when verified as public.
+      publicReasoning: false
+    permissionModes:
+      # Deny every agent tool permission prompt (default).
+      deny: true
+      # Allow read-only tools whose every location resolves inside the private
+      # workspace. Never grant terminals, writes or network egress here.
+      workspaceRead: true
+    # Fixed, administrator-supplied environment. {workspace}, {root}, {home},
+    # {db} and {tmp} are substituted per attempt.
+    env:
+      OPENCODE_DB: "{root}/db/opencode.db"
+    # Named variables copied from the runner environment. Do not pass provider
+    # keys here; use credentials. Names ending in _API_KEY/_TOKEN/_SECRET or
+    # containing PASSWORD are rejected.
+    envPassthrough: []
+    # Administrator-vetted MCP servers. HTTP transport only (SSE is not
+    # qualified). The gateway may select a subset by name, never by URL.
+    mcpServers:
+      - name: docs
+        transport: http
+        url: http://mcp.internal:8080/mcp
+        required: false

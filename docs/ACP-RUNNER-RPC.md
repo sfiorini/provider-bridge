@@ -1,0 +1,248 @@
+# ACP runner RPC and credential contract
+
+**Implemented in story 3A (2026-11-28).** This file documents the private
+contract between Provider Bridge and the ACP runner process that
+`internal/acprunner` and `cmd/acp-runner` implement. The normative design is
+[ACP-AND-MODEL-ROUTING-DESIGN.md](ACP-AND-MODEL-ROUTING-DESIGN.md); the
+OpenCode v2.4.2 evidence is in
+[ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md). Packaging
+(story 3B) and the authenticated management endpoints (story 3C) consume this
+contract; they do not extend it.
+
+## Boundary
+
+The runner owns exactly four things: agent processes and their private
+environments, write-only provider credentials, turn lifetime, and the workspace
+erase/reap path. The gateway owns authentication, model identity, wire
+contracts, retries, health and pricing, and is the only party that talks to
+consumers.
+
+The runner package imports only the standard library, the pinned ACP Go SDK
+(`github.com/coder/acp-go-sdk v0.13.5`, ACP protocol v1) and `yaml.v3`. It never
+imports `internal/service`, so the gateway can depend on it without a cycle.
+
+## Configuration
+
+One YAML file:
+
+```yaml
+runner:
+  id: acp-runner-mini              # identity in the runner certificate
+  listen: 10.89.0.2:38441          # private network only
+  bridgeIdentity: provider-bridge  # the only full-access peer identity
+  generation: 0                    # 0 = derive from process start
+  selfHealth: true                 # runner identity may call runner/health
+  tls: {certFile: ..., keyFile: ..., clientCAFile: ..., serverName: ...}
+  credentialDir: /var/lib/acp-runner/credentials   # write-only volume
+  workspaceDir: /var/lib/acp-runner/workspaces     # ephemeral mount
+limits:
+  startupTimeout: 60s
+  turnTimeout: 15m
+  cancelGrace: 10s
+  killTimeout: 5s
+  permissionTimeout: 20s
+  shutdownGrace: 30s
+  stageTimeout: 15m                 # abandoned stage TTL
+  leaseTTL: 20m
+  maxFrameBytes: 4194304
+  maxUpdatesPerTurn: 200000
+  maxDiagnosticBytes: 65536
+  maxConcurrentTurns: 8
+  maxPromptBytes: 1048576
+profiles:
+  - id: opencode
+    agentVersion: "2.4.2"
+    executable: /usr/local/bin/opencode
+    args: ["acp"]
+    credentialEnv: OPENCODE_API_KEY
+    authMethods: ["api-key"]         # unsupported methods are rejected
+    modelConfigId: model
+    promptCaps: {text: true, image: false, publicReasoning: false}
+    permissionModes: {deny: true, workspaceRead: true}
+    env: {}                           # {workspace}/{root}/{home}/{db}/{tmp}
+    envPassthrough: []
+    mcpServers:
+      - {name: docs, transport: http, url: "http://mcp.internal:8080/mcp", required: false}
+```
+
+Validation rejects: a relative executable, duplicate profile IDs, an empty
+`authMethods`, a profile with no permission mode, a relative workspace root, an
+MCP server that is not `http`, an MCP URL with embedded credentials, and any
+missing TLS/credential/workspace setting. SSE and stdio MCP transports are not
+qualified and are rejected.
+
+`-check` dials the endpoint with the runner certificate (the `selfHealth`
+identity) and performs `runner/health`; this is the container readiness probe.
+`-print-identity` prints identity, generation, listen address and profile count.
+
+## Transport
+
+- Mutual TLS 1.3 only. The runner requires and verifies a client certificate
+  from `clientCAFile`; the gateway verifies the runner certificate against the
+  CA and against the expected runner ID (certificate common name or DNS name).
+- Peer identity is then checked against the configured `bridgeIdentity`. Only
+  that identity may use the RPC surface. The runner's own identity is accepted
+  for `runner/health` only (readiness), and its `initialize` response carries no
+  profile inventory.
+- Identity is repeated inside `runner/initialize` (`bridgeId`) so a
+  mis-issued certificate cannot silently impersonate the bridge.
+- Frames: 4-byte big-endian length + JSON envelope. Envelope version, kind,
+  method and id are validated before dispatch. A zero/oversized length,
+  truncated body, invalid JSON or unknown envelope version/kind is a framing
+  error: the runner reports it once and closes the connection.
+- Unauthorized direction is a protocol error: the bridge may only send requests;
+  it never sends notifications or responses. The runner never sends requests.
+- The first method must be `runner/initialize`; all others (except health) are
+  rejected before that. Version mismatch is refused, not negotiated down.
+
+### Methods
+
+| Method | Direction | Purpose |
+|---|---|---|
+| `runner/initialize` | bridge → runner | version + bridge identity handshake; returns runner identity, generation, profile inventory |
+| `runner/health` | either (self allowed) | readiness: ok, generation, active turns, profile count, uptime |
+| `runner/shutdown` | bridge → runner | drain and stop |
+| `profiles/list` | bridge → runner | installed profile inventory (no executable paths) |
+| `credential/stage` | bridge → runner | write a secret version for `(instance, profile, authMethod)`, record the expected graph revision |
+| `credential/bind` | bridge → runner | activate a staged version with the committed graph revision |
+| `credential/revoke` | bridge → runner | revoke one or all versions; cancels exactly the matching turns |
+| `credential/status` | bridge → runner | redacted per-instance versions, states, fingerprint, lease counts |
+| `credential/reconcile` | bridge → runner | compare with durable graph references; reclaim abandoned stages |
+| `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation |
+| `turn/start` | bridge → runner | validate, lease, launch, negotiate, create session, confirm exact model, then stream |
+| `turn/cancel` | bridge → runner | send ACP `session/cancel` once, drain, escalate if needed |
+| `turn/update` | runner → bridge | ordered update (seq, kind, text/tool/permission/usage/diagnostic) |
+| `turn/terminal` | runner → bridge | exactly one terminal: success, incomplete, failure, cancelled |
+
+Request parameters are decoded strictly: an unknown field is
+`invalid_params`, never silently ignored. Errors are typed codes:
+`invalid_params`, `not_found`, `conflict`, `unauthorized`, `revoked`,
+`unavailable`, `limit_exceeded`, `malformed`, `unsupported_protocol_version`,
+`unsupported_capability`, `unknown_method`, `canceled`, `reap_timeout`,
+`internal`.
+
+## Turn lifetime
+
+1. Validate the request before any process exists: profile, exact model option,
+   prompt capabilities (images only when negotiated), permission mode allowed by
+   the profile, and every requested MCP server present in the profile allowlist.
+   An explicit `maxTokens`, `maxOutputTokens` or `maxCompletionTokens` is
+   rejected with `unsupported_capability`: ACP v1 has no per-turn token limit and
+   no shipping OpenCode artifact enforces a cumulative one (story 1C), so an
+   Anthropic Messages request must be routed to an eligible HTTP member instead
+   of being served uncapped. Nothing is silently dropped.
+2. Acquire a generation-scoped credential lease owned by the turn ID.
+3. Create a private attempt root: workspace, HOME, all four XDG directories, a
+   private database directory and a private TMPDIR. Seed nothing.
+4. Launch the profile executable in its own process group with a minimal
+   environment: no inherited provider keys, only the staged secret in the
+   profile's `credentialEnv`, static `env` and explicit `envPassthrough` names.
+5. ACP `initialize` advertising **no** filesystem and **no** terminal
+   capability, then `session/new` with the workspace as cwd and only
+   allowlisted HTTP MCP servers.
+6. Apply the exact model option with `session/set_config_option` and require the
+   setter to confirm the requested value. An unadvertised or unconfirmed option
+   fails before `session/prompt`: the runner never labels a default model as a
+   requested one (story 1A lesson).
+7. Only now return `turn/start` (session id, applied option, generation, lease)
+   and dispatch the single user turn.
+8. Ordered updates: one sink per turn assigns strictly increasing `seq`.
+   Agent tool notifications are diagnostics, never client tool calls. Reasoning
+   is forwarded only when the profile declares public reasoning.
+9. Exactly one terminal result: `end_turn` → success, `max_tokens`/`max_turn_requests`
+   → incomplete, `refusal` → success with that stop reason, cancelled only when
+   a cancellation was requested (`cancelled` without a request is a failure),
+   and any other stop reason fails closed.
+10. Cleanup: `session/close`, close stdin, wait, SIGINT the process group,
+    SIGKILL, bounded reap. A process group that does not reap within the
+    configured timeout is reported (`reap_timeout`) instead of hanging the
+    runner. The workspace is erased and the lease released only after cleanup.
+
+Cancellation: `turn/cancel` sends ACP `session/cancel` exactly once and returns
+the terminal result. Outstanding permission callbacks resolve with the
+`cancelled` outcome; new callbacks are fenced. If the agent ignores the cancel
+for `cancelGrace`, the process group is killed. A closed connection cancels
+every turn it started. A client disconnect defaults to `turn/cancel`; the
+runner never treats a lost connection as a completed turn.
+
+Turn start is never retried by the transport on either side. The gateway sends
+it once and inspects the typed result.
+
+## Credentials and generations
+
+Every runner start has a fresh generation. Leases are tagged with it and turns
+echo it; a restarted runner can never satisfy a stale lease, and the gateway
+must re-handshake before starting turns.
+
+- **Stage**: writes the secret atomically (0600 in a 0700 per-instance
+  directory keyed by a hash of the instance ID), records the profile, auth
+  method, fingerprint (SHA-256 prefix), expected graph revision and staged
+  time. It returns no secret material. Empty, oversized and control-character
+  secrets are rejected; a profile that does not declare the auth method is
+  rejected.
+- **Bind**: activates the staged version if the graph revision matches. Binding
+  a new version retires the old one; the old version keeps serving turns that
+  already hold leases and refuses new ones.
+- **Lease**: turns acquire a lease on a bound version until cleanup. Retired and
+  revoked versions refuse new leases. `leaseTTL` is the upper bound and is
+  renewed explicitly; expired leases are reclaimed by `Reconcile`/`Sweep`.
+- **Revoke**: erases the secret, marks the version revoked, and returns the
+  matching leases. Only turns on that instance/version are cancelled; a rotated
+  replacement keeps running.
+- **Reconcile** (after either side restarts): drops staged versions that are
+  not durable, drops unreferenced versions with no live lease, reports
+  references the store cannot satisfy as `missing` and graph-revision
+  mismatches as `mismatched`, and returns expired leases so their turns can be
+  cancelled. On load, a staged version from a previous generation is abandoned,
+  a retired version is dropped (leases are in-memory), and a bound version whose
+  secret file is gone is downgraded to revoked and reported.
+- Only bound credentials survive a restart; secrets never appear in status,
+  logs, errors or the RPC.
+
+## Permissions and MCP
+
+The runner advertises no filesystem or terminal capability. A misbehaving agent
+that calls `fs/*` or `terminal/*` receives a typed JSON-RPC method-not-found
+error and a `capability_denied` diagnostic; no file or command is served.
+
+The profile's `permissionModes` restrict what can be requested:
+`deny` denies every agent tool permission prompt; `workspace-read` allows a
+read-only tool only when every reported location resolves inside the attempt's
+private workspace. Everything else is rejected with an explicit permission
+event. Consumer-declared functions and injected search are not representable and
+must be rejected by the gateway before dispatch.
+
+MCP servers are administrator-installed per profile. Only `http` transport is
+qualified; the agent must advertise HTTP MCP support. The gateway may request a
+subset by name, never a URL, command or header.
+
+## Seams
+
+Story 3B (packaging) uses: `cmd/acp-runner -config <file> -check` as the
+container readiness probe, `credentialDir` on a protected volume owned by the
+runner UID, `workspaceDir` on a size-limited ephemeral mount, and only the
+private listener port published on the runner network.
+
+Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
+`Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.
+The enrollment order is: stage with the expected graph revision → commit the
+graph → bind with the same revision. A losing stage is reclaimed by
+`Reconcile`; a failed bind keeps the previous version serving. The graph
+revision and the credential generation are recorded so a restart cannot confuse
+an old stage with the committed one.
+
+## Verification
+
+```sh
+go test -race ./internal/acprunner/...
+go test -race ./cmd/acp-runner/
+go test ./...
+```
+
+The runner package tests use a fake peer for malformed frames, EOF,
+unauthorized RPC, framing limits and non-retry behaviour, and a real child
+process (the test binary doubling as an ACP agent) for model confirmation before
+prompt, ordered update streams, denial of filesystem/terminal capabilities,
+cancellation during a permission callback, process-group kill and bounded reap,
+revocation scope, connection-loss cleanup, workspace erasure, lease release and
+stage/bind/rotation/restart reconciliation.
