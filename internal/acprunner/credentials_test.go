@@ -65,7 +65,7 @@ func stageAndBind(t *testing.T, store *CredentialStore, instanceID, profileID, s
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	bound, err := store.Bind(BindRequest{InstanceID: instanceID, Version: staged.Version, GraphRevision: revision})
+	bound, err := store.Bind(BindRequest{InstanceID: instanceID, Version: staged.Version, StageID: staged.StageID, GraphRevision: revision})
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -182,17 +182,17 @@ func TestBindLifecycle(t *testing.T) {
 	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, Owner: "turn-1", TTL: time.Hour}); !errors.Is(err, ErrCredentialNotBound) {
 		t.Fatalf("lease on staged version error = %v, want ErrCredentialNotBound", err)
 	}
-	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 6}); !errors.Is(err, ErrGraphRevision) {
+	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID, GraphRevision: 6}); !errors.Is(err, ErrGraphRevision) {
 		t.Fatalf("bind with a stale revision error = %v, want ErrGraphRevision", err)
 	}
-	bound, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 5})
+	bound, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID, GraphRevision: 5})
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	if bound.State != credentialBound || bound.BoundAt == nil {
 		t.Fatalf("bound info = %+v", bound)
 	}
-	if again, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 5}); err != nil || again.State != credentialBound {
+	if again, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID, GraphRevision: 5}); err != nil || again.State != credentialBound {
 		t.Fatalf("idempotent bind = %+v, %v", again, err)
 	}
 	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: staged.Version, ProfileID: credProfile, Owner: "turn-1", TTL: time.Hour})
@@ -256,7 +256,7 @@ func TestRotateDrainAndRevokeScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stage v2: %v", err)
 	}
-	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged2.Version, GraphRevision: 2})
+	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged2.Version, StageID: staged2.StageID, GraphRevision: 2})
 	if err != nil {
 		t.Fatalf("bind v2: %v", err)
 	}
@@ -340,8 +340,11 @@ func TestReconcileDropsAbandonedStageAfterCrash(t *testing.T) {
 	// Simulate a crash between stage and bind: a new generation loads the
 	// volume and must not keep the abandoned secret.
 	second := newCredentialStore(t, dir, 2, clock)
-	if _, err := second.Status(credInstanceA); !errors.Is(err, ErrCredentialNotFound) {
-		t.Fatalf("abandoned stage survived restart: %v", err)
+	if _, err := second.Status(credInstanceA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Reconcile(ReconcileRequest{}); err != nil {
+		t.Fatal(err)
 	}
 	var secrets int
 	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
@@ -377,7 +380,7 @@ func TestReconcileDropsStageByTTL(t *testing.T) {
 	if len(res.Removed) != 1 || res.Removed[0].Version != staged.Version {
 		t.Fatalf("stale stage not reclaimed: %+v", res.Removed)
 	}
-	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 1}); !errors.Is(err, ErrCredentialNotFound) {
+	if _, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID, GraphRevision: 1}); !errors.Is(err, ErrCredentialNotFound) {
 		t.Fatalf("bind of a reclaimed stage error = %v", err)
 	}
 }
@@ -510,7 +513,7 @@ func TestRevokeAllVersionsAndTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 2})
+	v2, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID, GraphRevision: 2})
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -573,5 +576,85 @@ func TestClosedStoreRejectsWork(t *testing.T) {
 	}
 	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: 1, Owner: "x", TTL: time.Minute}); !errors.Is(err, ErrCredentialStore) {
 		t.Fatalf("lease on closed store error = %v", err)
+	}
+}
+
+func TestCredentialManifestFailurePreservesAttempts(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, t.TempDir(), 1, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 1)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "running", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := store.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: credSecretB, GraphRevision: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := BindRequest{InstanceID: credInstanceA, Version: stage.Version, StageID: stage.StageID, GraphRevision: 2}
+	path := filepath.Join(store.instanceDir(credInstanceA), "state.json")
+	if err := os.Rename(path, path+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Bind(bind); err == nil {
+		t.Fatal("bind succeeded with unwritable manifest")
+	}
+	if _, err := store.Revoke(RevokeRequest{InstanceID: credInstanceA}); err == nil {
+		t.Fatal("revoke succeeded with unwritable manifest")
+	}
+	if secret, _, err := store.Secret(lease.ID); err != nil || string(secret) != credSecretA {
+		t.Fatal("failed mutation lost live secret or lease")
+	}
+	clock.Advance(2 * time.Minute)
+	if _, err := store.Reconcile(ReconcileRequest{}); err == nil {
+		t.Fatal("reconcile succeeded with unwritable manifest")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".backup", path); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Reconcile(ReconcileRequest{})
+	if err != nil || len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].ID != lease.ID {
+		t.Fatalf("retry lost cancellation: %+v %v", res, err)
+	}
+}
+func TestRecoveredStageRequiresDurableReferenceAndStageIdentity(t *testing.T) {
+	clock := newFakeClock()
+	dir := t.TempDir()
+	first := newCredentialStore(t, dir, 1, clock)
+	stage, err := first.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, GraphRevision: 1, Secret: credSecretA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := newCredentialStore(t, dir, 2, clock)
+	clock.Advance(2 * defaultStagedTTL)
+	second.Sweep()
+	bind := BindRequest{InstanceID: credInstanceA, Version: stage.Version, StageID: stage.StageID, GraphRevision: 1}
+	if _, err := second.Bind(bind); err == nil {
+		t.Fatal("unreconciled stage was bound")
+	}
+	if _, err := second.Reconcile(ReconcileRequest{References: []CredentialReference{{InstanceID: credInstanceA, Version: stage.Version, GraphRevision: 1, ProfileID: credProfile}}}); err != nil {
+		t.Fatal(err)
+	}
+	stale := bind
+	stale.StageID = "unrelated"
+	if _, err := second.Bind(stale); err == nil {
+		t.Fatal("stale stage identity accepted")
+	}
+	if _, err := second.Bind(bind); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Reconcile(ReconcileRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	third := newCredentialStore(t, dir, 3, clock)
+	next, err := third.Stage(StageRequest{InstanceID: credInstanceA, ProfileID: credProfile, Secret: credSecretB})
+	if err != nil || next.Version <= stage.Version {
+		t.Fatalf("reused version: %+v %v", next, err)
 	}
 }

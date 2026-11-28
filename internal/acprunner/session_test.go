@@ -82,7 +82,7 @@ func newTestManager(t *testing.T, profile Profile, opts ...ManagerOption) *testM
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if _, err := creds.Bind(BindRequest{InstanceID: testInstanceID, Version: staged.Version, GraphRevision: testRevision}); err != nil {
+	if _, err := creds.Bind(BindRequest{InstanceID: testInstanceID, Version: staged.Version, StageID: staged.StageID, GraphRevision: testRevision}); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	workspaces := t.TempDir()
@@ -483,7 +483,7 @@ func TestCancelDuringPermissionCallback(t *testing.T) {
 		<-ctx.Done()
 		return PermissionDecision{Allow: false, Reason: "cancelled while resolving"}, ctx.Err()
 	}
-	tm := newTestManager(t, newTestProfile(t, "permission"),
+	tm := newTestManager(t, newTestProfile(t, "permission-inside"),
 		WithPermissionPolicy(policy))
 	// Keep the policy's own deadline short so its goroutine drains quickly.
 	tm.manager.limits.PermissionTimeout = 200 * time.Millisecond
@@ -952,5 +952,63 @@ func TestConfigValidation(t *testing.T) {
 	}
 	if len(example.Profiles()) != 1 || example.Profiles()[0].Env["OPENCODE_DB"] == "" {
 		t.Fatalf("example profile did not survive conversion: %+v", example.Profiles())
+	}
+}
+
+func TestAgentSecretAcrossChunksAndTerminal(t *testing.T) {
+	tm := newTestManager(t, newTestProfile(t, "echo-secret"))
+	sink := newRecordSink()
+	if _, err := tm.manager.StartTurn(context.Background(), 1, tm.turnRequest(nil), sink); err != nil {
+		t.Fatal(err)
+	}
+	result := sink.wait(t, 10*time.Second)
+	updates, _ := sink.snapshot()
+	var text string
+	for _, u := range updates {
+		text += u.Text
+	}
+	if text != "before ****** after" || result.StopReason != "******" || result.Failure == nil || strings.Contains(result.Failure.Message, testSecret) {
+		t.Fatal("agent credential was not redacted")
+	}
+}
+
+func TestCredentialedProbeOccupiesSlotAndRevokes(t *testing.T) {
+	tm := newTestManager(t, newTestProfile(t, "stall"))
+	tm.manager.limits.MaxConcurrent = 1
+	req := ProbeRequest{ProfileID: tm.profile.ID, InstanceID: testInstanceID, CredentialVersion: 1, Prompt: "wait"}
+	done := make(chan error, 1)
+	go func() { _, err := tm.manager.Probe(context.Background(), 17, req); done <- err }()
+	waitHelperEvent(t, helperLogPath(tm.profile), "prompt", 10*time.Second)
+	if _, err := tm.manager.Probe(context.Background(), 18, req); !errors.Is(err, ErrTurnLimit) {
+		t.Fatalf("concurrency: %v", err)
+	}
+	revoke, err := tm.creds.Revoke(RevokeRequest{InstanceID: testInstanceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ids, err := tm.manager.CancelLeases(ctx, revoke.CancelledLeases)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("cancel probe: %v %v", ids, err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("revoked probe still active")
+	}
+}
+
+func TestUpdateCountStopsAgent(t *testing.T) {
+	tm := newTestManager(t, newTestProfile(t, "many"))
+	tm.manager.limits.MaxUpdates = 2
+	sink := newRecordSink()
+	if _, err := tm.manager.StartTurn(context.Background(), 1, tm.turnRequest(nil), sink); err != nil {
+		t.Fatal(err)
+	}
+	res := sink.wait(t, 10*time.Second)
+	updates, _ := sink.snapshot()
+	if len(updates) != 2 || res.Failure == nil || res.Failure.Code != "update_limit" {
+		t.Fatalf("limit: updates=%d result=%+v", len(updates), res)
 	}
 }

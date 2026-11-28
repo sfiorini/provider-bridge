@@ -240,6 +240,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	creds.stagedTTL = limits.StageTimeout
+	creds.maxLease = limits.LeaseTTL
 	manager, err := NewManager(cfg.Identity, cfg.Profiles, creds, cfg.WorkspaceDir, limits,
 		WithManagerLogger(log), WithManagerClock(now), WithPermissionPolicy(cfg.PermissionPolicy))
 	if err != nil {
@@ -473,7 +475,7 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 	)
 	switch f.Method {
 	case MethodHealth:
-		result = Health{
+		health := Health{
 			OK:              true,
 			ProtocolVersion: ProtocolVersion,
 			RunnerID:        s.cfg.Identity.RunnerID,
@@ -483,6 +485,11 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 			StartedAt:       s.startedAt,
 			UptimeSeconds:   int(time.Since(s.startedAt).Seconds()),
 		}
+		if conn.role != "bridge" {
+			health.ActiveTurns = 0
+			health.Profiles = 0
+		}
+		result = health
 	case MethodInitialize:
 		result, err = s.handleInitialize(conn, f.Params)
 	case MethodProfiles:
@@ -502,7 +509,10 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 	case MethodProbe:
 		result, err = s.handleProbe(ctx, conn, f.Params)
 	case MethodTurnStart:
-		result, err = s.handleTurnStart(ctx, conn, f.Params)
+		err = s.handleTurnStart(ctx, conn, f)
+		if err == nil {
+			return
+		}
 	case MethodTurnCancel:
 		result, err = s.handleTurnCancel(ctx, conn, f.Params)
 	case MethodShutdown:
@@ -544,11 +554,15 @@ func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, e
 	conn.mu.Lock()
 	conn.initialized = true
 	conn.mu.Unlock()
+	var profiles []ProfileInfo
+	if conn.role == "bridge" {
+		profiles = s.manager.Profiles()
+	}
 	return InitializeResponse{
 		ProtocolVersion: ProtocolVersion,
 		Runner:          s.cfg.Identity,
 		RunnerVersion:   RunnerVersion,
-		Profiles:        s.manager.Profiles(),
+		Profiles:        profiles,
 		CredentialDirOK: true,
 		StartedAt:       s.startedAt,
 	}, nil
@@ -624,7 +638,10 @@ func (s *Server) handleRevoke(ctx context.Context, conn *serverConn, raw json.Ra
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
 	defer cancel()
-	cancelled := s.manager.CancelLeases(cancelCtx, res.CancelledLeases)
+	cancelled, err := s.manager.CancelLeases(cancelCtx, res.CancelledLeases)
+	if err != nil {
+		return nil, err
+	}
 	return RevokeResponse{
 		Info:           res.Info,
 		CancelledTurns: cancelled,
@@ -665,7 +682,10 @@ func (s *Server) handleReconcile(ctx context.Context, conn *serverConn, raw json
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
 	defer cancel()
-	cancelled := s.manager.CancelLeases(cancelCtx, res.ExpiredLeases)
+	cancelled, err := s.manager.CancelLeases(cancelCtx, res.ExpiredLeases)
+	if err != nil {
+		return nil, err
+	}
 	return ReconcileResponse{ReconcileResult: res, CancelledTurns: cancelled}, nil
 }
 
@@ -686,20 +706,34 @@ func (s *Server) handleProbe(ctx context.Context, conn *serverConn, raw json.Raw
 	return res, nil
 }
 
-func (s *Server) handleTurnStart(ctx context.Context, conn *serverConn, raw json.RawMessage) (any, error) {
+func (s *Server) handleTurnStart(ctx context.Context, conn *serverConn, f frame) error {
 	if err := s.requireBridge(conn); err != nil {
-		return nil, err
+		return err
 	}
 	var req TurnRequest
-	if err := decodeParams(raw, &req); err != nil {
-		return nil, err
+	if err := decodeParams(f.Params, &req); err != nil {
+		return err
 	}
 	sink := &connSink{conn: conn}
 	start, err := s.manager.StartTurn(ctx, conn.id, req, sink)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return start, nil
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if err := conn.sendResult(f.ID, start); err != nil {
+		conn.tls.Close()
+		return err
+	}
+	sink.ready = true
+	for _, n := range sink.pending {
+		if err := conn.notify(n.method, n.payload); err != nil {
+			conn.tls.Close()
+			return err
+		}
+	}
+	sink.pending = nil
+	return nil
 }
 
 func (s *Server) handleTurnCancel(ctx context.Context, conn *serverConn, raw json.RawMessage) (any, error) {
@@ -712,7 +746,13 @@ func (s *Server) handleTurnCancel(ctx context.Context, conn *serverConn, raw jso
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
 	defer cancel()
-	return s.manager.CancelTurn(cancelCtx, req.TurnID)
+	s.manager.mu.Lock()
+	t := s.manager.turns[req.TurnID]
+	s.manager.mu.Unlock()
+	if t == nil || t.connID != conn.id || (req.LeaseID == "" || req.LeaseID != t.lease.ID || req.Generation != t.lease.Generation) {
+		return CancelResult{TurnID: req.TurnID}, nil
+	}
+	return s.manager.cancelAttempt(cancelCtx, t)
 }
 
 // Shutdown stops the listener, cancels live turns, waits for cleanup and closes
@@ -738,7 +778,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = c.tls.Close()
 	}
 	managerErr := s.manager.Shutdown(ctx)
-	_ = s.creds.Close()
+	if managerErr == nil {
+		_ = s.creds.Close()
+	} else {
+		go func() { s.manager.wg.Wait(); _ = s.creds.Close() }()
+	}
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -762,7 +806,8 @@ func (s *Server) isClosed() bool {
 
 func (s *Server) sweeper(ctx context.Context) {
 	defer s.wg.Done()
-	ticker := time.NewTicker(30 * time.Second)
+	interval := min(30*time.Second, s.limits.StageTimeout, s.limits.LeaseTTL)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -776,7 +821,10 @@ func (s *Server) sweeper(ctx context.Context) {
 				continue
 			}
 			cancelCtx, cancel := context.WithTimeout(context.Background(), s.limits.CancelGrace+s.limits.KillTimeout)
-			cancelled := s.manager.CancelLeases(cancelCtx, expired)
+			cancelled, err := s.manager.CancelLeases(cancelCtx, expired)
+			if err != nil {
+				s.log.Warn("acprunner expired lease cancellation failed", "error", err)
+			}
 			cancel()
 			s.log.Warn("acprunner expired credential leases", "leases", len(expired), "cancelledTurns", len(cancelled))
 		}
@@ -857,17 +905,36 @@ func (c *serverConn) write(f frame) error {
 	if closed {
 		return net.ErrClosed
 	}
+	if err := c.tls.SetWriteDeadline(time.Now().Add(c.srv.limits.StartupTimeout)); err != nil {
+		return err
+	}
 	return writeFrame(c.tls, c.srv.limits.MaxFrameBytes, f)
 }
 
 // connSink is the turn update sink for one connection. A write failure (closed
 // connection) is reported to the manager, which cancels the turn.
+type notification struct {
+	method  string
+	payload any
+}
 type connSink struct {
-	conn *serverConn
+	conn    *serverConn
+	mu      sync.Mutex
+	ready   bool
+	pending []notification
 }
 
-func (s *connSink) Update(u TurnUpdate) error   { return s.conn.notify(NotifyTurnUpdate, u) }
-func (s *connSink) Terminal(r TurnResult) error { return s.conn.notify(NotifyTurnTerminal, r) }
+func (s *connSink) send(method string, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.ready {
+		s.pending = append(s.pending, notification{method, v})
+		return nil
+	}
+	return s.conn.notify(method, v)
+}
+func (s *connSink) Update(u TurnUpdate) error   { return s.send(NotifyTurnUpdate, u) }
+func (s *connSink) Terminal(r TurnResult) error { return s.send(NotifyTurnTerminal, r) }
 
 // --- wire request/response types ------------------------------------------
 
@@ -941,7 +1008,9 @@ type ReconcileResponse struct {
 
 // CancelTurnRequest names the turn to cancel.
 type CancelTurnRequest struct {
-	TurnID string `json:"turnId"`
+	LeaseID    string `json:"leaseId,omitempty"`
+	Generation uint64 `json:"runnerGeneration,omitempty"`
+	TurnID     string `json:"turnId"`
 }
 
 // ShutdownResponse acknowledges a requested shutdown.
@@ -1184,11 +1253,18 @@ func (c *Client) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, erro
 // StartTurn opens a turn stream. The request is sent exactly once: the
 // transport never retries turn start.
 func (c *Client) StartTurn(ctx context.Context, req TurnRequest) (*TurnStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &Error{Code: CodeCanceled, Message: err.Error()}
+	}
 	stream := newTurnStream(c, req.TurnID)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, net.ErrClosed
+	}
+	if len(c.turns) >= 1024 {
+		c.mu.Unlock()
+		return nil, ErrTurnLimit
 	}
 	if _, dup := c.turns[req.TurnID]; dup {
 		c.mu.Unlock()
@@ -1198,22 +1274,46 @@ func (c *Client) StartTurn(ctx context.Context, req TurnRequest) (*TurnStream, e
 	c.mu.Unlock()
 
 	var start TurnStart
-	if err := c.call(ctx, MethodTurnStart, req, &start); err != nil {
+	response := make(chan error, 1)
+	go func() { response <- c.call(context.Background(), MethodTurnStart, req, &start) }()
+	forget := func() {
 		c.mu.Lock()
-		delete(c.turns, req.TurnID)
+		if c.turns[req.TurnID] == stream {
+			delete(c.turns, req.TurnID)
+		}
 		c.mu.Unlock()
-		return nil, err
+	}
+	select {
+	case err := <-response:
+		if err != nil {
+			forget()
+			return nil, err
+		}
+	case <-ctx.Done():
+		stream.mu.Lock()
+		stream.abandoned = true
+		stream.mu.Unlock()
+		go func() {
+			if err := <-response; err != nil {
+				forget()
+				return
+			}
+			if start.TurnID != req.TurnID || start.RunnerGeneration != c.Generation() {
+				return
+			}
+			cancelCtx, cancel := context.WithTimeout(context.Background(), c.limits.CancelGrace+c.limits.KillTimeout)
+			defer cancel()
+			var result CancelResult
+			_ = c.call(cancelCtx, MethodTurnCancel, CancelTurnRequest{TurnID: req.TurnID, LeaseID: start.LeaseID, Generation: start.RunnerGeneration}, &result)
+		}()
+		return nil, &Error{Code: CodeCanceled, Message: ctx.Err().Error()}
 	}
 	if start.TurnID != req.TurnID {
-		c.mu.Lock()
-		delete(c.turns, req.TurnID)
-		c.mu.Unlock()
+		forget()
 		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different turn id"}
 	}
 	if start.RunnerGeneration != c.hand.Runner.Generation {
-		c.mu.Lock()
-		delete(c.turns, req.TurnID)
-		c.mu.Unlock()
+		forget()
 		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different generation"}
 	}
 	stream.mu.Lock()
@@ -1225,9 +1325,13 @@ func (c *Client) StartTurn(ctx context.Context, req TurnRequest) (*TurnStream, e
 // CancelTurn asks the runner to cancel one turn and waits for the terminal
 // acknowledgement within the runner's grace period.
 func (c *Client) CancelTurn(ctx context.Context, turnID string) (CancelResult, error) {
-	var out CancelResult
-	err := c.call(ctx, MethodTurnCancel, CancelTurnRequest{TurnID: turnID}, &out)
-	return out, err
+	c.mu.Lock()
+	stream := c.turns[turnID]
+	c.mu.Unlock()
+	if stream == nil {
+		return CancelResult{TurnID: turnID}, nil
+	}
+	return stream.Cancel(ctx)
 }
 
 // Shutdown asks the runner to stop. The connection is closed afterwards.
@@ -1274,21 +1378,23 @@ func (c *Client) call(ctx context.Context, method string, req any, out any) erro
 		c.mu.Unlock()
 		return net.ErrClosed
 	}
+	if len(c.pending) >= 1024 {
+		c.mu.Unlock()
+		return &Error{Code: CodeUnavailable, Message: "pending request limit reached"}
+	}
 	c.nextID++
 	id := c.nextID
 	ch := make(chan frame, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-	}()
-
 	c.writeMu.Lock()
-	err = writeFrame(c.conn, c.limits.MaxFrameBytes, frame{Kind: frameKindRequest, ID: id, Method: method, Params: payload})
+	err = c.conn.SetWriteDeadline(time.Now().Add(c.limits.StartupTimeout))
+	if err == nil {
+		err = writeFrame(c.conn, c.limits.MaxFrameBytes, frame{Kind: frameKindRequest, ID: id, Method: method, Params: payload})
+	}
 	c.writeMu.Unlock()
 	if err != nil {
+		_ = c.Close()
 		return &Error{Code: CodeUnavailable, Message: err.Error(), Retryable: true}
 	}
 	select {
@@ -1395,11 +1501,12 @@ func (c *Client) protocolViolation(message string) {
 
 // TurnStream is the ordered event stream of one turn.
 type TurnStream struct {
-	client *Client
-	turnID string
-	start  TurnStart
-	events chan TurnEvent
-	done   chan TurnResult
+	abandoned bool
+	client    *Client
+	turnID    string
+	start     TurnStart
+	events    chan TurnEvent
+	done      chan TurnResult
 
 	mu       sync.Mutex
 	lastSeq  uint64
@@ -1420,7 +1527,7 @@ func newTurnStream(client *Client, turnID string) *TurnStream {
 	return &TurnStream{
 		client: client,
 		turnID: turnID,
-		events: make(chan TurnEvent, turnEventBuffer),
+		events: make(chan TurnEvent, turnEventBuffer+1),
 		done:   make(chan TurnResult, 1),
 	}
 }
@@ -1452,7 +1559,10 @@ func (s *TurnStream) Wait(ctx context.Context) (TurnResult, error) {
 
 // Cancel asks the runner to cancel this turn.
 func (s *TurnStream) Cancel(ctx context.Context) (CancelResult, error) {
-	return s.client.CancelTurn(ctx, s.turnID)
+	start := s.Start()
+	var out CancelResult
+	err := s.client.call(ctx, MethodTurnCancel, CancelTurnRequest{TurnID: s.turnID, LeaseID: start.LeaseID, Generation: start.RunnerGeneration}, &out)
+	return out, err
 }
 
 func (s *TurnStream) deliverUpdate(update TurnUpdate) {
@@ -1467,16 +1577,21 @@ func (s *TurnStream) deliverUpdate(update TurnUpdate) {
 		return
 	}
 	s.lastSeq = update.Seq
-	s.mu.Unlock()
-	select {
-	case s.events <- TurnEvent{Update: &update}:
-	default:
-		// A gateway that cannot keep up must not silently lose ordered
-		// updates. Dropping or reordering them would corrupt the consumer's
-		// stream, so fail closed: the connection ends, every turn it owns is
-		// cancelled, and each stream reports a typed failure.
-		s.client.protocolViolation("turn update buffer overflow")
+	if s.abandoned {
+		s.mu.Unlock()
+		return
 	}
+	if len(s.events) < cap(s.events)-1 {
+		s.events <- TurnEvent{Update: &update}
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	// A gateway that cannot keep up must not silently lose ordered
+	// updates. Dropping or reordering them would corrupt the consumer's
+	// stream, so fail closed: the connection ends, every turn it owns is
+	// cancelled, and each stream reports a typed failure.
+	s.client.protocolViolation("turn update buffer overflow")
 }
 
 func (s *TurnStream) deliverTerminal(terminal TurnResult) {
@@ -1494,10 +1609,7 @@ func (s *TurnStream) deliverTerminal(terminal TurnResult) {
 	s.closed = true
 	s.terminal = &terminal
 	s.mu.Unlock()
-	select {
-	case s.events <- TurnEvent{Terminal: &terminal}:
-	default:
-	}
+	s.events <- TurnEvent{Terminal: &terminal}
 	close(s.events)
 	select {
 	case s.done <- terminal:
@@ -1536,10 +1648,7 @@ func (s *TurnStream) fail(turnErr *TurnError) {
 		Failure:           turnErr,
 		EndedAt:           time.Now().UTC(),
 	}
-	select {
-	case s.events <- TurnEvent{Terminal: &terminal}:
-	default:
-	}
+	s.events <- TurnEvent{Terminal: &terminal}
 	close(s.events)
 	select {
 	case s.done <- terminal:

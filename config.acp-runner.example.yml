@@ -22,7 +22,8 @@ runner:
   # tagged with it, so a restart invalidates stale work.
   generation: 0
   # Allow the runner certificate itself to call runner/health, so the container
-  # readiness probe needs no bridge credential. Set false to disable.
+  # readiness probe needs no bridge credential. Its certificate must have both
+  # serverAuth and clientAuth extended key usages. Set false to disable.
   selfHealth: true
   tls:
     certFile: /run/secrets/acp-runner/tls.crt

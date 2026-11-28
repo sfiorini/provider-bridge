@@ -112,7 +112,7 @@ func bindTestCredential(t *testing.T, client *Client, instanceID string) Credent
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	bound, err := client.Bind(ctx, BindRequest{InstanceID: instanceID, Version: staged.Version, GraphRevision: testRevision})
+	bound, err := client.Bind(ctx, BindRequest{InstanceID: instanceID, Version: staged.Version, StageID: staged.StageID, GraphRevision: testRevision})
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -259,7 +259,10 @@ func TestHandshakeHealthAndIdentity(t *testing.T) {
 		self := tr.dial(t, func(cfg *DialConfig) {
 			cfg.TLS = tr.ca.clientTLS(t, "runner-1", "runner-1")
 		})
-		if _, err := self.Health(ctx); err != nil {
+		if len(self.Handshake().Profiles) != 0 {
+			t.Fatal("self handshake leaked inventory")
+		}
+		if h, err := self.Health(ctx); err != nil || h.Profiles != 0 || h.ActiveTurns != 0 {
 			t.Fatalf("self health: %v", err)
 		}
 		if _, err := self.Profiles(ctx); !isRPCError(err, CodeUnauthorized) {
@@ -449,10 +452,10 @@ func TestCredentialLifecycleOverRPC(t *testing.T) {
 	if staged.State != credentialStaged {
 		t.Fatalf("staged state = %q", staged.State)
 	}
-	if _, err := client.Bind(ctx, BindRequest{InstanceID: "inst-rpc", Version: staged.Version, GraphRevision: 5}); !isRPCError(err, CodeConflict) {
+	if _, err := client.Bind(ctx, BindRequest{InstanceID: "inst-rpc", Version: staged.Version, StageID: staged.StageID, GraphRevision: 5}); !isRPCError(err, CodeConflict) {
 		t.Fatalf("bind with wrong revision = %v, want conflict", err)
 	}
-	bound, err := client.Bind(ctx, BindRequest{InstanceID: "inst-rpc", Version: staged.Version, GraphRevision: 4})
+	bound, err := client.Bind(ctx, BindRequest{InstanceID: "inst-rpc", Version: staged.Version, StageID: staged.StageID, GraphRevision: 4})
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -603,6 +606,19 @@ func TestCancelTurnOverRPC(t *testing.T) {
 	pid := int(start["pid"].(float64))
 	waitHelperEvent(t, helperLogPath(tr.profile), "prompt", 10*time.Second)
 
+	other := tr.dial(t)
+	ack := stream.Start()
+	for _, test := range []struct {
+		client     *Client
+		lease      string
+		generation uint64
+	}{{other, ack.LeaseID, ack.RunnerGeneration}, {client, "stale", ack.RunnerGeneration}, {client, ack.LeaseID, ack.RunnerGeneration + 1}} {
+		var attempted CancelResult
+		err := test.client.call(ctx, MethodTurnCancel, CancelTurnRequest{TurnID: stream.TurnID(), LeaseID: test.lease, Generation: test.generation}, &attempted)
+		if err != nil || attempted.Found {
+			t.Fatalf("cancel escaped ownership check: %+v %v", attempted, err)
+		}
+	}
 	res, err := client.CancelTurn(ctx, stream.TurnID())
 	if err != nil {
 		t.Fatalf("cancel: %v", err)
@@ -1140,5 +1156,115 @@ func TestFileBasedTLSLoaders(t *testing.T) {
 	}
 	if _, err := ServerTLSConfig(serverCert, serverKey, "/nonexistent/ca"); err == nil {
 		t.Fatalf("missing client CA accepted")
+	}
+}
+
+func TestLateStartAckCancelsOnlyAcknowledgedLease(t *testing.T) {
+	received := make(chan struct{})
+	reply := make(chan struct{})
+	cancelled := make(chan CancelTurnRequest, 1)
+	peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
+		switch f.Method {
+		case MethodInitialize:
+			fakeInitialize(t, conn, f)
+		case MethodTurnStart:
+			close(received)
+			<-reply
+			var req TurnRequest
+			_ = json.Unmarshal(f.Params, &req)
+			start, _ := json.Marshal(TurnStart{TurnID: req.TurnID, LeaseID: "late-lease", RunnerGeneration: 5})
+			_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: start})
+			update, _ := json.Marshal(TurnUpdate{TurnID: req.TurnID, Seq: 1, Kind: UpdateText, Text: "late"})
+			_ = writeFrame(conn, 1<<20, frame{Kind: frameKindNotification, Method: NotifyTurnUpdate, Params: update})
+		case MethodTurnCancel:
+			var req CancelTurnRequest
+			_ = json.Unmarshal(f.Params, &req)
+			cancelled <- req
+			_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: json.RawMessage("{}")})
+		case MethodHealth:
+			_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: json.RawMessage(`{"ok":true}`)})
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialConfig{Address: peer.addr, TLS: peer.ca.clientTLS(t, "bridge", "runner-1"), BridgeID: "bridge", RunnerID: "runner-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	attempt, abandon := context.WithCancel(ctx)
+	defer abandon()
+	req := rpcTurnRequest("late")
+	done := make(chan error, 1)
+	go func() { _, err := client.StartTurn(attempt, req); done <- err }()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal("no start")
+	}
+	abandon()
+	if err := <-done; !isRPCError(err, CodeCanceled) {
+		t.Fatal(err)
+	}
+	close(reply)
+	select {
+	case got := <-cancelled:
+		if got.TurnID != req.TurnID || got.LeaseID != "late-lease" || got.Generation != 5 {
+			t.Fatal(got)
+		}
+	case <-ctx.Done():
+		t.Fatal("no cancel after late acknowledgement")
+	}
+	if h, err := client.Health(ctx); err != nil || !h.OK {
+		t.Fatalf("late frames broke connection: %+v %v", h, err)
+	}
+}
+
+func TestFullUpdateBufferReservesTerminal(t *testing.T) {
+	c := &Client{turns: map[string]*TurnStream{}}
+	stream := newTurnStream(c, "full")
+	for i := 1; i < cap(stream.events); i++ {
+		stream.deliverUpdate(TurnUpdate{Seq: uint64(i)})
+	}
+	stream.fail(&TurnError{Code: "runner_disconnected"})
+	var terminal *TurnResult
+	for e := range stream.Events() {
+		if e.Terminal != nil {
+			terminal = e.Terminal
+		}
+	}
+	if terminal == nil || terminal.Failure.Code != "runner_disconnected" {
+		t.Fatal("missing terminal on full buffer")
+	}
+}
+
+func TestStartAcknowledgementPrecedesEveryUpdate(t *testing.T) {
+	tr := startTestRunner(t, "many", nil)
+	bindTestCredential(t, tr.dial(t), "ack")
+	conn := tr.dialRaw(t, "bridge")
+	conn.initialize()
+	_ = conn.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	f, err := conn.request(2, MethodTurnStart, rpcTurnRequest("ack"))
+	if err != nil || f.Kind != frameKindResponse || f.ID != 2 {
+		t.Fatalf("first frame: %+v %v", f, err)
+	}
+	var seq uint64
+	for {
+		f, err = conn.read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event struct{ Seq uint64 }
+		if err := json.Unmarshal(f.Params, &event); err != nil || event.Seq != seq+1 {
+			t.Fatalf("sequence: %+v %v", event, err)
+		}
+		seq++
+		if f.Method == NotifyTurnTerminal {
+			break
+		}
+	}
+	if seq < 2 {
+		t.Fatal("expected ordered updates before terminal")
 	}
 }

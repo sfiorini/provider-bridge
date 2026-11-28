@@ -495,6 +495,7 @@ func (m *Manager) StartTurn(ctx context.Context, connID uint64, req TurnRequest,
 	}
 	turnCtx, cancel := context.WithTimeout(context.Background(), m.turnTimeout(req))
 	turn := &activeTurn{
+		limits:     m.limits,
 		id:         req.TurnID,
 		connID:     connID,
 		request:    req,
@@ -511,10 +512,15 @@ func (m *Manager) StartTurn(ctx context.Context, connID uint64, req TurnRequest,
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	stopStartup := context.AfterFunc(ctx, cancel)
 	start, err := m.prepare(turnCtx, turn)
+	stopStartup()
 	if err != nil {
 		m.abortTurn(turn)
-		return nil, err
+		if turn.reapFailed {
+			return nil, ErrReapTimeout
+		}
+		return nil, turn.safeError(err)
 	}
 	turn.mu.Lock()
 	turn.sessionID = acp.SessionId(start.SessionID)
@@ -526,38 +532,40 @@ func (m *Manager) StartTurn(ctx context.Context, connID uint64, req TurnRequest,
 		result := m.runPrompt(turn)
 		m.finishTurn(turn, result)
 	}()
-	return start, nil
+	safe := *start
+	turn.scrub(&safe.SessionID, &safe.AgentVersion, &safe.AppliedModelOption)
+	return &safe, nil
 }
 
 // CancelTurn asks one turn to stop: it sends ACP session/cancel exactly once,
 // drains until the agent acknowledges within the grace period, then terminates
 // and reaps the process group. It is idempotent.
 func (m *Manager) CancelTurn(ctx context.Context, turnID string) (CancelResult, error) {
+	id := turnID
 	m.mu.Lock()
-	turn := m.turns[turnID]
+	t := m.turns[id]
 	m.mu.Unlock()
-	if turn == nil {
-		return CancelResult{TurnID: turnID, Found: false}, nil
+	if t == nil {
+		return CancelResult{TurnID: id}, nil
 	}
-	turn.requestCancel(m.log)
+	return m.cancelAttempt(ctx, t)
+}
+
+func (m *Manager) cancelAttempt(ctx context.Context, t *activeTurn) (CancelResult, error) {
+	t.requestCancel(m.log)
+	r := CancelResult{TurnID: t.id, Found: true}
 	select {
-	case res := <-turn.finished:
-		// Put the result back for other waiters.
-		turn.finished <- res
-		return CancelResult{TurnID: turnID, Found: true, Terminal: &res}, nil
+	case result := <-t.finished:
+		t.finished <- result
+		r.Terminal = &result
+		if result.Failure != nil && result.Failure.Code == "reap_timeout" {
+			return r, ErrReapTimeout
+		}
+		return r, nil
 	case <-ctx.Done():
-		return CancelResult{TurnID: turnID, Found: true}, ctx.Err()
-	case <-time.After(m.limits.CancelGrace):
-	}
-	// The agent did not acknowledge in time: terminate the process group and
-	// bound how long we wait for the turn goroutine to observe it.
-	turn.killProcessGroup()
-	select {
-	case res := <-turn.finished:
-		turn.finished <- res
-		return CancelResult{TurnID: turnID, Found: true, Terminal: &res}, nil
-	case <-time.After(m.limits.KillTimeout):
-		return CancelResult{TurnID: turnID, Found: true}, ErrReapTimeout
+		return r, ctx.Err()
+	case <-time.After(m.limits.CancelGrace + 4*m.limits.KillTimeout):
+		return r, ErrReapTimeout
 	}
 }
 
@@ -571,14 +579,33 @@ type CancelResult struct {
 // CancelLeases cancels exactly the turns owning the given leases, which is what
 // credential revocation needs. Turns on other instances or versions keep
 // running.
-func (m *Manager) CancelLeases(ctx context.Context, leases []Lease) []string {
-	var cancelled []string
-	for _, lease := range leases {
-		if res, err := m.CancelTurn(ctx, lease.Owner); err == nil && res.Found {
-			cancelled = append(cancelled, lease.Owner)
+func (m *Manager) CancelLeases(ctx context.Context, leases []Lease) ([]string, error) {
+	m.mu.Lock()
+	var turns []*activeTurn
+	for _, l := range leases {
+		if t := m.turns[l.Owner]; t != nil && t.lease.ID == l.ID && t.lease.Generation == l.Generation && t.lease.InstanceID == l.InstanceID && t.lease.Version == l.Version {
+			turns = append(turns, t)
 		}
 	}
-	return cancelled
+	m.mu.Unlock()
+	return m.cancelAttempts(ctx, turns)
+}
+
+func (m *Manager) cancelAttempts(ctx context.Context, turns []*activeTurn) ([]string, error) {
+	for _, t := range turns {
+		t.requestCancel(m.log)
+	}
+	var ids []string
+	var failure error
+	for _, t := range turns {
+		if _, err := m.cancelAttempt(ctx, t); err == nil {
+			ids = append(ids, t.id)
+		} else {
+			failure = errors.Join(failure, err)
+		}
+	}
+	sort.Strings(ids)
+	return ids, failure
 }
 
 // Shutdown stops accepting turns, cancels live ones and waits for cleanup
@@ -658,29 +685,32 @@ func (m *Manager) validateTurn(req TurnRequest) (Profile, error) {
 	if len(req.Prompt) > m.limits.MaxPromptBytes {
 		return Profile{}, fmt.Errorf("%w: prompt exceeds %d bytes", ErrTurnPromptCaps, m.limits.MaxPromptBytes)
 	}
-	mode := req.PermissionMode
+	if err := validatePermission(profile, req.PermissionMode); err != nil {
+		return Profile{}, err
+	}
+	if _, err := m.mcpServers(profile, req.MCP); err != nil {
+		return Profile{}, err
+	}
+	return profile, nil
+}
+
+func validatePermission(profile Profile, mode string) error {
 	if mode == "" {
 		mode = PermissionDeny
 	}
 	switch mode {
 	case PermissionDeny:
 		if !profile.PermissionModes.Deny {
-			return Profile{}, fmt.Errorf("%w: %q", ErrTurnPermission, mode)
+			return fmt.Errorf("%w: %q", ErrTurnPermission, mode)
 		}
 	case PermissionWorkspaceRead:
 		if !profile.PermissionModes.WorkspaceRead {
-			return Profile{}, fmt.Errorf("%w: %q", ErrTurnPermission, mode)
+			return fmt.Errorf("%w: %q", ErrTurnPermission, mode)
 		}
 	default:
-		return Profile{}, fmt.Errorf("%w: %q", ErrTurnPermission, mode)
+		return fmt.Errorf("%w: %q", ErrTurnPermission, mode)
 	}
-	if mode == PermissionWorkspaceRead {
-		req.PermissionMode = mode
-	}
-	if _, err := m.mcpServers(profile, req.MCP); err != nil {
-		return Profile{}, err
-	}
-	return profile, nil
+	return nil
 }
 
 func (m *Manager) mcpServers(profile Profile, requested []string) ([]MCPServer, error) {
@@ -780,11 +810,15 @@ func (m *Manager) prepare(ctx context.Context, turn *activeTurn) (*TurnStart, er
 	}()
 
 	client := &agentClient{manager: m, turn: turn}
-	conn := acp.NewClientSideConnection(client, stdin, stdout)
+	// The SDK starts its reader in the constructor. Gate its first read until
+	// its diagnostic logger is installed, including for malformed agent output.
+	ready := make(chan struct{})
+	conn := acp.NewClientSideConnection(client, stdin, gatedReader{Reader: stdout, ready: ready})
+	conn.SetLogger(slog.New(slog.DiscardHandler))
+	close(ready)
 	turn.mu.Lock()
 	turn.conn = conn
 	turn.mu.Unlock()
-	client.conn = conn
 
 	startCtx, cancel := context.WithTimeout(ctx, m.limits.StartupTimeout)
 	defer cancel()
@@ -981,7 +1015,7 @@ func (m *Manager) cleanup(turn *activeTurn) {
 	turn.mu.Lock()
 	dirs := turn.dirs
 	turn.mu.Unlock()
-	if dirs != nil {
+	if dirs != nil && !turn.reapFailed {
 		if err := os.RemoveAll(dirs.Root); err != nil {
 			m.log.Warn("acprunner workspace cleanup failed", "turn", turn.id, "error", err)
 		}
@@ -989,15 +1023,34 @@ func (m *Manager) cleanup(turn *activeTurn) {
 }
 
 func (m *Manager) finishTurn(turn *activeTurn, result TurnResult) {
-	turn.mu.Lock()
-	leaseID := turn.lease.ID
-	turn.mu.Unlock()
-	m.creds.ReleaseLease(leaseID)
-	m.mu.Lock()
-	delete(m.turns, turn.id)
-	m.mu.Unlock()
+	m.releaseAttempt(turn)
 	turn.finish(result)
 	turn.cancel()
+}
+
+// releaseAttempt keeps a timed-out process counted against capacity until reaped.
+func (m *Manager) releaseAttempt(turn *activeTurn) {
+	release := func() {
+		m.creds.ReleaseLease(turn.lease.ID)
+		m.mu.Lock()
+		delete(m.turns, turn.id)
+		m.mu.Unlock()
+	}
+	if !turn.reapFailed {
+		release()
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		<-turn.waitDone
+		if turn.dirs != nil {
+			if err := os.RemoveAll(turn.dirs.Root); err != nil {
+				m.log.Warn("acprunner workspace cleanup failed", "turn", turn.id, "error", err)
+			}
+		}
+		release()
+	}()
 }
 
 func (m *Manager) abortTurn(turn *activeTurn) {
@@ -1013,14 +1066,17 @@ func (m *Manager) abortTurn(turn *activeTurn) {
 	}
 	turn.closeStdin()
 	turn.stopProcessGroup(m.limits.KillTimeout)
-	if dirs != nil {
+	if dirs != nil && !turn.reapFailed {
 		_ = os.RemoveAll(dirs.Root)
 	}
-	m.creds.ReleaseLease(turn.lease.ID)
-	m.mu.Lock()
-	delete(m.turns, turn.id)
-	m.mu.Unlock()
+	m.releaseAttempt(turn)
 	turn.cancel()
+	res := TurnResult{TurnID: turn.id, Outcome: OutcomeCancelled}
+	if turn.reapFailed {
+		res.Outcome = OutcomeFailure
+		res.Failure = &TurnError{Code: "reap_timeout", Message: ErrReapTimeout.Error()}
+	}
+	turn.finished <- res
 	m.wg.Done()
 }
 
@@ -1239,6 +1295,10 @@ func usageFromACP(usage *acp.Usage) *TurnUsage {
 // --- active turn ----------------------------------------------------------
 
 type activeTurn struct {
+	emitMu     sync.Mutex
+	limits     Limits
+	exceeded   bool
+	reapFailed bool
 	id         string
 	connID     uint64
 	request    TurnRequest
@@ -1271,17 +1331,30 @@ type activeTurn struct {
 	stderr           *ringBuffer
 	dirs             *attemptDirs
 	redactedSecrets  []string
+	pendingText      map[string]string
 	waitDone         chan struct{}
 	finished         chan TurnResult
 	stopped          bool
 }
 
 func (t *activeTurn) emit(update TurnUpdate) bool {
+	t.emitMu.Lock()
+	defer t.emitMu.Unlock()
 	t.mu.Lock()
 	if t.terminalSent || t.sinkBroken {
 		t.mu.Unlock()
 		return false
 	}
+	if t.limits.MaxUpdates > 0 && t.seq >= uint64(t.limits.MaxUpdates) {
+		t.exceeded = true
+		t.mu.Unlock()
+		t.requestCancel(slog.Default())
+		return false
+	}
+	if update.Kind == UpdateText || update.Kind == UpdateReasoning {
+		update.Text = t.streamText(update.Kind, update.Text)
+	}
+	t.scrubUpdate(&update)
 	t.seq++
 	update.Seq = t.seq
 	update.TurnID = t.id
@@ -1293,15 +1366,102 @@ func (t *activeTurn) emit(update TurnUpdate) bool {
 	return true
 }
 
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e redactedError) Error() string { return e.message }
+func (e redactedError) Unwrap() error { return e.cause }
+func (t *activeTurn) safeError(err error) error {
+	msg := err.Error()
+	t.scrub(&msg)
+	return redactedError{msg, err}
+}
+func (t *activeTurn) scrub(fields ...*string) {
+	for _, p := range fields {
+		for _, secret := range t.redactedSecrets {
+			if secret != "" {
+				*p = strings.ReplaceAll(*p, secret, "******")
+			}
+		}
+	}
+}
+
+// Keep a possible credential prefix private until the next delta resolves it.
+func (t *activeTurn) streamText(kind, delta string) string {
+	if len(t.redactedSecrets) == 0 {
+		return delta
+	}
+	if t.pendingText == nil {
+		t.pendingText = make(map[string]string)
+	}
+	text := t.pendingText[kind] + delta
+	t.scrub(&text)
+	n := 0
+	for _, secret := range t.redactedSecrets {
+		for size := min(len(secret)-1, len(text)); size > n; size-- {
+			if strings.HasSuffix(text, secret[:size]) {
+				n = size
+				break
+			}
+		}
+	}
+	t.pendingText[kind] = text[len(text)-n:]
+	return text[:len(text)-n]
+}
+
+func (t *activeTurn) scrubUpdate(u *TurnUpdate) {
+	t.scrub(&u.Text)
+	if v := u.Tool; v != nil {
+		t.scrub(&v.ToolCallID, &v.Title, &v.Kind, &v.Status)
+	}
+	if v := u.Permission; v != nil {
+		t.scrub(&v.ToolCallID, &v.Title, &v.Kind, &v.Reason)
+	}
+	if v := u.Diagnostic; v != nil {
+		t.scrub(&v.Message)
+	}
+}
 func (t *activeTurn) emitDiagnostic(code, message string) {
 	t.emit(TurnUpdate{Kind: UpdateDiagnostic, Diagnostic: &DiagnosticEvent{Code: code, Message: message}})
 }
 
 func (t *activeTurn) finish(result TurnResult) {
+	t.emitMu.Lock()
+	defer t.emitMu.Unlock()
 	t.mu.Lock()
 	if t.terminalSent {
 		t.mu.Unlock()
 		return
+	}
+	for _, kind := range []string{UpdateText, UpdateReasoning} {
+		if text := t.pendingText[kind]; text != "" && !t.sinkBroken {
+			if t.limits.MaxUpdates > 0 && t.seq >= uint64(t.limits.MaxUpdates) {
+				t.exceeded = true
+				break
+			}
+			t.seq++
+			update := TurnUpdate{TurnID: t.id, Seq: t.seq, Kind: kind, Text: text}
+			t.mu.Unlock()
+			err := t.sink.Update(update)
+			t.mu.Lock()
+			if err != nil {
+				t.sinkBroken = true
+			}
+		}
+	}
+	if t.exceeded {
+		result.Outcome = OutcomeFailure
+		result.Failure = &TurnError{Code: "update_limit", Message: "agent exceeded update limit"}
+	}
+	if t.reapFailed {
+		result.Outcome = OutcomeFailure
+		result.Failure = &TurnError{Code: "reap_timeout", Message: ErrReapTimeout.Error()}
+	}
+	t.scrub(&result.SessionID, &result.StopReason, &result.ModelOption)
+	if result.Failure != nil {
+		t.scrub(&result.Failure.Message)
 	}
 	t.terminalSent = true
 	t.seq++
@@ -1356,12 +1516,27 @@ func (t *activeTurn) requestCancel(log *slog.Logger) {
 	conn := t.conn
 	sessionID := t.sessionID
 	t.mu.Unlock()
-	if send {
-		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := conn.Cancel(cancelCtx, acp.CancelNotification{SessionId: sessionID}); err != nil {
-			log.Warn("acprunner session/cancel failed", "turn", t.id, "error", err)
+	go func() {
+		select {
+		case <-t.ctx.Done():
+		case <-time.After(t.limits.CancelGrace):
 		}
+		t.mu.Lock()
+		done := t.stopped
+		t.mu.Unlock()
+		if !done {
+			t.cancel()
+			t.killProcessGroup()
+		}
+	}()
+	if send {
+		go func() {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := conn.Cancel(cancelCtx, acp.CancelNotification{SessionId: sessionID}); err != nil {
+				log.Warn("acprunner session/cancel failed", "turn", t.id)
+			}
+		}()
 	}
 }
 
@@ -1406,6 +1581,9 @@ func (t *activeTurn) stopProcessGroup(timeout time.Duration) {
 	select {
 	case <-waitDone:
 	case <-time.After(timeout):
+		t.mu.Lock()
+		t.reapFailed = true
+		t.mu.Unlock()
 		t.emitDiagnostic("reap_timeout", ErrReapTimeout.Error())
 	}
 }
@@ -1445,13 +1623,22 @@ func (t *activeTurn) diagnosticsSuffix() string {
 
 // --- ACP client -----------------------------------------------------------
 
+type gatedReader struct {
+	io.Reader
+	ready <-chan struct{}
+}
+
+func (r gatedReader) Read(p []byte) (int, error) {
+	<-r.ready
+	return r.Reader.Read(p)
+}
+
 // agentClient is the ACP client the runner presents to the agent. It grants no
 // filesystem or terminal capability and answers permission prompts from the
 // profile's narrow policy.
 type agentClient struct {
 	manager *Manager
 	turn    *activeTurn
-	conn    *acp.ClientSideConnection
 }
 
 var _ acp.Client = (*agentClient)(nil)
@@ -1478,7 +1665,7 @@ func (c *agentClient) RequestPermission(ctx context.Context, req acp.RequestPerm
 	}
 	decisionCh := make(chan PermissionDecision, 1)
 	go func() {
-		decision, err := c.decide(ctx, req, title)
+		decision, err := c.decide(ctx, req)
 		if err != nil {
 			decision = PermissionDecision{Allow: false, Reason: err.Error()}
 		}
@@ -1508,8 +1695,20 @@ func (c *agentClient) RequestPermission(ctx context.Context, req acp.RequestPerm
 	}
 }
 
-func (c *agentClient) decide(ctx context.Context, req acp.RequestPermissionRequest, title string) (PermissionDecision, error) {
+func (c *agentClient) decide(ctx context.Context, req acp.RequestPermissionRequest) (PermissionDecision, error) {
 	mode := permissionMode(c.turn.request)
+	if mode != PermissionWorkspaceRead {
+		return PermissionDecision{Allow: false, Reason: "permission mode denies all agent tool calls"}, nil
+	}
+	if derefKind(req.ToolCall.Kind) != "read" || len(req.ToolCall.Locations) == 0 || req.ToolCall.RawInput != nil || len(req.ToolCall.Content) > 0 {
+		return PermissionDecision{Allow: false, Reason: "only read-only tools are permitted"}, nil
+	}
+	workspace := c.turn.dirs.Workspace
+	for _, loc := range req.ToolCall.Locations {
+		if !pathWithin(workspace, loc.Path) {
+			return PermissionDecision{Allow: false, Reason: "read is outside the private workspace"}, nil
+		}
+	}
 	if c.manager.policy != nil {
 		policyCtx, cancel := context.WithTimeout(ctx, c.manager.limits.PermissionTimeout)
 		defer cancel()
@@ -1519,21 +1718,6 @@ func (c *agentClient) decide(ctx context.Context, req acp.RequestPermissionReque
 			Options:   req.Options,
 			Workspace: c.turn.dirs.Workspace,
 		})
-	}
-	if mode != PermissionWorkspaceRead {
-		return PermissionDecision{Allow: false, Reason: "permission mode denies all agent tool calls"}, nil
-	}
-	if derefKind(req.ToolCall.Kind) != "read" && !strings.Contains(strings.ToLower(title), "read") {
-		return PermissionDecision{Allow: false, Reason: "only read-only tools are permitted"}, nil
-	}
-	workspace := c.turn.dirs.Workspace
-	for _, loc := range req.ToolCall.Locations {
-		if loc.Path == "" {
-			continue
-		}
-		if !pathWithin(workspace, loc.Path) {
-			return PermissionDecision{Allow: false, Reason: "read is outside the private workspace"}, nil
-		}
 	}
 	return PermissionDecision{Allow: true, Reason: "read-only tool inside the private workspace"}, nil
 }
@@ -1653,30 +1837,30 @@ func pathWithin(root, path string) bool {
 	}
 	// The workspace root is often reached through a symlink (/var, /tmp on
 	// macOS); compare resolved paths so an in-workspace read is not denied.
-	absRoot = resolveExisting(absRoot)
-	absPath = resolveExisting(absPath)
+	absRoot, err = filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return false
+	}
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		if _, statErr := os.Lstat(absPath); !errors.Is(statErr, os.ErrNotExist) {
+			return false
+		}
+		parent, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+		if err != nil {
+			return false
+		}
+		resolved = filepath.Join(parent, filepath.Base(absPath))
+	}
+	absPath = resolved
 	rel, err := filepath.Rel(absRoot, absPath)
 	if err != nil {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// resolveExisting resolves symlinks for the longest existing prefix of path so
-// containment checks agree with what the child process sees as its cwd.
-func resolveExisting(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	dir, base := filepath.Split(path)
-	dir = filepath.Clean(dir)
-	if dir == "" || dir == path {
-		return path
-	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(resolved, base)
-	}
-	return path
 }
 
 func derefStatus(v *acp.ToolCallStatus) string {
@@ -1743,21 +1927,15 @@ func (r *ringBuffer) String() string {
 // connection ends its turns; it never lets them keep running.
 func (m *Manager) CancelConn(ctx context.Context, connID uint64) []string {
 	m.mu.Lock()
-	ids := make([]string, 0)
-	for id, t := range m.turns {
+	var turns []*activeTurn
+	for _, t := range m.turns {
 		if t.connID == connID {
-			ids = append(ids, id)
+			turns = append(turns, t)
 		}
 	}
 	m.mu.Unlock()
-	sort.Strings(ids)
-	cancelled := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if _, err := m.CancelTurn(ctx, id); err == nil {
-			cancelled = append(cancelled, id)
-		}
-	}
-	return cancelled
+	ids, _ := m.cancelAttempts(ctx, turns)
+	return ids
 }
 
 // Probe creates a disposable session and reports the exact advertised model
@@ -1774,6 +1952,10 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 	if len(req.Prompt) > m.limits.MaxPromptBytes {
 		return nil, fmt.Errorf("%w: prompt exceeds %d bytes", ErrTurnPromptCaps, m.limits.MaxPromptBytes)
 	}
+	if err := validatePermission(profile, req.PermissionMode); err != nil {
+		return nil, err
+	}
+	registered := false
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1783,16 +1965,19 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 		m.mu.Unlock()
 		return nil, ErrTurnLimit
 	}
-	m.mu.Unlock()
-
+	defer func() {
+		if !registered {
+			m.mu.Unlock()
+		}
+	}()
+	suffix, err := randomHex(8)
+	if err != nil {
+		return nil, err
+	}
 	var lease Lease
 	if req.CredentialVersion > 0 {
 		if strings.TrimSpace(req.InstanceID) == "" {
 			return nil, fmt.Errorf("%w: instance id is required with a credential version", ErrCredentialStore)
-		}
-		suffix, err := randomHex(8)
-		if err != nil {
-			return nil, err
 		}
 		acquired, err := m.creds.AcquireLease(LeaseRequest{
 			InstanceID: req.InstanceID,
@@ -1805,13 +1990,9 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 			return nil, err
 		}
 		lease = acquired
-		defer m.creds.ReleaseLease(lease.ID)
-	}
-	suffix, err := randomHex(8)
-	if err != nil {
-		return nil, err
 	}
 	turn := &activeTurn{
+		limits:   m.limits,
 		id:       "probe-" + suffix,
 		connID:   connID,
 		profile:  profile,
@@ -1831,7 +2012,12 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 			MCP:               req.MCP,
 		},
 	}
-	turn.ctx, turn.cancel = context.WithCancel(ctx)
+	turn.ctx, turn.cancel = context.WithTimeout(ctx, m.limits.TurnTimeout)
+	m.turns[turn.id] = turn
+	m.wg.Add(1)
+	registered = true
+	m.mu.Unlock()
+	defer func() { m.finishTurn(turn, TurnResult{TurnID: turn.id}); m.wg.Done() }()
 	defer turn.cancel()
 
 	start, err := m.prepare(turn.ctx, turn)
@@ -1839,11 +2025,17 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 		// Cleanup is bounded and must not leave the process or workspace.
 		turn.closeStdin()
 		turn.stopProcessGroup(m.limits.KillTimeout)
-		if turn.dirs != nil {
+		if turn.dirs != nil && !turn.reapFailed {
 			_ = os.RemoveAll(turn.dirs.Root)
 		}
-		return nil, err
+		if turn.reapFailed {
+			return nil, ErrReapTimeout
+		}
+		return nil, turn.safeError(err)
 	}
+	turn.mu.Lock()
+	turn.sessionID = acp.SessionId(start.SessionID)
+	turn.mu.Unlock()
 	result := &ProbeResult{
 		ProfileID:          profile.ID,
 		InstanceID:         req.InstanceID,
@@ -1887,6 +2079,19 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 		result.Prompt = probe
 	}
 	m.cleanup(turn)
+	if turn.reapFailed {
+		return nil, ErrReapTimeout
+	}
+	turn.scrub(&result.AgentVersion, &result.CurrentModelOption, &result.AppliedModelOption)
+	for i := range result.ModelOptions {
+		turn.scrub(&result.ModelOptions[i].Name, &result.ModelOptions[i].Value)
+	}
+	if result.Prompt != nil {
+		turn.scrub(&result.Prompt.StopReason)
+		if result.Prompt.Error != nil {
+			turn.scrub(&result.Prompt.Error.Message)
+		}
+	}
 	return result, nil
 }
 

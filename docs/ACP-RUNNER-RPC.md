@@ -72,7 +72,8 @@ missing TLS/credential/workspace setting. SSE and stdio MCP transports are not
 qualified and are rejected.
 
 `-check` dials the endpoint with the runner certificate (the `selfHealth`
-identity) and performs `runner/health`; this is the container readiness probe.
+identity). The readiness probe calls `runner/health`. Its certificate needs
+both `serverAuth` and `clientAuth` extended key usages.
 `-print-identity` prints identity, generation, listen address and profile count.
 
 ## Transport
@@ -158,7 +159,8 @@ Request parameters are decoded strictly: an unknown field is
     configured timeout is reported (`reap_timeout`) instead of hanging the
     runner. The workspace is erased and the lease released only after cleanup.
 
-Cancellation: `turn/cancel` sends ACP `session/cancel` exactly once and returns
+The bridge identifies a cancellation by connection, turn ID, runner generation
+and lease ID. `turn/cancel` sends ACP `session/cancel` exactly once and returns
 the terminal result. Outstanding permission callbacks resolve with the
 `cancelled` outcome; new callbacks are fenced. If the agent ignores the cancel
 for `cancelGrace`, the process group is killed. A closed connection cancels
@@ -180,7 +182,7 @@ must re-handshake before starting turns.
   time. It returns no secret material. Empty, oversized and control-character
   secrets are rejected; a profile that does not declare the auth method is
   rejected.
-- **Bind**: activates the staged version if the graph revision matches. Binding
+- **Bind**: activates the staged version when the returned `stageId`, version and graph revision match. Binding
   a new version retires the old one; the old version keeps serving turns that
   already hold leases and refuses new ones.
 - **Lease**: turns acquire a lease on a bound version until cleanup. Retired and
@@ -193,10 +195,12 @@ must re-handshake before starting turns.
   not durable, drops unreferenced versions with no live lease, reports
   references the store cannot satisfy as `missing` and graph-revision
   mismatches as `mismatched`, and returns expired leases so their turns can be
-  cancelled. On load, a staged version from a previous generation is abandoned,
+  cancelled. A recovered stage remains protected until graph reconciliation confirms its
+  revision and profile or removes it. On load,
   a retired version is dropped (leases are in-memory), and a bound version whose
   secret file is gone is downgraded to revoked and reported.
-- Only bound credentials survive a restart; secrets never appear in status,
+- Credential version counters survive removal of the last version. Secrets never
+  appear in status,
   logs, errors or the RPC.
 
 ## Permissions and MCP
@@ -226,7 +230,7 @@ private listener port published on the runner network.
 Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
 `Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.
 The enrollment order is: stage with the expected graph revision → commit the
-graph → bind with the same revision. A losing stage is reclaimed by
+graph → bind with the returned stage ID, version and the same revision. A losing stage is reclaimed by
 `Reconcile`; a failed bind keeps the previous version serving. The graph
 revision and the credential generation are recorded so a restart cannot confuse
 an old stage with the committed one.

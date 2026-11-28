@@ -254,6 +254,11 @@ func (h *helperAgent) handlePrompt(msg helperMsg) {
 		h.chunk("partial before escalation")
 		time.Sleep(30 * time.Second)
 		h.respond(msg.ID, map[string]any{"stopReason": "end_turn"})
+	case "echo-secret":
+		secret := os.Getenv("HELPER_API_KEY")
+		h.chunk("before " + secret[:3])
+		h.chunk(secret[3:] + " after")
+		h.respond(msg.ID, map[string]any{"stopReason": secret})
 	case "many":
 		for i := 0; i < 200; i++ {
 			h.chunk(fmt.Sprintf("chunk-%03d ", i))
