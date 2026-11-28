@@ -35,6 +35,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   temp-write-and-rename. The mirror is only written for committed graph edits
   (never for the initial seed, so seed comments survive), and a mirror failure is
   logged while the database stays authoritative.
+- Ordered wrapper execution (HTTP offers) on all three inbounds. A wrapper
+  request is planned against one immutable resolution: members are filtered for
+  semantic eligibility (inbound wire × upstream protocol × requested features),
+  then attempted in administrator order exactly once each. Every attempt gets a
+  fresh request copy, its own cancellation scope and the coordinator's
+  single-attempt marker, so no member performs a hidden API-key rotation. The
+  response commits only immediately before the first semantic content or a
+  validated terminal success: lifecycle frames, role/ping chunks and empty deltas
+  are staged in bounded attempt-local storage, a truncated stream never looks
+  successful, and after the commit a later failure is rendered as
+  `response.failed` / an Anthropic `error` event / a Chat error chunk with no
+  fallback. Side-effect-capable attempts (server-side web search) close the retry
+  window before dispatch. Public model identity is the requested wrapper ID in
+  Responses objects and nested stream snapshots, Chat responses and every chunk,
+  and `message_start`, while billing and usage keep the actual offer.
+- Ordered attempt health: quota rejections (429/402) cool the affected credential
+  scope honoring `Retry-After` (delta-seconds or HTTP-date) and otherwise back off
+  from 30 seconds to five minutes; replay-safe transport/5xx failures back off from
+  two seconds to one minute with jitter; rejected credentials (401/403) and
+  missing models (404) quarantine the provider or offer; success clears the scope.
+  State is keyed by credential generation, so a rotated key recovers immediately,
+  and quota/quarantine rows persist in the config store's operational-state table
+  (outside the config graph, so a graph save or revision rollback never resurrects
+  a stale block). Cooldown expiry admits exactly one half-open probe across
+  concurrent requests. Exhaustion returns a native 400 (nothing can honor the
+  request), 429 with the earliest usable `Retry-After`, 503 with a hint only when a
+  recovery time is known, or 504 when the request deadline expired.
+- 4C seam: an extension (ACP) member executor can be registered to make its
+  protocol eligible and receive the same attempt scope, staged writer and Core
+  request as the HTTP members. No ACP wire integration or runner is included yet.
 
 ## [0.2.5] - 2026-11-08
 

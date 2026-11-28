@@ -1,0 +1,216 @@
+// Package server serves the Provider Bridge inbound wire protocols.
+//
+// This file integrates ordered wrappers into the Anthropic Messages and OpenAI
+// Chat Completions inbounds. Both already convert their request to Core early;
+// a managed wrapper replaces the single executeCoreUpstream call with an ordered
+// walk over eligible members. The staging unit here is a Core stream event, so a
+// member that fails before its first semantic content (or before a validated
+// terminal success) is discarded without the client noticing.
+
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"providerbridge/internal/format"
+	"providerbridge/internal/protocol/anthropic"
+	"providerbridge/internal/protocol/chat"
+	"providerbridge/internal/service/provider"
+	"providerbridge/internal/session"
+)
+
+// executeOrderedCoreUpstream runs one managed wrapper request for the Messages
+// and Chat inbounds. It returns either a committed Core result (complete
+// response or event stream) or an aggregate terminal error.
+func (s *Server) executeOrderedCoreUpstream(
+	ctx context.Context,
+	coreReq *format.CoreRequest,
+	modelAlias string,
+	route *provider.ResolvedRoute,
+	sess *session.Session,
+	inbound inboundWire,
+) (*coreUpstreamOutcome, *orderedError) {
+	rt := s.orderedRuntimeFor()
+	plan := s.planOrderedAttempt(inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream})
+
+	var committed *coreUpstreamOutcome
+	_, orderedErr := s.coordinate(ctx, plan, func(attemptCtx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
+		// Fresh request copy and cancellation scope per attempt.
+		attemptReq := cloneCoreRequest(coreReq)
+		single := &provider.ResolvedRoute{Explicit: true, Candidates: []provider.ProviderCandidate{member.Candidate}}
+
+		if executor := s.memberExecutorFor(member.Candidate.Protocol); executor != nil {
+			// Extension protocols produce a Core result through the same seam;
+			// no Core conversion exists for them in 4A/4B.
+			return false, &attemptFailure{Kind: failureInternal,
+				Message: "extension member executor has no Core conversion for this inbound"}
+		}
+		outcome, err := s.executeCoreUpstream(attemptCtx, attemptReq, single, modelAlias, sess)
+		if err != nil {
+			return false, classifyCoreFailure(err, rt.now)
+		}
+		if outcome == nil {
+			return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no result"}
+		}
+		if !attemptReq.Stream {
+			// A complete Core response is buffered: nothing reached the client,
+			// so committing here is safe and the next member may still serve.
+			committed = outcome
+			return true, nil
+		}
+		if outcome.CoreEvents == nil {
+			return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no stream"}
+		}
+
+		stage := newCoreStage(rt.stageLimit, rt.firstContentBudget, rt.now)
+		for {
+			select {
+			case <-attemptCtx.Done():
+				drainCoreEvents(outcome.CoreEvents)
+				return false, canceledFailure(attemptCtx)
+			case event, ok := <-outcome.CoreEvents:
+				if !ok {
+					return false, &attemptFailure{Kind: failureTransient,
+						Message: "upstream stream ended before any content"}
+				}
+				settled, failure := stage.add(event)
+				if failure != nil {
+					drainCoreEvents(outcome.CoreEvents)
+					return false, failure
+				}
+				if settled {
+					if !stage.commit {
+						return false, failure
+					}
+					// Commit: replay the staged events, then continue with
+					// the live remainder (guarded by a terminal event). The
+					// attempt keeps its cancellation scope until the stream
+					// ends — cancelling here would truncate it.
+					release := detachAttemptCancellation(attemptCtx)
+					outcome.CoreEvents = replayCoreEvents(stage.events, outcome.CoreEvents, release)
+					committed = outcome
+					return true, nil
+				}
+			}
+		}
+	})
+
+	if orderedErr != nil {
+		return nil, orderedErr
+	}
+	return committed, nil
+}
+
+// cloneCoreRequest returns an independent copy of a Core request. The attempt
+// executor mutates Model, Tools (web-search injection) and Extensions, so each
+// member must start from the original request rather than a sibling's leftovers.
+func cloneCoreRequest(req *format.CoreRequest) *format.CoreRequest {
+	if req == nil {
+		return nil
+	}
+	clone := *req
+	clone.System = append([]format.CoreContentBlock(nil), req.System...)
+	clone.Messages = make([]format.CoreMessage, len(req.Messages))
+	for i, message := range req.Messages {
+		copied := message
+		copied.Content = append([]format.CoreContentBlock(nil), message.Content...)
+		clone.Messages[i] = copied
+	}
+	clone.Tools = append([]format.CoreTool(nil), req.Tools...)
+	clone.StopSequences = append([]string(nil), req.StopSequences...)
+	if req.Extensions != nil {
+		clone.Extensions = make(map[string]any, len(req.Extensions))
+		for key, value := range req.Extensions {
+			clone.Extensions[key] = value
+		}
+	}
+	return &clone
+}
+
+// classifyCoreFailure maps an upstream executor error to an attempt failure.
+func classifyCoreFailure(err error, now func() time.Time) *attemptFailure {
+	if err == nil {
+		return nil
+	}
+	var anthropicErr *anthropic.ProviderError
+	if errors.As(err, &anthropicErr) {
+		return providerErrorFailure(anthropicErr.StatusCode, anthropicErr.RetryAfter, anthropicErr.Message, now)
+	}
+	var chatErr *chat.ProviderError
+	if errors.As(err, &chatErr) {
+		return providerErrorFailure(chatErr.StatusCode, chatErr.RetryAfter, chatErr.Message, now)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &attemptFailure{Kind: failureTransient, Status: http.StatusGatewayTimeout,
+			Message: "upstream attempt timed out"}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &attemptFailure{Kind: failureCanceled, Message: "attempt canceled"}
+	}
+	// An untyped executor error is a bridge-side conversion/configuration
+	// failure for this member: it must not be replayed blindly, but a sibling
+	// member with a supported protocol may still serve.
+	return &attemptFailure{Kind: failureInternal, Message: err.Error()}
+}
+
+// providerErrorFailure builds a classified failure from a typed upstream error.
+func providerErrorFailure(status int, retryAfterRaw, message string, now func() time.Time) *attemptFailure {
+	kind := classifyStatus(status)
+	return &attemptFailure{
+		Kind:       kind,
+		Status:     status,
+		Message:    message,
+		RetryAfter: parseRetryAfter(retryAfterRaw, now()),
+	}
+}
+
+// canceledFailure classifies an attempt cancelled by its own scope.
+func canceledFailure(ctx context.Context) *attemptFailure {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &attemptFailure{Kind: failureTransient, Status: http.StatusGatewayTimeout,
+			Message: "attempt deadline exceeded"}
+	}
+	return &attemptFailure{Kind: failureCanceled, Message: "attempt canceled"}
+}
+
+// orderedPublicModel returns the model ID to report on the wire: the wrapper's
+// public ID for a managed route, and "" (no rewrite) for a legacy route.
+func orderedPublicModel(route *provider.ResolvedRoute, modelAlias string) string {
+	if !isWrapperRoute(route) {
+		return ""
+	}
+	return modelAlias
+}
+
+// applyAnthropicPublicModel rewrites the model identity of an Anthropic message
+// or stream event to the public wrapper ID while billing keeps the actual offer.
+func applyAnthropicPublicModel(publicModel string, event *anthropic.StreamEvent) {
+	if publicModel == "" || event == nil || event.Message == nil {
+		return
+	}
+	event.Message.Model = publicModel
+}
+
+// applyChatPublicModel rewrites the model identity of a Chat chunk.
+func applyChatPublicModel(publicModel string, chunk chat.ChatStreamChunk) chat.ChatStreamChunk {
+	if publicModel == "" {
+		return chunk
+	}
+	chunk.Model = publicModel
+	return chunk
+}
+
+// orderedUpstreamMessage renders a stable English diagnostic for logs.
+func orderedUpstreamMessage(model string, err *orderedError) string {
+	if err == nil {
+		return ""
+	}
+	if err.Diagnostic == "" {
+		return fmt.Sprintf("model %q: %s", model, err.Message)
+	}
+	return fmt.Sprintf("model %q: %s (%s)", model, err.Message, err.Diagnostic)
+}

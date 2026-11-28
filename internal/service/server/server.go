@@ -89,6 +89,16 @@ type Server struct {
 	// (guarded by clientCacheMu). invalidateClientCacheOnManagerChange
 	// clears the caches whenever the active manager differs.
 	clientCacheMgr *provider.ProviderManager
+
+	// orderedOnce/ordered hold the managed-route attempt coordinator: durable
+	// attempt health, staging bounds and the clock. Built lazily so tests and
+	// legacy deployments pay nothing.
+	orderedOnce sync.Once
+	ordered     *orderedRuntime
+
+	// memberExecutors are extension protocol executors (4C's ACP bridge). Empty
+	// in 4A/4B: ACP members stay ineligible until an executor is registered.
+	memberExecutors []orderedMemberExecutor
 }
 
 // invalidateClientCacheOnManagerChange clears the lazily-built client caches

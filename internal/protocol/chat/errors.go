@@ -17,6 +17,9 @@ type ProviderError struct {
 	Type       string
 	Message    string
 	RequestID  string
+	// RetryAfter is the raw upstream Retry-After header, carried so the
+	// ordered attempt coordinator can honor an upstream hint.
+	RetryAfter string
 }
 
 // Error returns the opaque message text, falling back to the HTTP status

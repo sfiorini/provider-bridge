@@ -89,6 +89,7 @@ func (c *Client) CreateChat(ctx context.Context, req *ChatRequest) (*ChatRespons
 			StatusCode: response.StatusCode,
 			Message:    fmt.Sprintf("chat API error: status=%d body=%s", response.StatusCode, string(body)),
 			RequestID:  response.Header.Get("x-request-id"),
+			RetryAfter: response.Header.Get("retry-after"),
 		}
 	}
 
@@ -141,6 +142,7 @@ func (c *Client) StreamChat(ctx context.Context, req *ChatRequest) (<-chan ChatS
 			StatusCode: response.StatusCode,
 			Message:    fmt.Sprintf("chat API stream error: status=%d body=%s", response.StatusCode, string(body)),
 			RequestID:  response.Header.Get("x-request-id"),
+			RetryAfter: response.Header.Get("retry-after"),
 		}
 	}
 

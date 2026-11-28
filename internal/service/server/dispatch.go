@@ -106,6 +106,17 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 		log.Debug("route resolution result", "model", responsesRequest.Model, "candidates", candidateInfo)
 	}
 	if resolveErr != nil {
+		if noMember, isNoMember := asNoAvailableMember(resolveErr); isNoMember {
+			// The wrapper exists but nothing in it can serve right now: an
+			// explicit client error, never a silent redirect to a default.
+			log.Warn("wrapper has no available member", "model", responsesRequest.Model, "error", noMember)
+			payload := openaiErrorPayload("invalid_request_error", "model_unavailable", noMember.Error())
+			record.Error = traceError("model_unavailable", noMember)
+			record.OpenAIResponse = payload
+			server.writeTrace(record)
+			writeOpenAIError(writer, http.StatusBadRequest, payload)
+			return
+		}
 		log.Warn("requested unknown model", "model", responsesRequest.Model)
 		payload := openai.ErrorResponse{Error: openai.ErrorObject{
 			Message: fmt.Sprintf("unknown model: %q", responsesRequest.Model),
@@ -158,6 +169,14 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 		return
 	}
 
+	// Managed ordered wrapper: the coordinator owns member selection, retry
+	// and the response commit boundary across every member protocol. Ordinary
+	// single-provider routes keep their existing dispatch untouched.
+	if isWrapperRoute(resolvedRoute) {
+		server.serveOrderedResponses(writer, request, responsesRequest, resolvedRoute, record, requestStart)
+		return
+	}
+
 	if preferred.Protocol == config.ProtocolOpenAIResponse {
 		server.handleOpenAIResponse(writer, request, responsesRequest, resolvedRoute.Candidates, record)
 		return
@@ -182,7 +201,7 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 	record.OpenAIResponse = payload
 	server.writeTrace(record)
 	writeOpenAIError(writer, http.StatusInternalServerError, payload)
-	server.onRequestCompleted(
+	server.onRequestCompletedFor(request.Context(),
 		responsesRequest.Model, "", "", requestStart,
 		zeroUsage("anthropic", "none"), 0, "error", "no adapter path",
 	)
@@ -254,6 +273,20 @@ func writeJSON(writer http.ResponseWriter, status int, payload any) {
 func writeOpenAIError(writer http.ResponseWriter, status int, payload openai.ErrorResponse) {
 	writeJSON(writer, status, payload)
 }
+
+// requestHasServerSideSearch reports whether the request declares a tool the
+// upstream executes server-side (native web search). Such a request's outcome is
+// ambiguous once dispatched, so the attempt must not be replayed.
+func requestHasServerSideSearch(tools []openai.Tool) bool {
+	for _, tool := range tools {
+		switch tool.Type {
+		case "web_search", "web_search_preview", "web_search_2025_08_26", "web_search_20250305":
+			return true
+		}
+	}
+	return false
+}
+
 func writeSSE(writer http.ResponseWriter, event openai.StreamEvent) error {
 	var payload []byte
 	if event.Data == nil {
@@ -282,7 +315,7 @@ func (server *Server) handleOpenAIResponse(writer http.ResponseWriter, request *
 	pm := server.activeProviderManager()
 	defer func() {
 		if hookErr != "" {
-			server.onRequestCompleted(
+			server.onRequestCompletedFor(request.Context(),
 				responsesRequest.Model, actualModel, lastProviderKey, proxyStart,
 				zeroUsage(config.ProtocolOpenAIResponse, "none"), 0, "error", hookErr,
 			)
@@ -373,9 +406,15 @@ candidateLoop:
 		upstreamRequest.Model = candidate.UpstreamModel
 		actualModel = candidate.UpstreamModel
 
-		// Inject web_search tool if enabled for this model.
+		// Inject web_search tool if enabled for this model. The upstream executes
+		// the search server-side, so the attempt's outcome is ambiguous from
+		// here on: mark the retry window closed before dispatching.
 		if pm.ResolvedWebSearchForModel(responsesRequest.Model) == "enabled" {
 			upstreamRequest.Tools = InjectWebSearchTool(upstreamRequest.Tools)
+			markAttemptSideEffects(request.Context())
+		}
+		if requestHasServerSideSearch(upstreamRequest.Tools) {
+			markAttemptSideEffects(request.Context())
 		}
 
 		body, err := json.Marshal(upstreamRequest)
@@ -418,11 +457,22 @@ candidateLoop:
 			keyCount = 1 // provider with no split keys: single attempt with the resolved key
 		}
 		startIdx := pm.ActiveKeyIndex(providerKey)
+		// A managed ordered attempt owns retry: one key, no hidden rotation.
+		singleAttempt := provider.IsSingleAttempt(request.Context())
 		var activeBody []byte         // buffered active-key response body (429/402 bodies are small)
 		var activeResp *http.Response // active-key response, replayed verbatim on full rotation failure
 		var upstreamResp *http.Response
 		for k := 0; k < keyCount; k++ {
 			idx := (startIdx + k) % keyCount
+			if singleAttempt {
+				idx = startIdx
+				if keyCount > 1 {
+					// Rotation disabled: only the ACTIVE key is used.
+					if k > 0 {
+						break
+					}
+				}
+			}
 			// Fetch the key by index uniformly for every attempt: the k==0
 			// attempt uses the LIVE startIdx key (never a captured one). An
 			// empty result (unknown provider) falls back to the resolved key,
@@ -600,7 +650,7 @@ candidateLoop:
 		if server.stats != nil {
 			cost = computeCostWithProviderPricing(pm, server.stats, responsesRequest.Model, actualModel, providerKey, billingUsage)
 		}
-		server.onRequestCompleted(
+		server.onRequestCompletedFor(request.Context(),
 			responsesRequest.Model, actualModel, providerKey, proxyStart,
 			metricTelemetry,
 			cost, status, errMsg,

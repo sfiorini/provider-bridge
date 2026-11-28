@@ -70,7 +70,7 @@ func (s *Server) handleWithAdapters(
 			},
 		}
 		writeOpenAIError(w, http.StatusBadRequest, payload)
-		s.onRequestCompleted(openAIReq.Model, "", "", time.Now(), zeroUsage("adapter", "none"), 0, "error", "empty_model")
+		s.onRequestCompletedFor(ctx, openAIReq.Model, "", "", time.Now(), zeroUsage("adapter", "none"), 0, "error", "empty_model")
 		return
 	}
 
@@ -108,7 +108,7 @@ func (s *Server) handleWithAdapters(
 		record.Error = traceError("client_adapter", fmt.Errorf("no client adapter for openai-response"))
 		record.OpenAIResponse = payload
 		writeOpenAIError(w, http.StatusInternalServerError, payload)
-		s.onRequestCompleted(openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "client_adapter")
+		s.onRequestCompletedFor(ctx, openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "client_adapter")
 		return
 	}
 
@@ -128,7 +128,7 @@ func (s *Server) handleWithAdapters(
 		record.Error = traceError("to_core_request", err)
 		record.OpenAIResponse = payload
 		writeOpenAIError(w, http.StatusInternalServerError, payload)
-		s.onRequestCompleted(openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "to_core_request")
+		s.onRequestCompletedFor(ctx, openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "to_core_request")
 		return
 	}
 
@@ -148,7 +148,7 @@ func (s *Server) handleWithAdapters(
 		record.Error = traceError("no_candidate", fmt.Errorf("no provider candidate"))
 		record.OpenAIResponse = payload
 		writeOpenAIError(w, http.StatusInternalServerError, payload)
-		s.onRequestCompleted(openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "no_provider_candidate")
+		s.onRequestCompletedFor(ctx, openAIReq.Model, "", "", requestStart, zeroUsage("adapter", "none"), 0, "error", "no_provider_candidate")
 		return
 	}
 
@@ -158,7 +158,7 @@ func (s *Server) handleWithAdapters(
 			if errMsg == "" {
 				errMsg = "unknown_adapter_error"
 			}
-			s.onRequestCompleted(
+			s.onRequestCompletedFor(ctx,
 				openAIReq.Model, preferred.UpstreamModel, preferred.ProviderKey,
 				requestStart,
 				zeroUsage(string(preferred.Protocol), "adapter_error"),
@@ -196,6 +196,11 @@ func (s *Server) handleWithAdapters(
 	// Inject web search tools at Core level if mode is "injected".
 	// This replaces web_search/web_search_preview with tavily_search/firecrawl_fetch tools.
 	wsInjected := s.injectCoreWebSearch(ctx, coreReq, preferred, openAIReq, wsMode)
+	if wsInjected {
+		// Bridge-executed search is a server-side action: once dispatched, a
+		// replay could repeat a fetch whose outcome is unknown.
+		markAttemptSideEffects(ctx)
+	}
 	searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, openAIReq.Model)
 
 	// Tell the adapter which provider it is converting for: the chat adapter
@@ -828,7 +833,7 @@ func (s *Server) handleWithAdapters(
 			"duration", reqDuration,
 		)
 
-		s.onRequestCompleted(
+		s.onRequestCompletedFor(ctx,
 			openAIReq.Model, preferred.UpstreamModel, preferred.ProviderKey,
 			requestStart, usage,
 			reqCost, "success", "",
@@ -1877,7 +1882,7 @@ func (s *Server) handleAdapterStream(
 			}, true) // input tokens now include cache (normalized at adapter level)
 		}
 		reqCost := computeCostWithProviderPricing(pm, s.stats, openAIReq.Model, candidate.UpstreamModel, candidate.ProviderKey, billingUsage)
-		s.onRequestCompleted(
+		s.onRequestCompletedFor(ctx,
 			openAIReq.Model, candidate.UpstreamModel, candidate.ProviderKey,
 			requestStart, usage,
 			reqCost, "success", "",
@@ -1991,7 +1996,7 @@ func (s *Server) writeCoreResponseAsOpenAIStream(
 		"duration", time.Since(requestStart),
 	)
 	if s.pluginRegistry != nil {
-		s.onRequestCompleted(
+		s.onRequestCompletedFor(ctx,
 			openAIReq.Model, candidate.UpstreamModel, candidate.ProviderKey,
 			requestStart, usageFromAnthropic(string(config.ProtocolAnthropic), "core_visual_stream", usage, true),
 			reqCost, "success", "",

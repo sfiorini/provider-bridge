@@ -140,6 +140,10 @@ func (pm *ProviderManager) runWithRotation(ctx context.Context, providerKey stri
 		return fmt.Errorf("provider %q not found", providerKey)
 	}
 	start := pm.ActiveKeyIndex(providerKey)
+	if IsSingleAttempt(ctx) {
+		// A managed ordered attempt owns retry: exactly one key, no rotation.
+		return attempt(start)
+	}
 	var firstErr error
 	for k := 0; k < n; k++ {
 		if err := ctx.Err(); err != nil {

@@ -85,6 +85,11 @@ func (s *Server) executeCoreUpstream(
 
 	outcome.WSMode = resolvedWebSearchMode(pm, modelAlias, preferred)
 	outcome.WSInjected = s.injectCoreWebSearchAlias(ctx, coreReq, preferred, modelAlias, outcome.WSMode)
+	if outcome.WSInjected {
+		// Bridge-executed search crosses the side-effect boundary: the attempt
+		// is no longer replayable even if it fails before producing content.
+		markAttemptSideEffects(ctx)
+	}
 	searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, modelAlias)
 
 	// Tell the adapter which provider it is converting for: the chat adapter

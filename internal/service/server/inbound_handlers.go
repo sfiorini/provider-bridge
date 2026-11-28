@@ -8,6 +8,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -159,6 +160,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	route, err := s.resolveModelOrFallback(modelAlias)
 	if err != nil {
 		log.Warn("model resolution failed", "model", modelAlias, "error", err)
+		if noMember, isNoMember := asNoAvailableMember(err); isNoMember {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", noMember.Error())
+			s.inboundErrorCompletion(modelAlias, requestStart, "model_unavailable")
+			return
+		}
 		writeAnthropicError(w, http.StatusNotFound, "not_found_error", err.Error())
 		s.inboundErrorCompletion(modelAlias, requestStart, "resolve_model")
 		return
@@ -178,14 +184,30 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	outcome, err := s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
-	if err != nil {
-		log.Error("upstream execution failed", "error", err)
-		record.Error = traceError("core_upstream", err)
-		writeAnthropicError(w, http.StatusBadGateway, inboundAnthropicErrorType(http.StatusBadGateway), err.Error())
-		s.inboundErrorCompletion(modelAlias, requestStart, "core_upstream")
-		return
+	var outcome *coreUpstreamOutcome
+	if isWrapperRoute(route) {
+		// Managed ordered wrapper: the coordinator owns member selection,
+		// retry, the commit boundary and the aggregate terminal error.
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundMessages)
+		if orderedErr != nil {
+			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
+			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
+			writeOrderedAnthropicError(w, orderedErr)
+			s.inboundErrorCompletion(modelAlias, requestStart, orderedUpstreamMessage(modelAlias, orderedErr))
+			return
+		}
+		outcome = orderedOutcome
+	} else {
+		outcome, err = s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
+		if err != nil {
+			log.Error("upstream execution failed", "error", err)
+			record.Error = traceError("core_upstream", err)
+			writeAnthropicError(w, http.StatusBadGateway, inboundAnthropicErrorType(http.StatusBadGateway), err.Error())
+			s.inboundErrorCompletion(modelAlias, requestStart, "core_upstream")
+			return
+		}
 	}
+	publicModel := orderedPublicModel(route, modelAlias)
 
 	if anthReq.Stream {
 		streamAdapter, ok := s.adapterRegistry.GetClientStream(anthropic.ClientProtocolID)
@@ -206,7 +228,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			s.inboundErrorCompletion(modelAlias, requestStart, "stream_type")
 			return
 		}
-		usage := s.writeAnthropicSSE(w, r, streamResult, record, outcome)
+		usage := s.writeAnthropicSSE(w, r, streamResult, record, outcome, publicModel)
 		s.recordInboundCompletion(modelAlias, outcome, usage, requestStart, true)
 		return
 	}
@@ -224,6 +246,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicError(w, http.StatusInternalServerError, "api_error", "unexpected response type")
 		s.inboundErrorCompletion(modelAlias, requestStart, "response_type")
 		return
+	}
+	if publicModel != "" {
+		// Public identity is the requested wrapper; the actual offer stays in
+		// the internal usage/billing records.
+		msgResp.Model = publicModel
 	}
 
 	record.UpstreamRequest = msgResp
@@ -267,12 +294,14 @@ func (s *Server) writeAnthropicSSE(
 	result *anthropic.AnthropicStreamResult,
 	record mbtrace.Record,
 	outcome *coreUpstreamOutcome,
+	publicModel string,
 ) format.CoreUsage {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
 	for ev := range result.Chan() {
+		applyAnthropicPublicModel(publicModel, &ev)
 		if err := writeSSE(w, openai.StreamEvent{Event: ev.Type, Data: ev}); err != nil {
 			slog.Default().Warn("SSE write failed; aborting stream", "error", err)
 			break
@@ -394,6 +423,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	route, err := s.resolveModelOrFallback(modelAlias)
 	if err != nil {
 		log.Warn("model resolution failed", "model", modelAlias, "error", err)
+		if noMember, isNoMember := asNoAvailableMember(err); isNoMember {
+			writeOpenAIError(w, http.StatusBadRequest, openaiErrorPayload("invalid_request_error", "model_unavailable", noMember.Error()))
+			s.inboundErrorCompletion(modelAlias, requestStart, "model_unavailable")
+			return
+		}
 		payload := openai.ErrorResponse{Error: openai.ErrorObject{
 			Message: err.Error(), Type: "invalid_request_error", Code: "model_not_found",
 		}}
@@ -422,17 +456,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outcome, err := s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
-	if err != nil {
-		log.Error("upstream execution failed", "error", err)
-		record.Error = traceError("core_upstream", err)
-		payload := openai.ErrorResponse{Error: openai.ErrorObject{
-			Message: err.Error(), Type: "server_error", Code: "provider_error",
-		}}
-		writeOpenAIError(w, http.StatusBadGateway, payload)
-		s.inboundErrorCompletion(modelAlias, requestStart, "core_upstream")
-		return
+	var outcome *coreUpstreamOutcome
+	if isWrapperRoute(route) {
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundChat)
+		if orderedErr != nil {
+			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
+			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
+			writeOrderedOpenAIError(w, orderedErr)
+			s.inboundErrorCompletion(modelAlias, requestStart, orderedUpstreamMessage(modelAlias, orderedErr))
+			return
+		}
+		outcome = orderedOutcome
+	} else {
+		outcome, err = s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
+		if err != nil {
+			log.Error("upstream execution failed", "error", err)
+			record.Error = traceError("core_upstream", err)
+			payload := openai.ErrorResponse{Error: openai.ErrorObject{
+				Message: err.Error(), Type: "server_error", Code: "provider_error",
+			}}
+			writeOpenAIError(w, http.StatusBadGateway, payload)
+			s.inboundErrorCompletion(modelAlias, requestStart, "core_upstream")
+			return
+		}
 	}
+	publicModel := orderedPublicModel(route, modelAlias)
 
 	if chatReq.Stream {
 		streamAdapter, ok := s.adapterRegistry.GetClientStream(chat.ClientProtocolID)
@@ -462,7 +510,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.inboundErrorCompletion(modelAlias, requestStart, "stream_type")
 			return
 		}
-		usage := s.writeChatSSE(w, streamResult, record)
+		usage := s.writeChatSSE(w, streamResult, record, publicModel)
 		if s.tracer != nil && s.tracer.Enabled() && outcome.ProviderBuf != nil {
 			var providerChunks []chat.ChatStreamChunk
 			for _, raw := range outcome.ProviderBuf() {
@@ -499,6 +547,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.inboundErrorCompletion(modelAlias, requestStart, "response_type")
 		return
 	}
+	if publicModel != "" {
+		chatResp.Model = publicModel
+	}
 
 	record.ChatResponse = chatResp
 	writeJSON(w, http.StatusOK, chatResp)
@@ -524,6 +575,7 @@ func (s *Server) writeChatSSE(
 	w http.ResponseWriter,
 	result *chat.ChatClientStreamResult,
 	record mbtrace.Record,
+	publicModel string,
 ) format.CoreUsage {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -531,6 +583,7 @@ func (s *Server) writeChatSSE(
 
 	var usage format.CoreUsage
 	for chunk := range result.Chan() {
+		chunk = applyChatPublicModel(publicModel, chunk)
 		if chunk.Usage != nil {
 			usage = format.CoreUsage{
 				InputTokens:  chunk.Usage.PromptTokens,

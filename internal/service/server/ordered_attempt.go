@@ -1,0 +1,1309 @@
+// Package server serves the Provider Bridge inbound wire protocols.
+//
+// This file implements the ordered attempt coordinator: the single place that
+// decides which member of a managed route wrapper serves a request. It owns
+//
+//   - eligibility filtering (inbound wire × upstream protocol × feature),
+//   - attempt-local state (fresh request copy, cancellation scope, side-effect
+//     tracking, response-commit tracking),
+//   - health: durable quota/quarantine state plus ephemeral transport
+//     cooldowns, keyed by credential generation so a rotated key recovers
+//     immediately,
+//   - half-open leases so a cooling scope admits exactly one probe at a time,
+//   - and the aggregate terminal error (400 / 429 + Retry-After / 503 / 504).
+//
+// The coordinator never executes a provider call itself: a caller supplies one
+// attempt closure that runs a single member and reports whether it committed a
+// response. That keeps the protocol handlers in charge of their own wire shape
+// while every retry decision stays in one reviewed place.
+//
+// 4C (ACP) plugs in through the same seam: an ACP member is another
+// attemptMechanism whose attempt closure streams runner updates into the same
+// staging/commit boundary. Nothing in this file needs to know about ACP.
+
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"providerbridge/internal/config"
+	"providerbridge/internal/extension/plugin"
+	"providerbridge/internal/format"
+	"providerbridge/internal/protocol/openai"
+	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/store"
+	"providerbridge/internal/session"
+)
+
+// ============================================================================
+// Tunables
+// ============================================================================
+
+const (
+	// quotaCooldownFloor is the cooldown for a quota rejection without a
+	// Retry-After hint. It doubles on consecutive failures.
+	quotaCooldownFloor = 30 * time.Second
+	// quotaCooldownCeiling bounds the doubled quota cooldown.
+	quotaCooldownCeiling = 5 * time.Minute
+	// transportCooldownFloor is the initial backoff after a replay-safe
+	// transport/5xx failure. It doubles up to transportCooldownCeiling.
+	transportCooldownFloor = 2 * time.Second
+	// transportCooldownCeiling bounds the doubled transport cooldown.
+	transportCooldownCeiling = time.Minute
+	// quarantineProbeAfter is how long a quarantined scope waits before it
+	// admits a single half-open probe on live traffic.
+	quarantineProbeAfter = 60 * time.Second
+	// halfOpenLeaseTTL bounds a half-open probe so a crashed probe cannot
+	// block the scope forever.
+	halfOpenLeaseTTL = 30 * time.Second
+	// defaultAttemptTimeout bounds one member attempt. The request deadline
+	// always wins; this only stops a hung member from consuming the whole
+	// request budget.
+	defaultAttemptTimeout = 5 * time.Minute
+	// defaultFirstContentBudget bounds the time an attempt may spend in
+	// lifecycle-only output before its first semantic content. A member that
+	// pings forever without producing content fails the attempt pre-commit.
+	defaultFirstContentBudget = 90 * time.Second
+	// stagedAttemptLimit bounds pre-commit staging. Overflow fails the
+	// attempt before anything is written to the client.
+	stagedAttemptLimit = 512 << 10
+)
+
+// ============================================================================
+// Health scopes
+// ============================================================================
+
+// scopeKind classifies a health scope.
+type scopeKind string
+
+const (
+	// scopeOffer is one provider/model pair: model-missing quarantines and
+	// provider-wide failures are recorded here.
+	scopeOffer scopeKind = "offer"
+	// scopeQuota is one provider credential generation: a 429 cools the
+	// whole credential, because per-model quota cannot be verified.
+	scopeQuota scopeKind = "quota"
+	// scopeProvider is one provider key: credentials rejected by the
+	// upstream (401/403) quarantine here.
+	scopeProvider scopeKind = "provider"
+)
+
+// healthScope is one namespaced availability domain.
+type healthScope struct {
+	Kind       scopeKind
+	Key        string
+	Generation string
+}
+
+// offerScope returns the pair scope for a candidate.
+func offerScope(c provider.ProviderCandidate) healthScope {
+	return healthScope{Kind: scopeOffer, Key: "offer:" + c.ProviderKey + "/" + c.ModelSlug}
+}
+
+// providerScope returns the provider-wide scope for a candidate.
+func providerScope(c provider.ProviderCandidate) healthScope {
+	return healthScope{Kind: scopeProvider, Key: "provider:" + c.ProviderKey}
+}
+
+// credentialGeneration derives a short, non-reversible identifier for the
+// provider's active credential. Rotation therefore produces a new scope key and
+// immediately recovers from a quota block scoped to the old credential.
+func credentialGeneration(pm *provider.ProviderManager, providerKey string) string {
+	key := ""
+	if pm != nil {
+		key = pm.ProviderAPIKey(providerKey)
+	}
+	if key == "" {
+		return "none"
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:6])
+}
+
+// quotaScopeFor returns the credential-scoped quota domain for a candidate.
+// HTTP providers do not publish per-model quota domains, so the conservative
+// and verifiable scope is the credential itself.
+func quotaScopeFor(pm *provider.ProviderManager, c provider.ProviderCandidate) healthScope {
+	generation := credentialGeneration(pm, c.ProviderKey)
+	return healthScope{Kind: scopeQuota, Key: "quota:" + c.ProviderKey + ":" + generation, Generation: generation}
+}
+
+// scopesForCandidate returns every scope that must be admitted before the
+// attempt and reported after it.
+func scopesForCandidate(pm *provider.ProviderManager, c provider.ProviderCandidate) []healthScope {
+	return []healthScope{offerScope(c), providerScope(c), quotaScopeFor(pm, c)}
+}
+
+// ============================================================================
+// Parsed Retry-After
+// ============================================================================
+
+// parseRetryAfter parses an upstream Retry-After value: either delta-seconds or
+// an HTTP date. It returns 0 when the header is absent or invalid. A value in
+// the past is clamped to zero (immediately retryable) rather than negative.
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		d := when.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
+}
+
+// ============================================================================
+// Health registry
+// ============================================================================
+
+// healthEntry is the in-memory view of one scope.
+type healthEntry struct {
+	FailureCount int
+	CoolUntil    time.Time
+	Quarantined  bool
+	Reason       string
+	Generation   string
+}
+
+// healthLease is a half-open probe ownership record.
+type healthLease struct {
+	Owner      string
+	Expires    time.Time
+	Generation string
+}
+
+// admission is the decision for one scope.
+type admission struct {
+	Allowed     bool
+	RetryAfter  time.Duration
+	HalfOpen    bool
+	Quarantined bool
+}
+
+// orderedHealth tracks durable quota/quarantine state and ephemeral transport
+// cooldowns, and serializes half-open probes per scope.
+type orderedHealth struct {
+	mu      sync.Mutex
+	entries map[string]*healthEntry
+	leases  map[string]*healthLease
+	now     func() time.Time
+	jitter  func(time.Duration) time.Duration
+	durable store.OperationalStateStore
+	log     *slog.Logger
+}
+
+// newOrderedHealth builds an empty registry. durable may be nil (tests, or a
+// deployment without persistence).
+func newOrderedHealth(durable store.OperationalStateStore) *orderedHealth {
+	return &orderedHealth{
+		entries: make(map[string]*healthEntry),
+		leases:  make(map[string]*healthLease),
+		now:     time.Now,
+		jitter: func(base time.Duration) time.Duration {
+			if base <= 0 {
+				return 0
+			}
+			// ±20% deterministic-for-tests jitter.
+			return time.Duration(rand.Int63n(int64(base/2+1))) - base/4
+		},
+		durable: durable,
+		log:     slog.Default(),
+	}
+}
+
+// load restores durable quota/quarantine rows. Ephemeral transport cooldowns
+// deliberately do not survive a restart.
+func (h *orderedHealth) load(ctx context.Context) {
+	if h.durable == nil {
+		return
+	}
+	rows, err := h.durable.LoadOperationalStates(ctx)
+	if err != nil {
+		h.log.Warn("ordered attempt health: durable state unavailable", "error", err)
+		return
+	}
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, row := range rows {
+		entry := &healthEntry{
+			FailureCount: row.FailureCount,
+			Quarantined:  row.Quarantined,
+			Reason:       row.Reason,
+			Generation:   row.Generation,
+		}
+		if row.CoolUntilMillis > 0 {
+			entry.CoolUntil = time.UnixMilli(row.CoolUntilMillis)
+		}
+		if !row.Quarantined && !entry.CoolUntil.After(now) {
+			// Fully expired transient state: nothing to restore.
+			continue
+		}
+		h.entries[row.ScopeKey] = entry
+	}
+}
+
+// admit decides whether one scope may serve right now. A cooling scope is
+// skipped; an expired-failure scope admits exactly one half-open probe (the
+// lease is taken atomically here).
+func (h *orderedHealth) admit(scope healthScope, owner string) admission {
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	entry := h.entries[scope.Key]
+	if entry == nil {
+		return admission{Allowed: true}
+	}
+	if scope.Generation != "" && entry.Generation != "" && entry.Generation != scope.Generation {
+		// The credential generation moved on (rotation): the block does not
+		// apply to this credential.
+		delete(h.entries, scope.Key)
+		delete(h.leases, scope.Key)
+		h.persistDelete(scope.Key)
+		return admission{Allowed: true}
+	}
+	if entry.CoolUntil.After(now) {
+		return admission{Allowed: false, RetryAfter: entry.CoolUntil.Sub(now), Quarantined: entry.Quarantined}
+	}
+	if entry.Quarantined && entry.CoolUntil.IsZero() {
+		// Quarantined without a probe window still gets one probe after the
+		// quarantine grace period.
+		if lease, ok := h.leases[scope.Key]; ok && lease.Owner != owner {
+			if lease.Expires.After(now) {
+				return admission{Allowed: false, RetryAfter: lease.Expires.Sub(now), Quarantined: true}
+			}
+		}
+		h.leases[scope.Key] = &healthLease{Owner: owner, Expires: now.Add(halfOpenLeaseTTL), Generation: entry.Generation}
+		return admission{Allowed: true, HalfOpen: true, Quarantined: true}
+	}
+	if entry.FailureCount > 0 || entry.Quarantined {
+		// Cooling finished but the scope is still marked failing: single probe.
+		if lease, ok := h.leases[scope.Key]; ok && lease.Owner != owner && lease.Expires.After(now) {
+			return admission{Allowed: false, RetryAfter: lease.Expires.Sub(now)}
+		}
+		h.leases[scope.Key] = &healthLease{Owner: owner, Expires: now.Add(halfOpenLeaseTTL), Generation: entry.Generation}
+		return admission{Allowed: true, HalfOpen: true}
+	}
+	return admission{Allowed: true}
+}
+
+// release drops the probe lease held by owner for one scope. Only the current
+// owner clears it, so a stale attempt cannot disturb a newer probe.
+func (h *orderedHealth) release(scope healthScope, owner string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if lease, ok := h.leases[scope.Key]; ok && lease.Owner == owner {
+		delete(h.leases, scope.Key)
+	}
+}
+
+// reportSuccess clears a scope's failure state. Only a success clears it: a
+// stale attempt (different owner) leaves a newer probe lease alone.
+func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
+	h.mu.Lock()
+	entry := h.entries[scope.Key]
+	if entry == nil {
+		h.mu.Unlock()
+		return
+	}
+	if lease, ok := h.leases[scope.Key]; ok && lease.Owner != owner {
+		// Someone else holds the current probe: clear the counters but keep
+		// its lease.
+		delete(h.entries, scope.Key)
+		h.mu.Unlock()
+		h.persistDelete(scope.Key)
+		return
+	}
+	delete(h.entries, scope.Key)
+	delete(h.leases, scope.Key)
+	h.mu.Unlock()
+	h.persistDelete(scope.Key)
+}
+
+// reportQuota cools a quota scope. A hint (upstream Retry-After) wins; without
+// one the cooldown starts at the floor and doubles per consecutive failure.
+func (h *orderedHealth) reportQuota(scope healthScope, hint time.Duration, reason string) time.Duration {
+	return h.reportBlock(scope, hint, reason, quotaCooldownCeiling, true)
+}
+
+// reportTransient cools an offer/provider scope after a replay-safe transport,
+// 5xx or timeout failure.
+func (h *orderedHealth) reportTransient(scope healthScope, hint time.Duration, reason string) time.Duration {
+	return h.reportBlock(scope, hint, reason, transportCooldownCeiling, false)
+}
+
+// reportQuarantine quarantines a scope until a successful probe or a corrected
+// configuration (a new credential generation) clears it.
+func (h *orderedHealth) reportQuarantine(scope healthScope, reason string) {
+	h.reportBlock(scope, quarantineProbeAfter, reason, quarantineProbeAfter, true)
+}
+
+// reportBlock applies one failure to a scope and returns the resulting cooldown.
+func (h *orderedHealth) reportBlock(scope healthScope, hint time.Duration, reason string, ceiling time.Duration, durable bool) time.Duration {
+	now := h.now()
+	h.mu.Lock()
+	entry := h.entries[scope.Key]
+	if entry == nil {
+		entry = &healthEntry{}
+		h.entries[scope.Key] = entry
+	}
+	if scope.Generation != "" {
+		entry.Generation = scope.Generation
+	}
+	entry.FailureCount++
+	entry.Reason = reason
+	entry.Quarantined = durable
+	cooldown := hint
+	if hint > 0 {
+		// An upstream hint is honored exactly (including an HTTP-date): the
+		// ceiling only bounds backoff the bridge computes for itself.
+		entry.Quarantined = entry.Quarantined || scope.Kind == scopeQuota
+	} else {
+		cooldown = transportCooldownFloor
+		if scope.Kind == scopeQuota || durable {
+			cooldown = quotaCooldownFloor
+		}
+		for i := 1; i < entry.FailureCount && cooldown < ceiling; i++ {
+			cooldown *= 2
+		}
+		if scope.Kind != scopeQuota && !durable {
+			cooldown += h.jitter(cooldown)
+		}
+		if cooldown > ceiling {
+			cooldown = ceiling
+		}
+	}
+	if cooldown <= 0 {
+		cooldown = time.Millisecond
+	}
+	entry.CoolUntil = now.Add(cooldown)
+	snapshot := *entry
+	h.mu.Unlock()
+
+	if durable || scope.Kind == scopeQuota {
+		h.persist(scope, snapshot)
+	}
+	return cooldown
+}
+
+// persist writes a durable row (best-effort).
+func (h *orderedHealth) persist(scope healthScope, entry healthEntry) {
+	if h.durable == nil {
+		return
+	}
+	row := store.OperationalStateRow{
+		ScopeKey:     scope.Key,
+		Kind:         string(scope.Kind),
+		FailureCount: entry.FailureCount,
+		Quarantined:  entry.Quarantined,
+		Reason:       entry.Reason,
+		Generation:   entry.Generation,
+		UpdatedAt:    h.now().UTC().Format(time.RFC3339),
+	}
+	if !entry.CoolUntil.IsZero() {
+		row.CoolUntilMillis = entry.CoolUntil.UnixMilli()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := h.durable.UpsertOperationalState(ctx, row); err != nil {
+			h.log.Warn("ordered attempt health: durable write failed", "scope", scope.Key, "error", err)
+		}
+	}()
+}
+
+// persistDelete removes a durable row (best-effort).
+func (h *orderedHealth) persistDelete(scopeKey string) {
+	if h.durable == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := h.durable.DeleteOperationalState(ctx, scopeKey); err != nil {
+			h.log.Warn("ordered attempt health: durable delete failed", "scope", scopeKey, "error", err)
+		}
+	}()
+}
+
+// ============================================================================
+// Member executor seam (4C insertion point)
+// ============================================================================
+
+// orderedMemberRequest carries one member attempt's inputs to an extension
+// executor. It is the seam story 4C uses: an ACP member executor receives the
+// same attempt scope, staged writer and staged Core request the HTTP members get,
+// so ACP text updates, terminal mapping and cancellation land in the same
+// commit/side-effect boundary without the coordinator learning about ACP.
+type orderedMemberRequest struct {
+	// Inbound is the consumer's wire protocol.
+	Inbound inboundWire
+	// Model is the requested public wrapper ID.
+	Model string
+	// Responses is set for the Responses inbound (preserved wire fields).
+	Responses *openai.ResponsesRequest
+	// Core is set for the Messages/Chat inbounds.
+	Core *format.CoreRequest
+	// Writer receives the attempt output. For a raw-wire executor this is the
+	// attempt's staged writer; a Core executor returns a Core result instead.
+	Writer http.ResponseWriter
+	// Session is the request session (reasoning replay and plugin scanning).
+	Session *session.Session
+}
+
+// orderedMemberExecutor is implemented by an extension protocol executor. 4A/4B
+// register none, so every ACP member stays ineligible; 4C registers one and its
+// protocol becomes part of the eligibility matrix automatically.
+type orderedMemberExecutor interface {
+	// Supports reports whether this executor handles the upstream protocol.
+	Supports(protocol string) bool
+	// ExecuteMember runs one ordered attempt for the member. It must honor the
+	// ctx cancellation scope, report committed=true exactly when bytes reached
+	// the client, and return a classified failure otherwise.
+	ExecuteMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (committed bool, failure *attemptFailure)
+}
+
+// memberExecutorFor returns the registered extension executor for a protocol.
+func (s *Server) memberExecutorFor(protocol string) orderedMemberExecutor {
+	for _, executor := range s.memberExecutors {
+		if executor.Supports(protocol) {
+			return executor
+		}
+	}
+	return nil
+}
+
+// ============================================================================
+// Attempt plan (eligibility)
+// ============================================================================
+
+// inboundWire identifies the inbound wire protocol of one request.
+type inboundWire string
+
+const (
+	inboundResponses inboundWire = "responses"
+	inboundMessages  inboundWire = "messages"
+	inboundChat      inboundWire = "chat-completions"
+)
+
+// attemptMechanism selects how one member is executed.
+type attemptMechanism string
+
+const (
+	// mechanismRawResponses forwards the preserved Responses wire fields to a
+	// raw Responses upstream through an attempt-local staged writer.
+	mechanismRawResponses attemptMechanism = "raw-responses"
+	// mechanismAdapter converts Responses → Core → anthropic/chat upstream.
+	mechanismAdapter attemptMechanism = "adapter"
+	// mechanismCore runs the shared Core upstream executor for the Messages
+	// and Chat inbounds.
+	mechanismCore attemptMechanism = "core"
+	// mechanismACP is reserved for 4C: the runner-backed ACP member. It is
+	// declared here so the seam exists, and never selected by 4A/4B.
+	mechanismACP attemptMechanism = "acp"
+)
+
+// attemptMember is one ordered member that passed eligibility.
+type attemptMember struct {
+	Candidate provider.ProviderCandidate
+	Ordinal   int
+	Mechanism attemptMechanism
+}
+
+// ineligibleMember records a member skipped before dispatch, with the reason.
+type ineligibleMember struct {
+	Ordinal  int
+	Provider string
+	Model    string
+	Reason   string
+}
+
+// attemptPlan is the immutable, revision-local resolution of one wrapper.
+type attemptPlan struct {
+	Model      string
+	Inbound    inboundWire
+	Members    []attemptMember
+	Ineligible []ineligibleMember
+	Skipped    []provider.SkippedMember
+}
+
+// attemptOptions carry the request features eligibility depends on.
+type attemptOptions struct {
+	// StoreRequested is the effective Responses storage flag (omitted = true).
+	StoreRequested bool
+	// PreviousResponseID is the Responses continuation handle, if any.
+	PreviousResponseID string
+	// Stream reports whether the inbound request asks for a stream.
+	Stream bool
+}
+
+// ineligible400Message builds a native 400 message naming unsupported fields.
+func (p *attemptPlan) ineligible400Message() string {
+	if len(p.Ineligible) == 0 {
+		return fmt.Sprintf("model %q has no member able to honor this request", p.Model)
+	}
+	parts := make([]string, 0, len(p.Ineligible))
+	for _, m := range p.Ineligible {
+		parts = append(parts, fmt.Sprintf("%s/%s (%s)", m.Provider, m.Model, m.Reason))
+	}
+	return fmt.Sprintf("model %q cannot honor this request: %s", p.Model, strings.Join(parts, ", "))
+}
+
+// planOrderedAttempt filters a wrapper's members for one inbound request.
+// Members that cannot honor the complete request are skipped before dispatch —
+// never silently degraded.
+func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *provider.ResolvedRoute, opts attemptOptions) *attemptPlan {
+	plan := &attemptPlan{Model: model, Inbound: inbound, Skipped: route.Skipped}
+	if plan.Model == "" {
+		plan.Model = "route"
+	}
+
+	candidates := route.Candidates
+	storageMembers := make([]int, 0, len(candidates))
+	for i, candidate := range candidates {
+		if candidate.Protocol == config.ProtocolOpenAIResponse && inbound == inboundResponses {
+			storageMembers = append(storageMembers, i)
+		}
+	}
+
+	for ordinal, candidate := range candidates {
+		reason := s.memberIneligibility(inbound, candidate, opts)
+		if reason == "" && opts.PreviousResponseID != "" {
+			reason = s.continuationIneligibility(candidate, storageMembers)
+		}
+		if reason != "" {
+			plan.Ineligible = append(plan.Ineligible, ineligibleMember{
+				Ordinal:  ordinal,
+				Provider: candidate.ProviderKey,
+				Model:    candidate.ModelSlug,
+				Reason:   reason,
+			})
+			continue
+		}
+		plan.Members = append(plan.Members, attemptMember{
+			Candidate: candidate,
+			Ordinal:   ordinal,
+			Mechanism: memberMechanism(inbound, candidate),
+		})
+	}
+	return plan
+}
+
+// memberMechanism maps (inbound, upstream protocol) to an execution mechanism.
+func memberMechanism(inbound inboundWire, candidate provider.ProviderCandidate) attemptMechanism {
+	if inbound == inboundResponses {
+		if candidate.Protocol == config.ProtocolOpenAIResponse {
+			return mechanismRawResponses
+		}
+		return mechanismAdapter
+	}
+	return mechanismCore
+}
+
+// memberIneligibility reports why a member cannot honor this request, or "".
+func (s *Server) memberIneligibility(inbound inboundWire, candidate provider.ProviderCandidate, opts attemptOptions) string {
+	if s.memberExecutorFor(candidate.Protocol) != nil {
+		// An extension executor (4C ACP) declares its own wire guarantees.
+		return ""
+	}
+	switch inbound {
+	case inboundResponses:
+		switch candidate.Protocol {
+		case config.ProtocolOpenAIResponse:
+			return ""
+		case config.ProtocolAnthropic, config.ProtocolOpenAIChat:
+			if opts.StoreRequested {
+				// Core conversion cannot provide upstream response storage,
+				// ownership or retrieval semantics.
+				return "no Responses storage semantics for store=true"
+			}
+			return ""
+		default:
+			return fmt.Sprintf("protocol %q has no ordered executor for this inbound", candidate.Protocol)
+		}
+	case inboundMessages, inboundChat:
+		switch candidate.Protocol {
+		case config.ProtocolAnthropic, config.ProtocolOpenAIChat:
+			return ""
+		case config.ProtocolOpenAIResponse:
+			return "raw Responses upstream has no tested Core conversion for this inbound"
+		default:
+			return fmt.Sprintf("protocol %q has no ordered executor for this inbound", candidate.Protocol)
+		}
+	default:
+		return fmt.Sprintf("inbound %q is not supported", inbound)
+	}
+}
+
+// continuationIneligibility reports why a previous_response_id cannot be replayed
+// on this member. Cross-member replay is never allowed: a stored response is
+// bound to the upstream storage domain that created it.
+func (s *Server) continuationIneligibility(candidate provider.ProviderCandidate, storageMembers []int) string {
+	if candidate.Protocol != config.ProtocolOpenAIResponse {
+		return "previous_response_id requires the upstream storage domain"
+	}
+	if len(storageMembers) > 1 {
+		return "previous_response_id has no recorded member affinity"
+	}
+	return ""
+}
+
+// ============================================================================
+// Attempt state
+// ============================================================================
+
+// attemptStateKey is the context key type for the live attempt state.
+type attemptStateKey struct{}
+
+// attemptState tracks one member attempt independently of its wire output. Both
+// facts matter after a failure:
+//
+//   - SideEffects: upstream work may already have produced an external effect
+//     (server-side web search, a mutating server action). Such an attempt is
+//     never replayed, even if nothing was written to the client.
+//   - Committed: bytes reached the client. The coordinator records it, and no
+//     second member may contribute.
+//
+// The state also collects the consumer completion of the attempt so exactly one
+// completion is emitted for the whole request: the committed attempt's record is
+// flushed by the coordinator, and a failed attempt's record is discarded.
+type attemptState struct {
+	owner       string
+	member      attemptMember
+	sideEffects bool
+	completion  *completionRecord
+	// cancel cancels the attempt scope. The coordinator cancels it when the
+	// attempt settles, unless the attempt detached a committed stream: a
+	// committed Core stream is still being written after the closure returns,
+	// so its owner cancels when the stream ends instead.
+	cancel   context.CancelFunc
+	detached bool
+}
+
+// detachAttemptCancellation marks a committed streaming attempt as still owning
+// its cancellation scope and returns the cancel function for the stream owner.
+func detachAttemptCancellation(ctx context.Context) context.CancelFunc {
+	state := attemptFromContext(ctx)
+	if state == nil {
+		return func() {}
+	}
+	state.detached = true
+	if state.cancel == nil {
+		return func() {}
+	}
+	return state.cancel
+}
+
+// completionRecord is one captured consumer-completion call.
+type completionRecord struct {
+	Model       string
+	ActualModel string
+	ProviderKey string
+	Start       time.Time
+	Usage       plugin.RequestUsage
+	Cost        float64
+	Status      string
+	Error       string
+}
+
+// capture records the attempt's consumer completion instead of emitting it.
+func (st *attemptState) capture(record completionRecord) {
+	st.completion = &record
+}
+
+// flushCompletion emits the captured completion for a committed attempt.
+func (st *attemptState) flushCompletion(s *Server) {
+	if st.completion == nil {
+		return
+	}
+	record := *st.completion
+	s.onRequestCompleted(record.Model, record.ActualModel, record.ProviderKey,
+		record.Start, record.Usage, record.Cost, record.Status, record.Error)
+}
+
+// attemptFromContext returns the live attempt state, if any.
+func attemptFromContext(ctx context.Context) *attemptState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(attemptStateKey{}).(*attemptState)
+	return state
+}
+
+// markAttemptSideEffects records that the current attempt crossed a boundary
+// after which replaying would risk duplicating an external effect. Safe to call
+// when no attempt is active (legacy paths, tests).
+func markAttemptSideEffects(ctx context.Context) {
+	if state := attemptFromContext(ctx); state != nil {
+		if !state.sideEffects {
+			slog.Default().Warn("ordered attempt: side effects possible; retry window closed",
+				"provider", state.member.Candidate.ProviderKey,
+				"model", state.member.Candidate.ModelSlug)
+		}
+		state.sideEffects = true
+	}
+}
+
+// attemptPossiblySideEffecting reports whether the attempt may have produced an
+// external effect.
+func attemptPossiblySideEffecting(ctx context.Context) bool {
+	state := attemptFromContext(ctx)
+	return state != nil && state.sideEffects
+}
+
+// ============================================================================
+// Failure classification
+// ============================================================================
+
+// failureKind classifies one failed attempt.
+type failureKind int
+
+const (
+	// failureTransient is a replay-safe network/5xx/timeout failure: try the
+	// next candidate after cooling the scope.
+	failureTransient failureKind = iota
+	// failureQuota is a 429 (or 402) quota rejection: cool the credential.
+	failureQuota
+	// failureCredential is a rejected credential (401/403): quarantine the
+	// provider scope and try the next member.
+	failureCredential
+	// failureModelMissing means the upstream does not know the model:
+	// quarantine the offer and try the next member.
+	failureModelMissing
+	// failureDeterministic is a rejected request (bad input, unsupported
+	// field): terminal, never retried.
+	failureDeterministic
+	// failureAmbiguous means the attempt may have produced an external effect:
+	// terminal, never retried.
+	failureAmbiguous
+	// failureDeadline means the request deadline expired: terminal 504.
+	failureDeadline
+	// failureCanceled means the client went away: terminal, silent.
+	failureCanceled
+	// failureInternal is a bridge-side failure (conversion, configuration):
+	// terminal 502 unless nothing was written and a sibling can serve.
+	failureInternal
+)
+
+// attemptFailure is one classified failed attempt.
+type attemptFailure struct {
+	Kind       failureKind
+	Status     int
+	Message    string
+	RetryAfter time.Duration
+}
+
+// retryable reports whether another member may serve the request.
+func (f *attemptFailure) retryable() bool {
+	switch f.Kind {
+	case failureTransient, failureQuota, failureCredential, failureModelMissing, failureInternal:
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyStatus maps an upstream HTTP status to a failure kind.
+func classifyStatus(status int) failureKind {
+	switch {
+	case status == http.StatusTooManyRequests, status == http.StatusPaymentRequired:
+		return failureQuota
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return failureCredential
+	case status == http.StatusNotFound:
+		return failureModelMissing
+	case status == http.StatusRequestTimeout, status == http.StatusGatewayTimeout:
+		return failureTransient
+	case status >= 500:
+		return failureTransient
+	case status == http.StatusBadRequest, status == http.StatusConflict,
+		status == http.StatusUnprocessableEntity:
+		return failureDeterministic
+	case status >= 400:
+		return failureDeterministic
+	default:
+		return failureTransient
+	}
+}
+
+// ============================================================================
+// Aggregate outcome
+// ============================================================================
+
+// orderedErrorKind is the aggregate terminal category.
+type orderedErrorKind int
+
+const (
+	// orderedErrUnsupported: no member can honor the request → 400.
+	orderedErrUnsupported orderedErrorKind = iota
+	// orderedErrQuotaBlocked: every compatible member is quota-blocked → 429.
+	orderedErrQuotaBlocked
+	// orderedErrUnavailable: other exhaustion (quarantine, transport) → 503.
+	orderedErrUnavailable
+	// orderedErrDeadline: the request deadline expired → 504.
+	orderedErrDeadline
+	// orderedErrTerminal: a specific terminal failure (deterministic rejection,
+	// ambiguous side effect) → its own status.
+	orderedErrTerminal
+	// orderedErrClientGone: the client disconnected; nothing is written.
+	orderedErrClientGone
+)
+
+// orderedError is the terminal result of a coordinated request.
+type orderedError struct {
+	Kind       orderedErrorKind
+	Status     int
+	Message    string
+	RetryAfter time.Duration
+	Diagnostic string
+}
+
+// Error implements error.
+func (e *orderedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// httpStatus is the status to write for this error.
+func (e *orderedError) httpStatus() int {
+	if e.Status != 0 {
+		return e.Status
+	}
+	switch e.Kind {
+	case orderedErrUnsupported:
+		return http.StatusBadRequest
+	case orderedErrQuotaBlocked:
+		return http.StatusTooManyRequests
+	case orderedErrUnavailable:
+		return http.StatusServiceUnavailable
+	case orderedErrDeadline:
+		return http.StatusGatewayTimeout
+	case orderedErrClientGone:
+		return 0
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// retryAfterSeconds renders the Retry-After header value (rounded up seconds).
+func (e *orderedError) retryAfterSeconds() string {
+	if e.RetryAfter <= 0 {
+		return ""
+	}
+	seconds := int64((e.RetryAfter + time.Second - 1) / time.Second)
+	return strconv.FormatInt(seconds, 10)
+}
+
+// orderedOutcome is the result of a successful coordination.
+type orderedOutcome struct {
+	Member    attemptMember
+	Committed bool
+}
+
+// ============================================================================
+// Coordinator
+// ============================================================================
+
+// attemptFunc executes one member. It returns committed=true exactly when
+// bytes reached the client (successfully committed output). When committed is
+// false, the returned failure explains why the member could not serve — and is
+// nil only when the failure was already classified as terminal by the caller.
+type attemptFunc func(ctx context.Context, member attemptMember, owner string) (committed bool, failure *attemptFailure)
+
+// orderedRuntime bundles the coordinator's mutable state.
+type orderedRuntime struct {
+	health             *orderedHealth
+	pm                 func() *provider.ProviderManager
+	now                func() time.Time
+	attemptTimeout     time.Duration
+	firstContentBudget time.Duration
+	stageLimit         int
+}
+
+// orderedRuntimeFor lazily builds this server's coordinator state.
+func (s *Server) orderedRuntimeFor() *orderedRuntime {
+	s.orderedOnce.Do(func() {
+		var durable store.OperationalStateStore
+		if s.store != nil {
+			if candidate, ok := s.store.(store.OperationalStateStore); ok {
+				durable = candidate
+			}
+		}
+		health := newOrderedHealth(durable)
+		health.load(context.Background())
+		s.ordered = &orderedRuntime{
+			health:             health,
+			pm:                 s.activeProviderManager,
+			now:                time.Now,
+			attemptTimeout:     defaultAttemptTimeout,
+			firstContentBudget: defaultFirstContentBudget,
+			stageLimit:         stagedAttemptLimit,
+		}
+	})
+	return s.ordered
+}
+
+// coordinate walks the plan's members in administrator order and returns the
+// first committed attempt or an aggregate terminal error. Each member gets at
+// most one attempt per request, bounded by the request deadline.
+func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt attemptFunc) (*orderedOutcome, *orderedError) {
+	rt := s.orderedRuntimeFor()
+	pm := rt.pm()
+
+	var (
+		quotaWaits   []time.Duration
+		otherWaits   []time.Duration
+		diagnostics  []string
+		skippedQuota int
+		skippedOther int
+		attempts     int
+		lastFailure  *attemptFailure
+	)
+
+	if len(plan.Members) == 0 {
+		message := plan.ineligible400Message()
+		if len(plan.Skipped) > 0 {
+			message += fmt.Sprintf("; unavailable members: %s", skippedDetail(plan.Skipped))
+		}
+		return nil, &orderedError{Kind: orderedErrUnsupported, Message: message}
+	}
+
+	for _, member := range plan.Members {
+		if err := ctx.Err(); err != nil {
+			return nil, deadlineOrCanceledError(ctx, plan.Model)
+		}
+		candidate := member.Candidate
+		scopes := scopesForCandidate(pm, candidate)
+		// The owner token must be unique per request: a repeated token would
+		// let two requests share one half-open lease.
+		owner := fmt.Sprintf("%s#%d#%d#%d", plan.Model, member.Ordinal, attempts, nextAttemptOwnerID())
+
+		admitted := true
+		admittedScopes := make([]healthScope, 0, len(scopes))
+		for _, scope := range scopes {
+			decision := rt.health.admit(scope, owner)
+			if !decision.Allowed {
+				admitted = false
+				// Any half-open lease already taken for this member is
+				// released again: a member that cannot be admitted must not
+				// block the scope for other requests.
+				for _, held := range admittedScopes {
+					rt.health.release(held, owner)
+				}
+				if decision.Quarantined || scope.Kind == scopeProvider || scope.Kind == scopeOffer {
+					skippedOther++
+					otherWaits = append(otherWaits, decision.RetryAfter)
+					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (%s cooling)",
+						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, scope.Kind))
+				} else {
+					skippedQuota++
+					quotaWaits = append(quotaWaits, decision.RetryAfter)
+					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (quota cooling)",
+						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug))
+				}
+				break
+			}
+			admittedScopes = append(admittedScopes, scope)
+		}
+		if !admitted {
+			continue
+		}
+
+		attempts++
+		timeout := rt.attemptTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < timeout {
+				timeout = remaining
+			}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		state := &attemptState{owner: owner, member: member, cancel: cancel}
+		attemptCtx = context.WithValue(attemptCtx, attemptStateKey{}, state)
+		// A member attempt never performs a nested retry of its own.
+		attemptCtx = provider.WithSingleAttempt(attemptCtx)
+
+		committed, failure := attempt(attemptCtx, member, owner)
+		if !committed || !state.detached {
+			cancel()
+		}
+
+		for _, scope := range scopes {
+			rt.health.release(scope, owner)
+		}
+
+		if committed {
+			for _, scope := range scopes {
+				rt.health.reportSuccess(scope, owner)
+			}
+			state.flushCompletion(s)
+			slog.Default().Info("ordered attempt committed",
+				"model", plan.Model, "provider", candidate.ProviderKey,
+				"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal,
+				"side_effects", state.sideEffects)
+			return &orderedOutcome{Member: member, Committed: true}, nil
+		}
+
+		if state.sideEffects {
+			// Crossing the boundary closed the retry window, regardless of how
+			// the attempt failed afterwards.
+			message := fmt.Sprintf("model %q: attempt on %s/%s may have produced side effects and cannot be retried",
+				plan.Model, candidate.ProviderKey, candidate.ModelSlug)
+			return nil, &orderedError{Kind: orderedErrTerminal, Status: http.StatusBadGateway,
+				Message: message, Diagnostic: failureDetail(failure)}
+		}
+
+		if failure == nil {
+			failure = &attemptFailure{Kind: failureInternal, Status: http.StatusBadGateway,
+				Message: "attempt failed without a classified cause"}
+		}
+		lastFailure = failure
+
+		if failure.Kind == failureCanceled || ctx.Err() != nil {
+			return nil, deadlineOrCanceledError(ctx, plan.Model)
+		}
+
+		// Record health for the scopes this failure implicates.
+		switch failure.Kind {
+		case failureQuota:
+			cool := rt.health.reportQuota(quotaScopeFor(pm, candidate), failure.RetryAfter, failure.Message)
+			quotaWaits = append(quotaWaits, cool)
+			slog.Default().Warn("ordered attempt: quota cooldown",
+				"model", plan.Model, "provider", candidate.ProviderKey,
+				"model_slug", candidate.ModelSlug, "cooldown", cool, "reason", failure.Message)
+		case failureCredential:
+			rt.health.reportQuarantine(providerScope(candidate), failure.Message)
+			skippedOther++
+			slog.Default().Warn("ordered attempt: credential quarantined",
+				"model", plan.Model, "provider", candidate.ProviderKey, "reason", failure.Message)
+		case failureModelMissing:
+			rt.health.reportQuarantine(offerScope(candidate), failure.Message)
+			skippedOther++
+			slog.Default().Warn("ordered attempt: offer quarantined",
+				"model", plan.Model, "provider", candidate.ProviderKey,
+				"model_slug", candidate.ModelSlug, "reason", failure.Message)
+		case failureTransient:
+			cool := rt.health.reportTransient(offerScope(candidate), failure.RetryAfter, failure.Message)
+			otherWaits = append(otherWaits, cool)
+			slog.Default().Warn("ordered attempt: transient cooldown",
+				"model", plan.Model, "provider", candidate.ProviderKey,
+				"model_slug", candidate.ModelSlug, "cooldown", cool, "reason", failure.Message)
+		}
+
+		diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s failed: %s",
+			member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, failure.Message))
+
+		if !failure.retryable() {
+			// Deterministic rejection: terminal with the upstream status
+			// sanitized to a bridge error.
+			status := failure.Status
+			if status == 0 || status < 400 {
+				status = http.StatusBadGateway
+			}
+			if failure.Kind == failureDeterministic {
+				status = http.StatusBadGateway
+			}
+			return nil, &orderedError{
+				Kind:   orderedErrTerminal,
+				Status: status,
+				Message: fmt.Sprintf("model %q: upstream %s/%s rejected the request: %s",
+					plan.Model, candidate.ProviderKey, candidate.ModelSlug, failure.Message),
+				RetryAfter: failure.RetryAfter,
+				Diagnostic: failureDetail(failure),
+			}
+		}
+	}
+
+	// Nothing committed: build the aggregate terminal error.
+	if ctx.Err() != nil {
+		return nil, deadlineOrCanceledError(ctx, plan.Model)
+	}
+	detail := strings.Join(diagnostics, "; ")
+	if skippedQuota > 0 && skippedOther == 0 && lastFailure == nil {
+		return nil, &orderedError{
+			Kind:       orderedErrQuotaBlocked,
+			Message:    fmt.Sprintf("model %q: all eligible members are rate limited", plan.Model),
+			RetryAfter: earliestUsable(quotaWaits),
+			Diagnostic: detail,
+		}
+	}
+	if lastFailure != nil && lastFailure.Kind == failureQuota {
+		return nil, &orderedError{
+			Kind:       orderedErrQuotaBlocked,
+			Message:    fmt.Sprintf("model %q: upstream quota exhausted", plan.Model),
+			RetryAfter: earliestUsable(quotaWaits),
+			Diagnostic: detail,
+		}
+	}
+	waits := append(append([]time.Duration{}, quotaWaits...), otherWaits...)
+	return nil, &orderedError{
+		Kind:       orderedErrUnavailable,
+		Message:    fmt.Sprintf("model %q: no member could serve the request", plan.Model),
+		RetryAfter: earliestUsable(waits),
+		Diagnostic: detail,
+	}
+}
+
+// deadlineOrCanceledError distinguishes a bridge deadline (504) from a client
+// disconnect (nothing to write).
+func deadlineOrCanceledError(ctx context.Context, model string) *orderedError {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &orderedError{
+			Kind:    orderedErrDeadline,
+			Status:  http.StatusGatewayTimeout,
+			Message: fmt.Sprintf("model %q: the request deadline expired before any member produced a response", model),
+		}
+	}
+	return &orderedError{Kind: orderedErrClientGone, Message: "client disconnected"}
+}
+
+// attemptOwnerSeq makes every half-open lease owner unique per request.
+var attemptOwnerSeq atomic.Int64
+
+// nextAttemptOwnerID returns a process-unique owner id.
+func nextAttemptOwnerID() int64 {
+	return attemptOwnerSeq.Add(1)
+}
+
+// earliestUsable returns the smallest positive duration in the list: the soonest
+// point at which any member could serve again. Zero when nothing is cooling.
+func earliestUsable(values []time.Duration) time.Duration {
+	var earliest time.Duration
+	for _, v := range values {
+		if v <= 0 {
+			continue
+		}
+		if earliest == 0 || v < earliest {
+			earliest = v
+		}
+	}
+	return earliest
+}
+
+// skippedDetail renders provider-skipped members for a 400 message.
+func skippedDetail(skipped []provider.SkippedMember) string {
+	parts := make([]string, 0, len(skipped))
+	for _, member := range skipped {
+		parts = append(parts, fmt.Sprintf("%s/%s (%s)", member.Provider, member.Model, member.Reason))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// asNoAvailableMember reports whether err is a wrapper whose current members
+// can all be skipped (disabled, not allowlisted, unknown).
+func asNoAvailableMember(err error) (*provider.NoAvailableMemberError, bool) {
+	var noMember *provider.NoAvailableMemberError
+	if errors.As(err, &noMember) {
+		return noMember, true
+	}
+	return nil, false
+}
+
+// failureDetail renders a sanitized diagnostic string (no credentials).
+func failureDetail(failure *attemptFailure) string {
+	if failure == nil {
+		return ""
+	}
+	if failure.Status != 0 {
+		return fmt.Sprintf("status %d: %s", failure.Status, failure.Message)
+	}
+	return failure.Message
+}
+
+// onRequestCompletedFor is the attempt-aware consumer-completion hook. Inside a
+// coordinated attempt the call is captured instead of emitted, so a discarded
+// attempt never produces a second consumer completion: the coordinator emits the
+// committed attempt's record (or one aggregate failure record) per request.
+func (server *Server) onRequestCompletedFor(ctx context.Context, model, actualModel, providerKey string, startTime time.Time, usage plugin.RequestUsage, cost float64, status, errMsg string) {
+	if state := attemptFromContext(ctx); state != nil {
+		state.capture(completionRecord{
+			Model:       model,
+			ActualModel: actualModel,
+			ProviderKey: providerKey,
+			Start:       startTime,
+			Usage:       usage,
+			Cost:        cost,
+			Status:      status,
+			Error:       errMsg,
+		})
+		return
+	}
+	server.onRequestCompleted(model, actualModel, providerKey, startTime, usage, cost, status, errMsg)
+}
+
+// ============================================================================
+// Error rendering
+// ============================================================================
+
+// writeOrderedOpenAIError renders an aggregate error in the OpenAI error shape
+// (used by the Responses and Chat Completions inbounds).
+func writeOrderedOpenAIError(w http.ResponseWriter, err *orderedError) {
+	if err == nil || err.Kind == orderedErrClientGone {
+		return
+	}
+	status := err.httpStatus()
+	if retry := err.retryAfterSeconds(); retry != "" {
+		w.Header().Set("Retry-After", retry)
+	}
+	code := "provider_error"
+	switch err.Kind {
+	case orderedErrUnsupported:
+		code = "unsupported_request"
+	case orderedErrQuotaBlocked:
+		code = "rate_limit_exceeded"
+	case orderedErrUnavailable:
+		code = "provider_unavailable"
+	case orderedErrDeadline:
+		code = "request_timeout"
+	}
+	errType := "server_error"
+	if status < 500 {
+		errType = "invalid_request_error"
+	}
+	writeOpenAIError(w, status, openaiErrorPayload(errType, code, err.Message))
+}
+
+// writeOrderedAnthropicError renders an aggregate error in the Anthropic shape.
+func writeOrderedAnthropicError(w http.ResponseWriter, err *orderedError) {
+	if err == nil || err.Kind == orderedErrClientGone {
+		return
+	}
+	status := err.httpStatus()
+	if retry := err.retryAfterSeconds(); retry != "" {
+		w.Header().Set("Retry-After", retry)
+	}
+	writeAnthropicError(w, status, inboundAnthropicErrorType(status), err.Message)
+}
+
+// openaiErrorPayload builds the OpenAI error envelope.
+func openaiErrorPayload(errType, code, message string) openai.ErrorResponse {
+	return openai.ErrorResponse{Error: openai.ErrorObject{
+		Message: message,
+		Type:    errType,
+		Code:    code,
+	}}
+}

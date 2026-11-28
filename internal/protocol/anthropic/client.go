@@ -34,6 +34,10 @@ type ProviderError struct {
 	Type       string
 	Message    string
 	RequestID  string
+	// RetryAfter is the raw upstream Retry-After header (delta-seconds or an
+	// HTTP date), carried so the ordered attempt coordinator can honor the
+	// upstream hint instead of inventing a backoff.
+	RetryAfter string
 }
 
 func (err *ProviderError) Error() string {
@@ -217,7 +221,8 @@ func (client *Client) newRequest(ctx context.Context, messageRequest MessageRequ
 
 func decodeProviderError(response *http.Response) error {
 	body, _ := io.ReadAll(response.Body)
-	providerError := &ProviderError{StatusCode: response.StatusCode, RequestID: response.Header.Get("request-id")}
+	providerError := &ProviderError{StatusCode: response.StatusCode, RequestID: response.Header.Get("request-id"),
+		RetryAfter: response.Header.Get("retry-after")}
 
 	var payload struct {
 		Error ErrorObject `json:"error"`

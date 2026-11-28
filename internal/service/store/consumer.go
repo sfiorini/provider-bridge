@@ -133,6 +133,19 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
 )`,
 		},
 		{
+			Name: "operational_state",
+			Schema: `CREATE TABLE IF NOT EXISTS {{table}} (
+    scope_key    TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    cool_until   INTEGER NOT NULL DEFAULT 0,
+    quarantined  INTEGER NOT NULL DEFAULT 0,
+    reason       TEXT DEFAULT '',
+    generation   TEXT DEFAULT '',
+    updated_at   TEXT
+)`,
+		},
+		{
 			Name: "changes",
 			Schema: `CREATE TABLE IF NOT EXISTS {{table}} (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
