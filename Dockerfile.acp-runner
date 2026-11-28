@@ -1,0 +1,170 @@
+# syntax=docker/dockerfile:1
+#
+# ACP runner image (story 3B).
+#
+# One image = one trust domain = one runner instance. It contains the runner
+# binary (cmd/acp-runner), the pinned OpenCode agent from the qualification
+# artifact (packaging/opencode/, story 1C), an init/reaper (tini, PID 1) and
+# nothing else. It never contains Provider Bridge, a provider credential, a
+# consumer endpoint or any application configuration: those arrive as one
+# read-only configuration file, one TLS secret set and one per-instance
+# credential volume.
+#
+# Contract: docs/ACP-RUNNER-RPC.md. Deployment: docs/DEPLOYMENT.md
+# ("ACP runner"), docker-compose.example.yml (service `acp-runner`).
+#
+# ---------------------------------------------------------------------------
+# Supply chain
+# ---------------------------------------------------------------------------
+# * GO_BUILDER_IMAGE must be pinned by digest and has no tag default: a guard
+#   below refuses anything that is not name@sha256:<64 hex>. Resolve it with
+#     docker buildx imagetools inspect golang:1.25-bookworm \
+#       --format '{{.Manifest.Digest}}'
+# * AGENT_IMAGE is the image produced by packaging/opencode/Dockerfile. That
+#   recipe already verifies the pinned base image by digest, the release archive
+#   and the extracted agent binary by SHA-256 per architecture. This file does
+#   NOT repeat those pins: it consumes that artifact and refuses anything that
+#   is not the qualified <version>-<arch> tag (or a digest of it), so the two
+#   files cannot drift apart.
+# * tini is the only package added on top of the agent image. Its version is
+#   asserted below so a distro change fails the build instead of silently
+#   changing PID-1 reaping behaviour.
+#
+# Build (from the repository root, after the agent image exists):
+#   docker build \
+#     --build-arg GO_BUILDER_IMAGE=golang:1.25-bookworm@sha256:<digest> \
+#     --build-arg AGENT_IMAGE=providerbridge/opencode-acp:2.4.2-amd64 \
+#     -f Dockerfile.acp-runner \
+#     -t providerbridge/acp-runner:local .
+#
+# ---------------------------------------------------------------------------
+# Runtime contract
+# ---------------------------------------------------------------------------
+# * Nonroot uid/gid 65532 (inherited from the agent image), no added
+#   capabilities, no writable root filesystem: the deployment runs it with
+#   read_only: true and exactly three writable paths:
+#       /var/lib/acp-runner/credentials  persistent, per-instance
+#       /var/lib/acp-runner/workspaces   ephemeral, size-limited, per-instance
+#       /tmp                             scratch only
+# * The listener is private: it is never published. Only the gateway identity
+#   may use the RPC surface; the runner identity may call runner/health so the
+#   readiness probe needs no gateway credential.
+# * Agents are launched per turn in their own process group with a fresh HOME,
+#   XDG tree, TMPDIR, database directory and empty workspace. tini reaps
+#   descendants that outlive their process group.
+
+ARG GO_BUILDER_IMAGE
+
+FROM ${GO_BUILDER_IMAGE} AS builder
+
+# Re-declared after FROM so the guard can see it. FROM already resolved the
+# reference; this only refuses a build that would silently use a mutable tag.
+ARG GO_BUILDER_IMAGE
+ARG TARGETOS
+ARG TARGETARCH
+
+RUN printf '%s\n' "${GO_BUILDER_IMAGE}" | grep -Eq '@sha256:[0-9a-f]{64}$' || { \
+      echo "GO_BUILDER_IMAGE must be pinned by digest (name@sha256:<64 hex>), got: ${GO_BUILDER_IMAGE}" >&2; \
+      exit 1; \
+    }
+
+WORKDIR /src
+
+# Dependency layer first so source edits do not refetch the module cache.
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN set -eu; \
+    goos="${TARGETOS:-linux}"; \
+    goarch="${TARGETARCH:-$(go env GOARCH)}"; \
+    CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+      -ldflags="-s -w" \
+      -o /out/acp-runner ./cmd/acp-runner; \
+    test -x /out/acp-runner
+
+# ---------------------------------------------------------------------------
+# Runtime: the qualified agent artifact plus the runner binary.
+# ---------------------------------------------------------------------------
+ARG AGENT_IMAGE=providerbridge/opencode-acp:2.4.2-amd64
+FROM ${AGENT_IMAGE} AS runtime
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Re-declared after FROM for the guard and the agent-tag check.
+ARG AGENT_IMAGE
+ARG OPENCODE_VERSION=2.4.2
+ARG TINI_VERSION=0.19.0
+ARG TARGETOS
+ARG TARGETARCH
+ARG BUILDARCH
+
+# The image must be the qualified artifact for the target architecture:
+# <name>-acp:<version>-<arch> or a digest of it. A floating "latest" or an
+# artifact built for another architecture cannot slip in.
+RUN set -eu; \
+    case "${TARGETOS:-linux}" in linux) ;; \
+      *) echo "unsupported TARGETOS: ${TARGETOS} (the runner is qualified on linux only)" >&2; exit 1 ;; \
+    esac; \
+    case "${TARGETARCH}" in amd64|arm64) ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH} (qualified: amd64, arm64)" >&2; exit 1 ;; \
+    esac; \
+    case "${AGENT_IMAGE}" in \
+      *"@sha256:"*) echo "agent image pinned by digest: ${AGENT_IMAGE}" ;; \
+      *opencode-acp:"${OPENCODE_VERSION}"-"${TARGETARCH}") echo "agent image: ${AGENT_IMAGE}" ;; \
+      *) echo "AGENT_IMAGE must be providerbridge/opencode-acp:${OPENCODE_VERSION}-${TARGETARCH} (or a digest of it), got: ${AGENT_IMAGE}" >&2; \
+         exit 1 ;; \
+    esac
+
+# The agent image ships the verified payload; assert it is there instead of
+# re-verifying digests that packaging/opencode/ already owns.
+RUN test -x /opt/opencode/opencode \
+ && test -s /usr/share/doc/opencode/LICENSE \
+ && test -s /usr/share/doc/opencode/LICENSE.provider-bridge
+
+# tini is PID 1: the runner must never be reparenting grandchildren, so an
+# init process reaps orphans while the runner runs, and forwards SIGTERM for the
+# bounded drain described in docs/ACP-RUNNER-RPC.md. curl is only a build tool
+# in the agent image; it is removed so the container carries no generic
+# download utility for an agent to reach for.
+USER root
+RUN set -eu; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends tini; \
+    if command -v curl >/dev/null 2>&1; then apt-get purge --yes curl; fi; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb; \
+    tini --version 2>&1 | grep -q "tini version ${TINI_VERSION}"; \
+    test -s /etc/ssl/certs/ca-certificates.crt; \
+    ! command -v curl
+
+# State lives under /var/lib and always comes from a mount. The directories are
+# pre-created with the runner UID so Docker's volume population gives a *fresh*
+# named volume the correct ownership and mode; an existing volume keeps its own
+# (see docs/DEPLOYMENT.md for the ownership check).
+RUN install -d -o 65532 -g 65532 -m 0700 \
+      /var/lib/acp-runner/credentials \
+      /var/lib/acp-runner/workspaces
+
+COPY --from=builder --chown=65532:65532 /out/acp-runner /usr/local/bin/acp-runner
+
+ENV HOME=/home/agent
+
+USER 65532:65532
+
+# Private RPC listener. Declared for documentation only: never publish it.
+EXPOSE 38441
+
+# Readiness: dial the listener with the runner identity (runner.tls.certFile)
+# and require runner/health to answer. This is the same probe the Compose
+# healthcheck uses; it needs no gateway credential because runner.selfHealth is
+# true in the example configuration.
+#
+# The configuration path matches config.acp-runner.example.yml and the Compose
+# secret target, so the image, the Compose service and the documented example
+# cannot drift apart. Override -config to run the image another way.
+HEALTHCHECK --interval=30s --timeout=15s --start-period=20s --retries=3 \
+  CMD ["/usr/local/bin/acp-runner", "-config", "/run/secrets/acp-runner/config.yml", "-check"]
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/acp-runner"]
+CMD ["-config", "/run/secrets/acp-runner/config.yml"]

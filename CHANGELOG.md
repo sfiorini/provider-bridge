@@ -65,6 +65,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 4C seam: an extension (ACP) member executor can be registered to make its
   protocol eligible and receive the same attempt scope, staged writer and Core
   request as the HTTP members. No ACP wire integration or runner is included yet.
+- ACP runner packaging (story 3B): `Dockerfile.acp-runner` builds a nonroot,
+  digest-pinned image from the qualified OpenCode artifact plus the runner
+  binary, with `tini` as PID 1, no HTTP client tooling, a read-only root
+  filesystem contract and a `-check` readiness probe. The optional `acp-runner`
+  Compose service is gated behind the `acp` profile (a gateway-only deployment
+  is unchanged), joins only a private `internal: true` network, publishes no
+  port, and takes its configuration, TLS identity and provider credentials as
+  read-only secrets plus one durable per-instance credential volume and one
+  size-limited ephemeral workspace volume.
+- `docs/DEPLOYMENT.md` gains the ACP runner administrator guide: building both
+  images, the two certificate identities and a verified OpenSSL recipe, runner
+  configuration, readiness, registration/discovery (marked as pending story
+  3C), egress, credential isolation, backup/restore, troubleshooting and
+  rollback.
+- `internal/e2e/acprunnerisolation` gates the packaging: container-free
+  Compose/Dockerfile/configuration invariants run on every `go test ./...`, and
+  the opt-in `TestRunnerIsolation` starts two runner containers on separate
+  private networks to check readiness, unauthorized peers (including the
+  sibling instance's certificate), disjoint credential volumes, simultaneous
+  turns, denied egress and canary-free logs and metadata.
 
 ## [0.2.5] - 2026-11-08
 

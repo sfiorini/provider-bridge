@@ -34,3 +34,148 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks:
+      - default
+      # Private runner network. Empty and unused until the optional ACP runner
+      # below is started; the gateway is the only peer a runner may talk to.
+      - acp-runner
+
+  # ---------------------------------------------------------------------------
+  # Optional ACP runner (stories 3A/3B/3C). Absent from the default deployment:
+  # a gateway-only `docker compose up` never starts it. Opt in with
+  #
+  #   docker compose --profile acp up -d
+  #
+  # Administrator guide (identity, credential volume, egress, readiness,
+  # discovery, troubleshooting, rollback): docs/DEPLOYMENT.md, "ACP runner".
+  # RPC and credential contract: docs/ACP-RUNNER-RPC.md.
+  #
+  # One container = one runner instance = one trust domain. Two instances mean
+  # two of these blocks, two credential volumes, two workspace volumes, two
+  # certificate sets and two private networks (see
+  # internal/e2e/acprunnerisolation/testdata/two-instance.compose.yml).
+  # ---------------------------------------------------------------------------
+  acp-runner:
+    profiles: ["acp"]
+    image: providerbridge/acp-runner:local
+    build:
+      context: .
+      dockerfile: Dockerfile.acp-runner
+      args:
+        # Required, digest-pinned. The defaults are mutable tags on purpose:
+        # Dockerfile.acp-runner refuses an unpinned Go builder, so a build can
+        # never silently use a floating base. Resolve both with
+        #   docker buildx imagetools inspect <image> --format '{{.Manifest.Digest}}'
+        # and pass them via ACP_RUNNER_GO_BUILDER_IMAGE / ACP_RUNNER_AGENT_IMAGE.
+        GO_BUILDER_IMAGE: ${ACP_RUNNER_GO_BUILDER_IMAGE:-golang:1.25-bookworm}
+        AGENT_IMAGE: ${ACP_RUNNER_AGENT_IMAGE:-providerbridge/opencode-acp:2.4.2-amd64}
+    container_name: acp-runner
+    restart: unless-stopped
+    # The image is immutable at runtime: every writable path is a declared
+    # mount below, so an agent has nowhere to persist tooling or state.
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Resource, process-count and log bounds. A runner serves one trust domain;
+    # raise these only with the credentials and the egress in the same domain.
+    cpus: "2.0"
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Never publish this port. Only the gateway joins the private network.
+    expose:
+      - "38441"
+    networks:
+      - acp-runner
+    # Configuration and transport identity arrive as single read-only files and
+    # are never passed as environment variables (so they cannot leak into logs,
+    # `docker inspect` or an agent environment). These four files are the only
+    # host paths in the runner deployment: no home directory, repository,
+    # config directory or Docker socket is mounted.
+    secrets:
+      - source: acp-runner-config
+        target: /run/secrets/acp-runner/config.yml
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: acp-runner-tls-cert
+        target: /run/secrets/acp-runner/tls.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: acp-runner-tls-key
+        target: /run/secrets/acp-runner/tls.key
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: acp-runner-bridge-ca
+        target: /run/secrets/acp-runner/bridge-ca.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+    volumes:
+      # Per-instance, durable, write-only provider credentials. Nothing else may
+      # share this volume, and it is never mounted into another runner.
+      - type: volume
+        source: acp-runner-credentials
+        target: /var/lib/acp-runner/credentials
+      # Per-turn private workspaces (HOME, XDG tree, database, TMPDIR, empty
+      # workspace). Size-limited, memory-backed and gone on restart: it is not a
+      # place to keep anything.
+      - type: volume
+        source: acp-runner-workspaces
+        target: /var/lib/acp-runner/workspaces
+    tmpfs:
+      # Scratch only; noexec/nosuid/nodev keep it from becoming an escape hatch.
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+
+networks:
+  # Private bridge<->runner network. internal: true removes any route off the
+  # host, so a runner has exactly one reachable peer: the gateway. Agent egress
+  # to a provider is a separate, explicit decision documented in
+  # docs/DEPLOYMENT.md ("Egress"); it is denied by default, here and in the
+  # example profile.
+  acp-runner:
+    internal: true
+
+volumes:
+  acp-runner-credentials:
+    # Durable per-instance secrets. Fresh volumes inherit uid/gid 65532 and mode
+    # 0700 from the image; an existing volume keeps its own ownership, so check
+    # it after copying one in (docs/DEPLOYMENT.md).
+    name: acp-runner-credentials
+  acp-runner-workspaces:
+    # Ephemeral, size-limited (512 MiB) and owned by the runner UID. A tmpfs
+    # volume is used instead of `tmpfs:` because the runner chmods this path to
+    # 0700 on startup and a root-owned tmpfs mount would make it fail closed.
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=536870912,uid=65532,gid=65532,mode=0700"
+    name: acp-runner-workspaces
+
+secrets:
+  # Created once by the administrator, read-only, root-owned on the host, mode
+  # 0600 for the key. See config.acp-runner.example.yml for the content of
+  # config.yml and docs/DEPLOYMENT.md for the identity setup.
+  acp-runner-config:
+    file: ${ACP_RUNNER_SECRETS_DIR:-./secrets/acp-runner}/config.yml
+  acp-runner-tls-cert:
+    file: ${ACP_RUNNER_SECRETS_DIR:-./secrets/acp-runner}/tls.crt
+  acp-runner-tls-key:
+    file: ${ACP_RUNNER_SECRETS_DIR:-./secrets/acp-runner}/tls.key
+  acp-runner-bridge-ca:
+    file: ${ACP_RUNNER_SECRETS_DIR:-./secrets/acp-runner}/bridge-ca.crt

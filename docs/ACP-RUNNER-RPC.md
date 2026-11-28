@@ -225,7 +225,12 @@ subset by name, never a URL, command or header.
 Story 3B (packaging) uses: `cmd/acp-runner -config <file> -check` as the
 container readiness probe, `credentialDir` on a protected volume owned by the
 runner UID, `workspaceDir` on a size-limited ephemeral mount, and only the
-private listener port published on the runner network.
+private listener port published on the runner network. It is implemented by
+`Dockerfile.acp-runner` and the opt-in `acp-runner` service in
+`docker-compose.example.yml`; the administrator procedure, the isolation rules
+and the rollback path are in
+[DEPLOYMENT.md](DEPLOYMENT.md#acp-runner), and the container gate is
+`internal/e2e/acprunnerisolation` (`TestRunnerIsolation`).
 
 Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
 `Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.

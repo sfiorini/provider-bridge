@@ -81,3 +81,6 @@ ai_plan/
 
 # Operator-private deployment runbooks (kept local-only, not shipped)
 deploy/mini/
+
+# ACP runner deployment material (private CA, runner identity, credentials)
+secrets/

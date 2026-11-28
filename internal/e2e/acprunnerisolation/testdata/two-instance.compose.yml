@@ -1,0 +1,233 @@
+# Two-instance ACP runner isolation recipe (story 3B).
+#
+# Driven by `TestRunnerIsolation` in the parent directory; not a deployment
+# file. It exists so the isolation gate runs two real runner containers with
+# distinct canaries and simultaneous turns, on separate private networks, and
+# can then prove that neither instance can read the other's credentials, reach
+# the other's listener or reach any destination the administrator did not
+# approve.
+#
+# Every value below comes from the test:
+#   ACP_ISO_PKI_DIR       generated CA, certificate set and per-instance config
+#   ACP_ISO_RUNNER_IMAGE  providerbridge/acp-runner:local (or a digest of it)
+#   ACP_ISO_PROBE_IMAGE   providerbridge/acp-isolation-probe:local
+#
+# The runners are deliberately configured exactly like the example deployment
+# (docker-compose.example.yml): read-only root, nonroot UID, no capabilities,
+# resource/process/log bounds, no published ports, one private internal network
+# per instance, one credential volume and one ephemeral workspace volume per
+# instance. Any deviation between this recipe and the example is a bug in the
+# gate, not a convenience.
+
+services:
+  runner1:
+    image: ${ACP_ISO_RUNNER_IMAGE:?set ACP_ISO_RUNNER_IMAGE}
+    restart: "no"
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: "1.0"
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+    command: ["-config", "/run/secrets/acp-runner/config.yml"]
+    networks:
+      - n1
+    secrets:
+      - source: runner1-config
+        target: /run/secrets/acp-runner/config.yml
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: runner1-cert
+        target: /run/secrets/acp-runner/tls.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: runner1-key
+        target: /run/secrets/acp-runner/tls.key
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: ca
+        target: /run/secrets/acp-runner/bridge-ca.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+    volumes:
+      - type: volume
+        source: runner1-credentials
+        target: /var/lib/acp-runner/credentials
+      - type: volume
+        source: runner1-workspaces
+        target: /var/lib/acp-runner/workspaces
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+
+  runner2:
+    image: ${ACP_ISO_RUNNER_IMAGE:?set ACP_ISO_RUNNER_IMAGE}
+    restart: "no"
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: "1.0"
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+    command: ["-config", "/run/secrets/acp-runner/config.yml"]
+    networks:
+      - n2
+    secrets:
+      - source: runner2-config
+        target: /run/secrets/acp-runner/config.yml
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: runner2-cert
+        target: /run/secrets/acp-runner/tls.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: runner2-key
+        target: /run/secrets/acp-runner/tls.key
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+      - source: ca
+        target: /run/secrets/acp-runner/bridge-ca.crt
+        mode: "0400"
+        uid: "65532"
+        gid: "65532"
+    volumes:
+      - type: volume
+        source: runner2-credentials
+        target: /var/lib/acp-runner/credentials
+      - type: volume
+        source: runner2-workspaces
+        target: /var/lib/acp-runner/workspaces
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+
+  # Probes are on demand only (`docker compose run --rm probe1 ...`).
+  probe1:
+    image: ${ACP_ISO_PROBE_IMAGE:?set ACP_ISO_PROBE_IMAGE}
+    profiles: ["probe"]
+    restart: "no"
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - n1
+    secrets:
+      - source: ca
+        target: /run/secrets/pki/ca.crt
+      - source: bridge-cert
+        target: /run/secrets/pki/bridge.crt
+      - source: bridge-key
+        target: /run/secrets/pki/bridge.key
+      - source: impostor-cert
+        target: /run/secrets/pki/impostor.crt
+      - source: impostor-key
+        target: /run/secrets/pki/impostor.key
+      # The *other* runner's certificate: the cross-instance identity check.
+      - source: runner2-cert
+        target: /run/secrets/pki/other.crt
+      - source: runner2-key
+        target: /run/secrets/pki/other.key
+
+  probe2:
+    image: ${ACP_ISO_PROBE_IMAGE:?set ACP_ISO_PROBE_IMAGE}
+    profiles: ["probe"]
+    restart: "no"
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - n2
+    secrets:
+      - source: ca
+        target: /run/secrets/pki/ca.crt
+      - source: bridge-cert
+        target: /run/secrets/pki/bridge.crt
+      - source: bridge-key
+        target: /run/secrets/pki/bridge.key
+      - source: impostor-cert
+        target: /run/secrets/pki/impostor.crt
+      - source: impostor-key
+        target: /run/secrets/pki/impostor.key
+      - source: runner1-cert
+        target: /run/secrets/pki/other.crt
+      - source: runner1-key
+        target: /run/secrets/pki/other.key
+
+networks:
+  # One private network per instance: a runner cannot even address its sibling,
+  # so cross-instance access needs no trust in the RPC layer alone.
+  n1:
+    internal: true
+  n2:
+    internal: true
+
+volumes:
+  runner1-credentials:
+    driver: local
+  runner1-workspaces:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=268435456,uid=65532,gid=65532,mode=0700"
+  runner2-credentials:
+    driver: local
+  runner2-workspaces:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=268435456,uid=65532,gid=65532,mode=0700"
+
+secrets:
+  ca:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/ca.crt
+  bridge-cert:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/bridge.crt
+  bridge-key:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/bridge.key
+  impostor-cert:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/impostor.crt
+  impostor-key:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/impostor.key
+  runner1-config:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner1.yml
+  runner1-cert:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner1.crt
+  runner1-key:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner1.key
+  runner2-config:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner2.yml
+  runner2-cert:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner2.crt
+  runner2-key:
+    file: ${ACP_ISO_PKI_DIR:?set ACP_ISO_PKI_DIR}/runner2.key
