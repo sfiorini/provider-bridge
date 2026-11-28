@@ -283,6 +283,13 @@ func TestCandidatePrerequisites(t *testing.T) {
 			mentions: []string{envCandidate, envAgentBin, envCandidateSHA256},
 		},
 		{
+			name:     "candidate marker must be exactly one",
+			values:   map[string]string{envCandidate: "0", envAgentBin: "/tmp/candidate/opencode", envCandidateSHA256: digest},
+			selected: true,
+			want:     prereqFail,
+			mentions: []string{envCandidate, "exactly"},
+		},
+		{
 			name:     "named candidate without the digest fails closed",
 			values:   map[string]string{envCandidate: "1", envAgentBin: "/tmp/candidate/opencode"},
 			selected: true,
@@ -478,6 +485,21 @@ func TestEvidenceScan(t *testing.T) {
 	// The name filter keeps captures from other runs out of the scan.
 	if findings := scanEvidenceDir(dir, "run43", forbidden); len(findings) != 0 {
 		t.Fatalf("scan of another run reported findings: %v", findings)
+	}
+	if err := os.Remove(leaky); err != nil {
+		t.Fatalf("remove root capture: %v", err)
+	}
+	upstreamDir := filepath.Join(dir, "upstream")
+	if err := os.Mkdir(upstreamDir, 0o700); err != nil {
+		t.Fatalf("create upstream captures: %v", err)
+	}
+	upstreamLeak := filepath.Join(upstreamDir, "run42-req-001-primary.json")
+	if err := os.WriteFile(upstreamLeak, []byte(`{"path":"/private/var/folders/ab/CDEF/T/TestX/001/home"}`), 0o600); err != nil {
+		t.Fatalf("write nested leaky capture: %v", err)
+	}
+	findings = scanEvidenceDir(dir, "run42", forbidden)
+	if len(findings) != 1 || !strings.Contains(findings[0], "run42-req-001-primary.json") {
+		t.Fatalf("nested capture leak was missed: %v", findings)
 	}
 }
 

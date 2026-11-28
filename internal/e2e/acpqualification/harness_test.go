@@ -293,15 +293,20 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 func resolveCandidatePrereqs(getenv func(string) string, selected bool) candidatePrereqs {
 	binary := strings.TrimSpace(getenv(envAgentBin))
 	digest := strings.ToLower(strings.TrimSpace(getenv(envCandidateSHA256)))
-	marked := strings.TrimSpace(getenv(envCandidate)) != ""
+	marker := strings.TrimSpace(getenv(envCandidate))
 
-	if !marked {
+	if marker == "" {
 		reason := fmt.Sprintf("positive Messages gate: set %s to the candidate binary, %s=1 for a candidate build, and pin it with %s (the stock negative is asserted by TestOpenCodeMessagesCapGateStock)",
 			envAgentBin, envCandidate, envCandidateSHA256)
 		if selected {
 			return candidatePrereqs{Action: prereqFail, Reason: reason}
 		}
 		return candidatePrereqs{Action: prereqSkip, Reason: reason}
+	}
+	if marker != "1" {
+		return candidatePrereqs{Action: prereqFail, Reason: fmt.Sprintf(
+			"%s must be exactly \"1\" to opt into the positive Messages gate; got %q",
+			envCandidate, marker)}
 	}
 
 	var missing []string
@@ -1910,27 +1915,39 @@ func scanEvidenceDir(dir, nameFilter string, forbidden []string) []string {
 	if dir == "" {
 		return nil
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return []string{fmt.Sprintf("%s: unreadable evidence directory: %v", dir, err)}
-	}
 	var findings []string
-	for _, entry := range entries {
-		if entry.IsDir() || (nameFilter != "" && !strings.Contains(entry.Name(), nameFilter)) {
-			continue
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			findings = append(findings, fmt.Sprintf("%s: unreadable evidence path: %v", path, walkErr))
+			return nil
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if entry.IsDir() || (nameFilter != "" && !strings.Contains(entry.Name(), nameFilter)) {
+			return nil
+		}
+		info, err := entry.Info()
 		if err != nil {
-			findings = append(findings, fmt.Sprintf("%s: unreadable capture: %v", entry.Name(), err))
-			continue
+			findings = append(findings, fmt.Sprintf("%s: unreadable capture metadata: %v", path, err))
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			findings = append(findings, fmt.Sprintf("%s: unreadable capture: %v", path, err))
+			return nil
 		}
 		body := string(raw)
 		for _, token := range forbidden {
 			if token != "" && strings.Contains(body, token) {
-				findings = append(findings, fmt.Sprintf("%s: contains private value %q", entry.Name(), token))
+				findings = append(findings, fmt.Sprintf("%s: contains private value %q", path, token))
 				break
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		findings = append(findings, fmt.Sprintf("%s: unreadable evidence directory: %v", dir, err))
 	}
 	return findings
 }
