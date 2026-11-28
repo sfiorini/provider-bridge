@@ -1437,6 +1437,16 @@ func (t *activeTurn) finish(result TurnResult) {
 	}
 	for _, kind := range []string{UpdateText, UpdateReasoning} {
 		if text := t.pendingText[kind]; text != "" && !t.sinkBroken {
+			// A stream can end while holding a suffix that might be the start of
+			// a credential. Never flush that unresolved suffix to the client.
+			for _, secret := range t.redactedSecrets {
+				for size := min(len(secret)-1, len(text)); size > 0; size-- {
+					if strings.HasSuffix(text, secret[:size]) {
+						text = text[:len(text)-size] + "******"
+						break
+					}
+				}
+			}
 			if t.limits.MaxUpdates > 0 && t.seq >= uint64(t.limits.MaxUpdates) {
 				t.exceeded = true
 				break

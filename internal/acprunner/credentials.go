@@ -902,8 +902,9 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 	}
 	for _, v := range res.Removed {
 		if err := s.removeSecret(s.instanceDir(v.InstanceID), v.Version); err != nil {
-			s.instances = original
-			return ReconcileResult{}, err
+			// The manifest already committed the removal. Keep memory aligned
+			// with that durable state and report the orphaned-file cleanup error.
+			return res, err
 		}
 	}
 	return res, nil
