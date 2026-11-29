@@ -18,6 +18,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,16 @@ import (
 // its first-content budget, or received a failure frame. The attempt closure
 // turns it into a classified attemptFailure.
 var errStageAbort = errors.New("attempt staging aborted")
+
+// postCommitFrameLimit bounds ONE post-commit SSE frame the writer still has to
+// reassemble before it can classify it. The verdict is frozen at the one
+// terminal, so a frame that arrives after it is discarded without being buffered
+// (see verdictFrozen). This bound covers the frames BEFORE the verdict: a frame
+// bigger than it can never be parsed within a bounded amount of memory, so the
+// stream is sealed as a failure instead of growing without limit. It is
+// deliberately far above a normal Responses terminal (which carries the whole
+// response object) and far above the pre-commit staging limit.
+const postCommitFrameLimit = 8 << 20
 
 // frameClass is the commit classification of one staged frame.
 type frameClass int
@@ -135,6 +146,14 @@ type stagedAttemptWriter struct {
 	// failure terminal continues the sequence instead of restarting it.
 	lastSeqNum int64
 	sawSeq     bool
+	// upstreamBodyErr records that the upstream body could not be read to its end,
+	// as reported by the wire writer that copies it (io.Copy). It is NOT a client
+	// write failure (writeErr): a body read that failed partway is upstream
+	// evidence. A collected (non-streaming) body that was cut short is a TRUNCATED
+	// response and must never be committed as a success; a stream that already
+	// delivered its terminal stays a success, because the consumer received a
+	// complete, validated turn before the read failed.
+	upstreamBodyErr error
 	// deliveredUsage is the BILLING evidence of what the consumer received: the
 	// last measured usage report the DELIVERED frames carried, frozen when the
 	// validated terminal reached it. It replaces retaining the whole streamed body
@@ -211,6 +230,29 @@ func (w *stagedAttemptWriter) WriteHeader(status int) {
 // Flush implements http.Flusher. Flushing a staged attempt is a no-op: the
 // coordinator owns the commit point.
 func (w *stagedAttemptWriter) Flush() {}
+
+// noteUpstreamBodyError records that reading the upstream body failed. It is
+// called by the raw passthrough that copies the body into this writer, so the
+// stage can tell a truncated 200 body (never committable) from a stream whose
+// terminal already reached the consumer (a delivered success).
+func (w *stagedAttemptWriter) noteUpstreamBodyError(err error) {
+	if err == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.upstreamBodyErr == nil {
+		w.upstreamBodyErr = err
+	}
+}
+
+// verdictFrozen reports whether the ONE terminal verdict already reached the
+// consumer (or the stream was sealed as a failure). Once it has, nothing may
+// change the wire, the health verdict or the billing verdict — and nothing may
+// be buffered for a later frame that can never be forwarded.
+func (w *stagedAttemptWriter) verdictFrozen() bool {
+	return w.terminalForwarded || w.failureWritten || w.sealed
+}
 
 // Write implements io.Writer.
 func (w *stagedAttemptWriter) Write(p []byte) (int, error) {
@@ -416,6 +458,13 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 				return err
 			}
 		} else {
+			if w.verdictFrozen() {
+				// The one terminal already reached the consumer: the rest of the body
+				// is neither forwarded nor buffered. Keeping it would hold a large
+				// trailing answer (or a duplicate terminal) in memory for a frame that
+				// can never be delivered.
+				return nil
+			}
 			w.post = append(w.post, p...)
 			for {
 				end, ok := nextSSEFrame(w.post)
@@ -429,6 +478,20 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 						return err
 					}
 				}
+			}
+			if w.verdictFrozen() {
+				// A terminal inside this write froze the verdict: whatever else the
+				// same write carried is dropped unparsed.
+				w.post = nil
+			} else if len(w.post) > postCommitFrameLimit {
+				// One frame that never ends cannot be classified within bounded
+				// memory. The stream is sealed as a failure, so Finish closes it with
+				// ONE native failure terminal instead of buffering the frame forever.
+				w.post = nil
+				w.sealed = true
+				w.sawFailure = true
+				w.failureMsg = fmt.Sprintf("upstream frame exceeded %d bytes after the commit", postCommitFrameLimit)
+				return nil
 			}
 		}
 	}
@@ -471,7 +534,7 @@ func terminateSSEFrame(frame []byte) []byte {
 // that already reported response.completed can never append response.failed, and
 // a forwarded failure never gains a second failure terminal.
 func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
-	if w.terminalForwarded || w.failureWritten || w.sealed {
+	if w.verdictFrozen() {
 		// The verdict is FROZEN once the one terminal reached the client (or the
 		// stream was sealed as a failure). A later frame — a foreign terminal, a
 		// malformed success, a duplicate, extra content — must not alter the
@@ -724,7 +787,28 @@ func (w *stagedAttemptWriter) finishLocked() stageOutcome {
 		if len(w.pending) == 0 {
 			message = "upstream stream produced no output"
 		}
+		if w.upstreamBodyErr != nil {
+			message += ": " + w.upstreamBodyErr.Error()
+		}
 		return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status, Message: message}}
+	}
+	if w.protocol == stageJSONBody && status >= 200 && status < 300 {
+		// A collected body is the WHOLE answer, and it is validated before it is
+		// committed: a 200 with a body the upstream never finished (a read that
+		// failed, a truncated JSON object) is not a response the consumer can
+		// parse. Nothing reached the client yet, so this is still the fallback
+		// window — the failure is transient and a sibling member may serve.
+		switch {
+		case w.upstreamBodyErr != nil:
+			return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+				Message: "upstream response body was cut short: " + w.upstreamBodyErr.Error()}}
+		case len(w.pending) == 0:
+			return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+				Message: "upstream returned an empty body for a collected response"}}
+		case !json.Valid(w.pending):
+			return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+				Message: "upstream returned a truncated or invalid JSON body"}}
+		}
 	}
 	if status == 0 || (status >= 200 && status < 300) {
 		// A successful empty response is eligible to commit.
@@ -832,6 +916,9 @@ func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
 	default:
 		message := "upstream stream ended without a terminal event"
+		if w.upstreamBodyErr != nil {
+			message += ": " + w.upstreamBodyErr.Error()
+		}
 		if err := w.emitFailureTerminalLocked(message); err != nil {
 			return w.clientGoneOutcome(err)
 		}
@@ -1508,32 +1595,59 @@ func eventWeight(event format.CoreStreamEvent) int {
 // then continues with rest. A stream that ends without a terminal event is
 // closed with a failure event so the client adapter renders a protocol-native
 // error terminal instead of a silently truncated stream.
-func replayCoreEvents(staged []format.CoreStreamEvent, rest <-chan format.CoreStreamEvent, onDone func()) <-chan format.CoreStreamEvent {
+//
+// The channel honours ctx on every send and STOPS at the first terminal: a
+// consumer that returns (client gone, adapter settled) or a producer that keeps
+// emitting after its terminal must not leave this goroutine blocked on a send
+// nobody reads. Once the terminal is forwarded — or ctx is done — the rest of
+// the upstream stream is drained in the background so the producer can finish,
+// and onDone (the attempt's cancellation release) always runs.
+func replayCoreEvents(ctx context.Context, staged []format.CoreStreamEvent, rest <-chan format.CoreStreamEvent, onDone func()) <-chan format.CoreStreamEvent {
 	if onDone == nil {
 		onDone = func() {}
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	out := make(chan format.CoreStreamEvent)
 	go func() {
 		defer close(out)
 		defer onDone()
-		sawTerminal := false
-		for _, event := range staged {
-			if isTerminalCoreEvent(event) {
-				sawTerminal = true
+		send := func(event format.CoreStreamEvent) bool {
+			select {
+			case out <- event:
+				return true
+			case <-ctx.Done():
+				return false
 			}
-			out <- event
 		}
+		for _, event := range staged {
+			if !send(event) {
+				drainCoreEvents(rest)
+				return
+			}
+			if isTerminalCoreEvent(event) {
+				drainCoreEvents(rest)
+				return
+			}
+		}
+		sawTerminal := false
 		for event := range rest {
+			if !send(event) {
+				drainCoreEvents(rest)
+				return
+			}
 			if isTerminalCoreEvent(event) {
 				sawTerminal = true
+				drainCoreEvents(rest)
+				return
 			}
-			out <- event
 		}
 		if !sawTerminal {
-			out <- format.CoreStreamEvent{
+			send(format.CoreStreamEvent{
 				Type:  format.CoreEventFailed,
 				Error: &format.CoreError{Type: "upstream_error", Message: "upstream stream ended without a terminal event"},
-			}
+			})
 		}
 	}()
 	return out

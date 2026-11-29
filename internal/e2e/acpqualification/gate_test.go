@@ -4,6 +4,7 @@ package acpqualification_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1149,4 +1150,90 @@ func TestWireGateCaptureLoaderRejectsContradictoryAttemptLines(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWireGateCaptureRejectsContradictoryOutcomeLines proves the loader refuses a
+// two-line producer's outcome that contradicts its own served flag, instead of
+// silently reinterpreting it: `served:true` beside an error, or a 2xx that served
+// nothing with no reason recorded.
+func TestWireGateCaptureRejectsContradictoryOutcomeLines(t *testing.T) {
+	h := &acpWireHarness{t: t}
+
+	h.expectFailureContaining("an outcome that was served and errored", "claims a served generation",
+		func(n *acpWireHarness) {
+			loadUpstreamCaptures(n.t, writeTempCapture(n.t,
+				`{"attempt_id":"1-1","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","attributed":true,"error":""}`,
+				`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true,"attributed":true,"error":"upstream sent an error instead of an answer"}`,
+			))
+		})
+
+	h.expectFailureContaining("a 2xx that served nothing without a reason", "without naming why",
+		func(n *acpWireHarness) {
+			loadUpstreamCaptures(n.t, writeTempCapture(n.t,
+				`{"attempt_id":"1-2","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","attributed":true}`,
+				`{"attempt_id":"1-2","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":false,"attributed":true}`,
+			))
+		})
+
+	// The negative control: a non-served 2xx that DOES name its reason is the
+	// evidence the producer now writes, and it is accepted (and never counted as a
+	// generation).
+	path := writeTempCapture(t,
+		`{"attempt_id":"1-3","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","attributed":true}`,
+		`{"attempt_id":"1-3","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":false,"attributed":true,"error":"upstream sent an error instead of an answer: overloaded"}`,
+	)
+	captures := loadUpstreamCaptures(t, path)
+	if len(captures) != 1 {
+		t.Fatalf("captures = %d, want the one joined attempt", len(captures))
+	}
+	if captures[0].servedGeneration() {
+		t.Fatalf("a 2xx that produced no answer was counted as a generation: %+v", captures[0])
+	}
+}
+
+// TestWireGateFixtureRequiresTheExactMessagesCap proves a recorded Messages fixture
+// must carry the DOCUMENTED cap (8), not merely one inside it: a different cap is a
+// different request than the one the gate documented.
+func TestWireGateFixtureRequiresTheExactMessagesCap(t *testing.T) {
+	base := acpWireCase{Name: "messages/cap", Endpoint: "/v1/messages", Model: "qualified", RequestID: "qual-1"}
+	base.Request = json.RawMessage(`{"model":"qualified","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}`)
+	if reason := validateWireFixture(base); !strings.Contains(reason, "want the documented fixture cap 8") {
+		t.Fatalf("a Messages fixture with max_tokens=4 was accepted: %q", reason)
+	}
+	base.Request = json.RawMessage(`{"model":"qualified","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+	if reason := validateWireFixture(base); reason != "" {
+		t.Fatalf("the documented fixture cap was rejected: %s", reason)
+	}
+}
+
+// TestWireGateTruncationRequiresANativeTerminal proves the cap-proof branch cannot
+// be satisfied by a body that merely CONTAINS the text "max_tokens": the native
+// wire assertions run, and the terminal stop reason must be max_tokens.
+func TestWireGateTruncationRequiresANativeTerminal(t *testing.T) {
+	h := &acpWireHarness{t: t}
+
+	// The exact shape the old substring check accepted: a native-shaped message
+	// whose TEXT mentions max_tokens while the turn ended normally.
+	normalStop := acpWireCase{Name: "messages/cap", Endpoint: "/v1/messages", Model: "qualified", Status: http.StatusOK,
+		Body: `{"id":"msg_1","type":"message","role":"assistant","model":"qualified","content":[{"type":"text","text":"out of max_tokens"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`}
+	h.expectFailureContaining("a nearby max_tokens mention", "want the native max_tokens truncation",
+		func(n *acpWireHarness) { n.requireMessagesTruncation(normalStop, "qualified", false) })
+
+	// An error envelope that mentions the field is not a served turn at all.
+	envelope := acpWireCase{Name: "messages/cap", Endpoint: "/v1/messages", Model: "qualified", Status: http.StatusOK,
+		Body: `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is required"}}`}
+	h.expectFailure("an error envelope that mentions max_tokens",
+		func(n *acpWireHarness) { n.requireMessagesTruncation(envelope, "qualified", false) })
+
+	// The positive control: a native truncation at the fixture cap.
+	native := acpWireCase{Name: "messages/cap", Endpoint: "/v1/messages", Model: "qualified", Status: http.StatusOK,
+		Body: fmt.Sprintf(`{"id":"msg_1","type":"message","role":"assistant","model":"qualified","content":[{"type":"text","text":"count"}],"stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":%d}}`, qualificationCapTokens)}
+	h.requireMessagesTruncation(native, "qualified", false)
+
+	// A truncation that reports MORE output than the caller allowed is not the cap
+	// being enforced.
+	overCap := native
+	overCap.Body = fmt.Sprintf(`{"id":"msg_1","type":"message","role":"assistant","model":"qualified","content":[{"type":"text","text":"count"}],"stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":%d}}`, qualificationCapTokens+1)
+	h.expectFailureContaining("a truncation above the caller's cap", "under a",
+		func(n *acpWireHarness) { n.requireMessagesTruncation(overCap, "qualified", false) })
 }

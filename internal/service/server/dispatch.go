@@ -642,14 +642,16 @@ candidateLoop:
 
 		traceEnabled := server.tracer != nil && server.tracer.Enabled()
 		usageEnabled := upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode <= 299 && (server.stats != nil || server.pluginRegistry != nil)
-		shouldCapture := traceEnabled || usageEnabled
 
 		// A MANAGED attempt's writer gates the frames: some of the bytes this
 		// passthrough "wrote" (a duplicate terminal, a foreign frame, a raw tail)
 		// never reached the consumer. Completion accounting for it is therefore
 		// handed to the writer, which prices only a validated, DELIVERED terminal
-		// parsed from the frames it actually forwarded.
+		// parsed from the frames it actually forwarded — so it never needs the body
+		// again. Only tracing still wants the upstream wire: re-reading the body a
+		// second time solely for usage would hold a whole answer in memory.
 		managed, managedAttempt := writer.(*stagedAttemptWriter)
+		shouldCapture := captureStreamedBody(traceEnabled, usageEnabled, managedAttempt)
 
 		var captured bytes.Buffer
 		target := io.Writer(writer)
@@ -669,6 +671,12 @@ candidateLoop:
 		if _, err := io.Copy(target, upstreamResp.Body); err != nil {
 			hookErr = "copy upstream response"
 			log.Error("failed to copy upstream response", "error", err)
+			if managedAttempt {
+				// Tell the stage HOW the body ended: a collected 200 body that was cut
+				// short must not commit, while a stream whose validated terminal already
+				// reached the consumer stays the delivered success it was.
+				managed.noteUpstreamBodyError(err)
+			}
 			return
 		}
 
@@ -733,6 +741,15 @@ candidateLoop:
 	if hookErr == "" {
 		hookErr = fmt.Sprintf("all %d candidates failed: %v", len(openaiCandidates), lastErr)
 	}
+}
+
+// captureStreamedBody reports whether the passthrough needs a copy of the upstream
+// body. A MANAGED attempt does not: its completion is priced from the usage the
+// delivered terminal carried (see deferManagedRawCompletion), so re-reading the
+// body for usage would hold a whole answer in memory a second time. Only tracing
+// still wants the upstream wire, and tracing is diagnostic, never a billing source.
+func captureStreamedBody(traceEnabled, usageEnabled, managed bool) bool {
+	return traceEnabled || (usageEnabled && !managed)
 }
 
 // deferManagedRawCompletion hands a managed raw passthrough's completion record to

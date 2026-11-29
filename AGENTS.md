@@ -339,10 +339,37 @@ must keep (each has a regression in `ordered_integration_repair_test.go`,
    adapter stops at the first terminal it renders (no finish chunk after an
    error envelope, no error envelope after a finish chunk).
 11. **Independent evidence proves attempts, not hope.** `upstreamcapture` writes
-   a `start` line BEFORE forwarding and exactly one `outcome` line per
-   `attempt_id`; the gate never counts a start-only (in-flight) attempt as a
-   generation, counts an attempt-only-if-settled zero-egress claim as unproven,
-   and treats a 2xx that carried an upstream SSE error as not served.
+   a `start` line BEFORE forwarding (and FAILS CLOSED if it cannot: a generation
+   it cannot record is back-pressured with a 503 instead of forwarded) and
+   exactly one `outcome` line per `attempt_id`; the gate never counts a
+   start-only (in-flight) attempt as a generation, counts an attempt-only-if-settled
+   zero-egress claim as unproven, and treats a 2xx that produced no answer as not
+   served — an empty body, an SSE stream with no answer events, an upstream SSE
+   error envelope, a `response.failed` event, or a JSON error object. A request
+   body above the inspection bound is forwarded WHOLE (never truncated to it) and
+   recorded unattributed with the reason.
+12. **A collected body is validated before it commits.** A non-streaming
+   Responses body commits only when the whole JSON body arrived and parses; a
+   truncated body, an empty 2xx and a body whose read failed (`io.Copy` error
+   passed to the stage) are transient attempt failures, so the next member may
+   still serve. A stream that already DELIVERED its validated terminal stays a
+   success even if the body breaks immediately afterwards.
+13. **A synchronous verdict lands while the attempt still owns its probe.** The
+   half-open lease taken at admission is released AFTER the success/failure report
+   (not before): releasing first let a competing request take the probe in the
+   window, so the attempt's own report was ignored as a non-owner's and a
+   successful probe never cleared the scope.
+14. **A managed stream is bounded.** A managed raw passthrough never captures the
+   body for usage (the delivered terminal's frozen usage is the bill; only tracing
+   copies the wire), bytes arriving after the frozen verdict are discarded without
+   being buffered, and one post-commit frame that never ends is capped
+   (`postCommitFrameLimit`) and sealed as a failure instead of growing without
+   limit. `replayCoreEvents`/`teeCoreUsage` honour `ctx` on every send and stop at
+   the terminal, draining the source so no producer or relay leaks.
+15. **A stream error envelope is decodable whatever its `code` type is.** A Chat
+   SSE `{"error":{…}}` with a numeric (or null) `code` is normalized, never
+   dropped as an unparseable keep-alive line: a dropped envelope used to turn an
+   upstream rejection into a completed turn.
 
 The ACP qualification gate (`internal/e2e/acpqualification`, `-tags=e2e`) is
 opt-in and fails closed. Its independent upstream evidence is produced by the

@@ -496,7 +496,7 @@ func TestCoreStreamUsageFreezesAtTheTerminal(t *testing.T) {
 		Usage: &format.CoreUsage{InputTokens: 9999, OutputTokens: 9999, Reported: true, Source: format.UsageProvenanceUpstream}}
 	close(events)
 
-	tee := teeCoreUsage(events, outcome)
+	tee := teeCoreUsage(context.Background(), events, outcome)
 	for range tee {
 	}
 

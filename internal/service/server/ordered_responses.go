@@ -210,7 +210,7 @@ func (s *Server) renderACPResponses(
 	// Tee the Core events so the outcome remembers the verified usage the
 	// terminal event carried: completion accounting reads the Core report, never
 	// a re-decoded consumer wire.
-	outcome.CoreEvents = teeCoreUsage(outcome.CoreEvents, outcome)
+	outcome.CoreEvents = teeCoreUsage(ctx, outcome.CoreEvents, outcome)
 	streamAny, err := clientStream.FromCoreStream(ctx, coreReq, outcome.CoreEvents)
 	if err != nil {
 		writePostCommitFailure(w, "", req.Model, -1, "response rendering failed")

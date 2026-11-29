@@ -88,6 +88,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A collected (non-streaming) Responses body is validated before it commits: a
+  `200` whose body was cut short (`io.Copy`'s error is now handed to the staged
+  writer), an empty `2xx` body, and a body that is not complete JSON are
+  transient attempt failures, so the fallback window stays open and the next
+  member serves instead of the consumer receiving a response it cannot parse. A
+  stream whose validated terminal was already DELIVERED remains the success it
+  was, however the body ends afterwards.
+- A managed stream is bounded in memory. A managed raw passthrough no longer
+  copies its whole body for usage (the delivered terminal's frozen usage is the
+  bill; only tracing copies the wire), bytes arriving after the frozen verdict
+  are discarded instead of buffered, and one post-commit frame that never ends is
+  capped (`postCommitFrameLimit`) and seals the stream as a failure. The
+  `replayCoreEvents` and `teeCoreUsage` relays honour `ctx` on every send and stop
+  at the terminal, draining the source so no producer or relay leaks.
+- A Chat Completions SSE error envelope whose `code` is a NUMBER (or `null`) is
+  normalized instead of being dropped: `encoding/json` used to reject the whole
+  chunk, so a mid-stream upstream rejection was discarded as an unparseable
+  keep-alive line and — after a `finish_reason` — was reported and billed as a
+  completed turn.
+- The synchronous (buffered) health verdict is recorded while the attempt still
+  OWNS its half-open probe lease, and the lease is released afterwards. Releasing
+  first let a competing request take the probe in the window, so the attempt's own
+  report was ignored as a non-owner's and a successful probe never cleared the
+  cooling scope.
+- `upstreamcapture` FAILS CLOSED when it cannot write the attempt's `start` line
+  (503, nothing forwarded) instead of forwarding a generation no evidence
+  describes, and a request body above the inspection bound is forwarded WHOLE and
+  recorded unattributed instead of being silently truncated to the bound.
+- The independent capture no longer counts an answer-less `2xx` as served: an
+  empty body, an SSE stream with no answer events, a `response.failed` event and
+  a JSON error object all record `served:false` with the reason. The gate refuses
+  a capture line that contradicts its own `served` flag, requires the documented
+  Messages fixture cap exactly, and asserts the NATIVE truncation terminal (stop
+  reason plus output within the caller's cap) instead of matching the text
+  `max_tokens` anywhere in the body.
 - The half-open probe lease of a streamed attempt is RENEWED while the stream
   stays active (owner and credential generation fenced, every TTL/3, capped at
   10 minutes) instead of silently expiring after its TTL: a stream longer than

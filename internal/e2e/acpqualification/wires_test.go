@@ -1413,16 +1413,56 @@ func (h *acpWireHarness) requireWireUsageObject(recordName string, raw any, wher
 	}
 }
 
-// requireMessagesTruncation asserts the cap-proof branch: a native 200 that
-// stopped at the requested ceiling.
+// requireMessagesTruncation asserts the cap-proof branch: a native 200 whose NATIVE
+// terminal stopped at THE requested ceiling. A body that merely contains the text
+// "max_tokens" proves nothing — a rejected-cap envelope, an unrelated error message
+// or a collected body with the wrong stop reason all contain it. So the wire is
+// validated with the same native assertions a served Messages request must pass
+// (one message_start, one message_delta, schema-valid usage), and the stop reason
+// must be exactly max_tokens at the fixture cap.
 func (h *acpWireHarness) requireMessagesTruncation(record acpWireCase, model string, stream bool) {
 	h.t.Helper()
 	if record.Status != http.StatusOK {
 		h.t.Fatalf("messages model=%s stream=%v status = %d, want 200 with a verified cap (body=%s)",
 			model, stream, record.Status, record.Body)
 	}
-	if !strings.Contains(record.Body, "max_tokens") {
-		h.t.Fatalf("messages model=%s stream=%v did not stop at the requested cap (body=%s)", model, stream, record.Body)
+	h.requireMessagesNative(record, model)
+	if stream {
+		for _, frame := range parseSSE(h.t, record.Body) {
+			payload := decodeFrame(h.t, frame)
+			if payload == nil {
+				continue
+			}
+			if event, _ := payload["type"].(string); event != "message_delta" {
+				continue
+			}
+			delta, _ := payload["delta"].(map[string]any)
+			if reason, _ := delta["stop_reason"].(string); reason != "max_tokens" {
+				h.t.Fatalf("messages model=%s stream=true stopped with %q, want the native max_tokens truncation at the fixture cap of %d (body=%s)",
+					model, reason, qualificationCapTokens, record.Body)
+			}
+			return
+		}
+		h.t.Fatalf("messages model=%s stream=true streamed no message_delta stop_reason (body=%s)", model, record.Body)
+	}
+	var response struct {
+		StopReason string `json:"stop_reason"`
+		Usage      struct {
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(record.Body), &response); err != nil {
+		h.t.Fatalf("%s is not JSON: %v (body=%s)", record.Name, err, record.Body)
+	}
+	if response.StopReason != "max_tokens" {
+		h.t.Fatalf("messages model=%s stream=false stopped with %q, want the native max_tokens truncation at the fixture cap of %d (body=%s)",
+			model, response.StopReason, qualificationCapTokens, record.Body)
+	}
+	// The caller's cap must be honored: a truncation that reports MORE output
+	// tokens than the caller allowed is not the cap being enforced.
+	if response.Usage.OutputTokens > qualificationCapTokens {
+		h.t.Fatalf("messages model=%s stream=false reported %d output tokens under a %d-token cap (body=%s)",
+			model, response.Usage.OutputTokens, qualificationCapTokens, record.Body)
 	}
 }
 
@@ -1917,6 +1957,19 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		if entry.attributedAttempt() && (entry.RequestID == "" || entry.Model == "") {
 			t.Fatalf("upstream capture line %q claims attribution without a request_id/model", line)
 		}
+		// A two-line producer's OUTCOME must agree with its own served flag: a
+		// served generation cannot also carry a failure reason, and a 2xx that was
+		// NOT served has to name why (an error envelope, an empty body, a failed
+		// response). Without this the gate would silently reinterpret `served:false`
+		// (or ignore a self-contradicting line) instead of refusing the evidence.
+		if entry.Phase == capturePhaseOutcome {
+			if entry.Served && strings.TrimSpace(entry.Error) != "" {
+				t.Fatalf("upstream capture line %q claims a served generation while carrying the error %q", line, entry.Error)
+			}
+			if !entry.Served && entry.Status >= 200 && entry.Status < 300 && strings.TrimSpace(entry.Error) == "" {
+				t.Fatalf("upstream capture line %q records a 2xx that served nothing without naming why", line)
+			}
+		}
 		raw = append(raw, entry)
 		rawLines = append(rawLines, append([]byte(nil), line...))
 	}
@@ -2021,6 +2074,9 @@ func validateWireFixture(record acpWireCase) string {
 		}
 		if value > qualificationCapTokens {
 			return fmt.Sprintf("the recorded request declares max_tokens %d above the fixture cap %d", value, qualificationCapTokens)
+		}
+		if value != qualificationCapTokens {
+			return fmt.Sprintf("the recorded request declares max_tokens %d, want the documented fixture cap %d: a different cap is a different request", value, qualificationCapTokens)
 		}
 		maxTokens = int(value)
 	}

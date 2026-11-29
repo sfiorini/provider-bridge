@@ -161,7 +161,7 @@ func (s *Server) stageCoreOutcome(attemptCtx context.Context, outcome *coreUpstr
 				// cancellation scope until the stream ends — cancelling here would
 				// truncate it.
 				release := detachAttemptCancellation(attemptCtx)
-				outcome.CoreEvents = replayCoreEvents(stage.events, outcome.CoreEvents, release)
+				outcome.CoreEvents = replayCoreEvents(attemptCtx, stage.events, outcome.CoreEvents, release)
 				*committed = outcome
 				return true, nil
 			}

@@ -290,6 +290,12 @@ terminal is recorded as an **error**, never as a success, and its usage is not
 billed. A buffered (non-streaming) attempt settles at its commit: the whole body
 was validated before it was rendered.
 
+A **synchronous** verdict (a buffered body, or a stream whose terminal is already
+known) is reported while the attempt still OWNS its half-open probe lease, and the
+lease is released only afterwards. Releasing first opened a window in which a
+competing request took the probe, so the attempt's own report was ignored as a
+non-owner's and a successful probe never cleared the scope.
+
 ## 5. The commit boundary
 
 ### 5.1 Staged Responses wire
@@ -355,6 +361,12 @@ and bytes until the attempt commits:
   colon and a multi-line data payload are read the same way everywhere.
 - **Content-Length.** Removed whenever the body is rewritten or re-framed: the
   writer may drop a terminal, append one, or rewrite identities.
+- **A collected body is validated before it commits.** A non-streaming Responses
+  body commits only when the whole body arrived and is complete JSON. A read that
+  failed (`io.Copy`'s error is handed to the stage), an empty 2xx body and a
+  truncated JSON object are transient attempt failures, so a sibling member may
+  still serve: nothing reached the consumer. A stream whose validated terminal was
+  already DELIVERED stays a delivered success however the body ends afterwards.
 
 ### 5.2 Staged Core events (Messages / Chat)
 
@@ -364,6 +376,29 @@ commit it replays the staged events and continues with the live remainder under
 the attempt's still-live cancellation scope. A Core stream that ends without a
 terminal is closed with a `core.failed` event so the client adapter renders the
 protocol-native error.
+
+- **The replay honours `ctx` and stops at the terminal.** `replayCoreEvents`
+  selects on the attempt's context for every send, and once the terminal is
+  forwarded (or the consumer went away) it drains the rest of the upstream
+  stream instead of forwarding it: an adapter returns at the terminal, so a
+  relay that kept sending after it would block forever and leave the producer
+  stuck on a full channel. `teeCoreUsage` does the same one layer down.
+
+### 5.3 Bounded memory
+
+A managed answer is never held wholesale:
+
+- **Usage comes from the terminal, not the body.** A managed raw passthrough
+  hands its completion to the writer, which prices only the usage the DELIVERED
+  terminal carried (a few integers). The body is copied again only when tracing
+  is enabled — tracing records the upstream wire, and it is diagnostic evidence,
+  never a billing source.
+- **Bytes after the frozen verdict are discarded.** Once the one terminal
+  reached the consumer, later bytes are neither forwarded nor buffered.
+- **One post-commit frame is capped.** A frame that never ends cannot be
+  classified within bounded memory, so it is bounded by `postCommitFrameLimit`
+  and the stream is sealed as a failure (one native failure terminal) instead of
+  growing without limit.
 
 ## 6. Rendering and wire contracts
 
@@ -417,8 +452,7 @@ runs *after* the commit (Responses frame transform, `applyAnthropicPublicModel`,
   an error envelope (or an error envelope after a finish chunk) gives one turn
   two contradictory verdicts, so the loop ends at the first terminal it renders.
 - **The billed stream usage is frozen at the terminal.** `teeCoreUsage` stops
-  recording usage once the Core stream reaches its terminal: a late delta, or a
-  duplicated `message_delta`, can no longer rewrite what the delivered turn is
+  recording usage once the Core stream reaches its terminal: a late delta, or a  duplicated `message_delta`, can no longer rewrite what the delivered turn is
   billed for.
 - **Accounting merges the halves of a streamed measurement.** An Anthropic
   upstream reports the prompt count on `message_start` and the output count on
@@ -486,16 +520,23 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    exactly one `phase:"outcome"` line when the answer is known. A start line with
    no outcome is an **unresolved** attempt (still in flight, or killed): it is
    never a generation, and it can never be excluded from a case that claims zero
-   egress. `served` is true only for a 2xx that produced an answer — a 200 SSE
-   body carrying an upstream error envelope is recorded as `served:false` with
-   the upstream's reason (the bytes are still forwarded unchanged). Unattributed
-   lines are never evidence for a request, and the gate rejects a capture that
-   contains attempts for a request this run never made — evidence must be
-   run-scoped.
+   egress. `served` is true only for a 2xx that produced an answer: an empty
+   body, an SSE stream with no answer events, an SSE error envelope, a
+   `response.failed` event and a JSON error object are all recorded as
+   `served:false` with the reason (the bytes are still forwarded unchanged). The
+   producer FAILS CLOSED (503, nothing forwarded) when it cannot write the start
+   line, and a request body above the inspection bound is forwarded WHOLE and
+   recorded unattributed. Unattributed lines are never evidence for a request,
+   and the gate rejects a capture that contains attempts for a request this run
+   never made — evidence must be run-scoped.
 4. **Fixture validation** before any evidence is trusted: exact JSON types
    (`store` boolean and explicitly `false` for a served Responses fixture,
-   integer `max_tokens` within the fixture cap, boolean `stream`), the model the
-   case claims, the streaming mode it claims, and a native rejection status.
+   integer `max_tokens` equal to the documented fixture cap, boolean `stream`),
+   the model the case claims, the streaming mode it claims, and a native
+   rejection status. The cap-proof branch asserts the NATIVE terminal (the same
+   wire assertions a served Messages request must pass) with `stop_reason:
+   max_tokens` and output tokens within the caller's cap — a body that merely
+   contains the text `max_tokens` proves nothing.
 5. **Exact-zero assertions**: a request that must not dispatch proves both
    halves — no correlated turn *and* no upstream attempt, where an attempt the
    capture could not attribute (no request id at all) also fails the case: it

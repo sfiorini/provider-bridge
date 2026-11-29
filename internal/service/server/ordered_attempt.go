@@ -356,6 +356,13 @@ type orderedHealth struct {
 	jitter   func(time.Duration) time.Duration
 	durable  store.OperationalStateStore
 	log      *slog.Logger
+	// verdictHook, when set, runs at the START of a verdict report, before the
+	// report takes the lock. It is a test seam: the interval between an attempt's
+	// verdict and the release of its half-open probe lease is not observable
+	// otherwise, and it is exactly the ordering a synchronous settlement must get
+	// right (the report has to land while the attempt still OWNS the probe). Nil
+	// in production.
+	verdictHook func(scope healthScope)
 }
 
 // healthVersionSeq stamps every in-memory scope change with a PROCESS-WIDE
@@ -535,6 +542,9 @@ func (h *orderedHealth) renew(scope healthScope, owner string) bool {
 // only for the generation that reported it: a stale attempt can neither delete a
 // newer generation's cooldown nor release its half-open lease.
 func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
+	if h.verdictHook != nil {
+		h.verdictHook(scope)
+	}
 	h.mu.Lock()
 	if lease, ok := h.leases[scope.Key]; ok {
 		if !generationMatches(scope, lease.Generation) {
@@ -1810,15 +1820,14 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 			cancel()
 		}
 
-		// A committed stream whose terminal has not been rendered yet keeps its
-		// half-open probe lease: the renderer releases it when the terminal is
-		// delivered (success), fails (cooldown) or the client goes away. Releasing
-		// here would let a second request probe a scope the first request is still
-		// proving, before the only evidence exists.
-		deferred := committed && failure == nil && state.healthDeferred
-		if !deferred {
-			// The attempt is over (success, failure or a buffered body): stop
-			// renewing before releasing, so no renewal can outlive the lease.
+		// releaseLeases ends this attempt's probe leases. It is called AFTER the
+		// verdict (the success/failure report), never before: releasing first would
+		// let a competing request take the half-open lease in between, so this
+		// attempt's evidence would be recorded against a scope another request now
+		// owns. Renewal is stopped first, so no renewal can outlive the lease. A
+		// committed stream whose terminal is not rendered yet hands its keeper to
+		// the deferred settlement instead, which releases it at its own verdict.
+		releaseLeases := func() {
 			probes.stopRenewing()
 			for _, scope := range scopes {
 				rt.health.release(scope, owner)
@@ -1837,6 +1846,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				if !failure.ClientGone {
 					reportCommittedFailureHealth(rt, scopes, member, failure)
 				}
+				releaseLeases()
 				state.flushCompletion(s)
 				slog.Default().Info("ordered attempt committed then failed",
 					"model", plan.Model, "provider", candidate.ProviderKey,
@@ -1856,9 +1866,13 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				return &orderedOutcome{Member: member, Committed: true,
 					Settlement: newHealthSettlement(rt, scopes, owner, member, probes)}, nil
 			}
+			// A synchronous (buffered or non-streaming) attempt settles its health
+			// HERE: the report is the verdict, and the lease is kept until it lands
+			// so no competing probe can interleave with its own evidence.
 			for _, scope := range scopes {
 				rt.health.reportSuccess(scope, owner)
 			}
+			releaseLeases()
 			state.flushCompletion(s)
 			slog.Default().Info("ordered attempt committed",
 				"model", plan.Model, "provider", candidate.ProviderKey,
@@ -1866,18 +1880,19 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				"side_effects", state.sideEffects)
 			return &orderedOutcome{Member: member, Committed: true}, nil
 		}
-
 		// A client cancellation (or the request deadline) wins over every
 		// fallback decision, including the side-effect boundary: there is no
 		// consumer left to answer, and a downstream disconnect must never
 		// penalize member health.
 		if ctx.Err() != nil {
+			releaseLeases()
 			return nil, deadlineOrCanceledError(ctx, plan.Model)
 		}
 
 		if state.sideEffects {
 			// Crossing the boundary closed the retry window, regardless of how
 			// the attempt failed afterwards.
+			releaseLeases()
 			message := fmt.Sprintf("model %q: attempt on %s/%s may have produced side effects and cannot be retried",
 				plan.Model, candidate.ProviderKey, candidate.ModelSlug)
 			return nil, &orderedError{Kind: orderedErrTerminal, Status: http.StatusBadGateway,
@@ -1894,6 +1909,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		}
 
 		if failure.Kind == failureCanceled || ctx.Err() != nil {
+			releaseLeases()
 			return nil, deadlineOrCanceledError(ctx, plan.Model)
 		}
 
@@ -1986,6 +2002,10 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 
 		diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s failed: %s",
 			member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, failure.Message))
+
+		// The verdict is recorded: release the probe leases it was recorded under
+		// (unless a deferred settlement still owns them).
+		releaseLeases()
 
 		if !failure.retryable() {
 			// Deterministic rejection: terminal with the upstream status

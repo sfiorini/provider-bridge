@@ -752,3 +752,202 @@ func TestCaptureSSESnifferIsBounded(t *testing.T) {
 		t.Fatalf("the sniffer retained %d bytes, want at most %d", len(sniffer.line), maxSniffedLine)
 	}
 }
+
+// ============================================================================
+// Fail-closed start, answer-less 2xx bodies, oversized requests
+// ============================================================================
+
+// TestCaptureFailsClosedWhenTheStartLineCannotBeWritten proves the producer never
+// forwards a generation it could not record: the attempt would be invisible in the
+// evidence, so a refused request is the only honest answer.
+func TestCaptureFailsClosedWhenTheStartLineCannotBeWritten(t *testing.T) {
+	recorder := &upstreamRecorder{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		recorder.mu.Lock()
+		recorder.paths = append(recorder.paths, r.URL.Path)
+		recorder.bodies = append(recorder.bodies, string(body))
+		recorder.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	t.Cleanup(upstream.Close)
+	parsed, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	capturePath := filepath.Join(t.TempDir(), "capture.jsonl")
+	writer, err := newCaptureWriter(capturePath)
+	if err != nil {
+		t.Fatalf("newCaptureWriter: %v", err)
+	}
+	// A closed capture file cannot accept the start line.
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close capture writer: %v", err)
+	}
+	proxy := httptest.NewServer(proxyHandler(parsed, "opencode-go", "", markerPattern(defaultMarkerPrefix), writer))
+	t.Cleanup(proxy.Close)
+
+	request, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages",
+		strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want the fail-closed 503", response.StatusCode)
+	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	if len(recorder.paths) != 0 {
+		t.Fatalf("the unrecordable attempt was forwarded anyway: %v", recorder.paths)
+	}
+}
+
+// TestCaptureClassifiesA200WithoutAnAnswer proves the four ways a 2xx produces no
+// answer are recorded as served=false, with a reason: an empty body, an SSE body
+// with no answer events, a Responses failure terminal, and a JSON error object.
+func TestCaptureClassifiesA200WithoutAnAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		wantServed  bool
+		wantReason  string
+	}{
+		{name: "empty 2xx body", contentType: "application/json", body: "", wantReason: "empty 2xx body"},
+		{name: "empty SSE stream", contentType: "text/event-stream", body: "", wantReason: "empty 2xx body"},
+		{name: "SSE with only keep-alives",
+			contentType: "text/event-stream",
+			body:        ": keepalive\n\n",
+			wantReason:  "no answer events"},
+		{name: "SSE chat error envelope",
+			contentType: "text/event-stream",
+			body:        "data: {\"error\":{\"message\":\"overloaded\"}}\n\n",
+			wantReason:  "overloaded"},
+		{name: "SSE responses failure terminal",
+			contentType: "text/event-stream",
+			body: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
+				"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"status\":\"failed\",\"error\":{\"message\":\"model unavailable\"}}}\n\n",
+			wantReason: "model unavailable"},
+		{name: "SSE answer",
+			contentType: "text/event-stream",
+			body:        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+			wantServed:  true},
+		{name: "JSON error object",
+			contentType: "application/json",
+			body:        `{"error":{"message":"no capacity","type":"server_error"}}`,
+			wantReason:  "no capacity"},
+		{name: "JSON answer",
+			contentType: "application/json",
+			body:        `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}`,
+			wantServed:  true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(upstream.Close)
+			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+			request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+				strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatalf("proxy request: %v", err)
+			}
+			forwarded, _ := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if string(forwarded) != tc.body {
+				t.Fatalf("the proxy altered the forwarded body: %q", forwarded)
+			}
+
+			attempts := resolvedAttempts(readCapture(t, capturePath))
+			if len(attempts) != 1 || attempts[0].Phase != phaseOutcome {
+				t.Fatalf("attempts = %+v, want one settled outcome", attempts)
+			}
+			attempt := attempts[0]
+			if attempt.Served != tc.wantServed {
+				t.Fatalf("served = %v, want %v (attempt=%+v)", attempt.Served, tc.wantServed, attempt)
+			}
+			if tc.wantReason != "" && !strings.Contains(attempt.Error, tc.wantReason) {
+				t.Fatalf("error = %q, want it to mention %q", attempt.Error, tc.wantReason)
+			}
+			if tc.wantServed && attempt.Error != "" {
+				t.Fatalf("a served generation carries an error reason: %+v", attempt)
+			}
+		})
+	}
+}
+
+// TestCaptureForwardsAnOversizedRequestUnchanged proves a request body above the
+// inspection bound is FORWARDED WHOLE (never truncated to the bound) and recorded
+// as an unattributed attempt that names the reason.
+func TestCaptureForwardsAnOversizedRequestUnchanged(t *testing.T) {
+	filler := strings.Repeat("z", maxCapturedBody+4096)
+	body := `{"model":"glm-5","messages":[{"role":"user","content":"` + filler + `"}]}`
+	if len(body) <= maxCapturedBody {
+		t.Fatalf("the fixture is only %d bytes, want more than the %d-byte bound", len(body), maxCapturedBody)
+	}
+	recorder := &upstreamRecorder{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received, _ := io.ReadAll(r.Body)
+		recorder.mu.Lock()
+		recorder.paths = append(recorder.paths, r.URL.Path)
+		recorder.bodies = append(recorder.bodies, string(received))
+		recorder.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","choices":[]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+	request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want the upstream's 200 (an oversized body must be forwarded, not refused)", response.StatusCode)
+	}
+	recorder.mu.Lock()
+	received := recorder.bodies
+	recorder.mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("the upstream received %d bodies, want exactly 1", len(received))
+	}
+	if received[0] != body {
+		t.Fatalf("the upstream received %d bytes, want the whole %d-byte request (truncated=%v)",
+			len(received[0]), len(body), len(received[0]) != len(body))
+	}
+
+	attempts := resolvedAttempts(readCapture(t, capturePath))
+	if len(attempts) != 1 || attempts[0].Phase != phaseOutcome {
+		t.Fatalf("attempts = %+v, want one settled outcome", attempts)
+	}
+	if attempts[0].Attributed {
+		t.Fatalf("an oversized (uninspectable) request was recorded as attributed: %+v", attempts[0])
+	}
+	if !strings.Contains(attempts[0].Error, "inspection bound") {
+		t.Fatalf("error = %q, want it to name the inspection bound", attempts[0].Error)
+	}
+	if !attempts[0].Served {
+		t.Fatalf("a 2xx answer to an oversized request was recorded as unserved: %+v", attempts[0])
+	}
+}

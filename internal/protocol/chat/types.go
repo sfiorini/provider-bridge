@@ -4,6 +4,8 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // ============================================================================
@@ -215,7 +217,48 @@ func (c ChatStreamChunk) IsEndMarker() bool { return c.End != StreamEndUnknown }
 type ChatStreamError struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
-	Code    string `json:"code,omitempty"`
+	// Code is normalized to a STRING on the wire. Providers do not agree on its
+	// type — the documented shape is a string, but plenty of OpenAI-compatible
+	// upstreams send a NUMBER ({"code":429}) or null — and a strict string field
+	// made encoding/json reject the WHOLE envelope, so a mid-stream failure was
+	// dropped as an unparseable keep-alive line and the turn could be reported as
+	// a success. Decoding therefore accepts any JSON scalar.
+	Code string `json:"code,omitempty"`
+}
+
+// UnmarshalJSON decodes an error object whose `code` may be a string, a number,
+// a boolean or null. Every scalar is normalized to its textual form; an absent or
+// null code is empty.
+func (e *ChatStreamError) UnmarshalJSON(data []byte) error {
+	type alias ChatStreamError
+	aux := struct {
+		Code json.RawMessage `json:"code"`
+		*alias
+	}{alias: (*alias)(e)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	e.Code = normalizeStreamErrorCode(aux.Code)
+	return nil
+}
+
+// normalizeStreamErrorCode renders an arbitrary JSON `code` value as the string
+// the wire carries. A malformed value is kept as its literal text rather than
+// dropping the envelope: an error the consumer cannot fully decode is still an
+// error, never a successful finish.
+func normalizeStreamErrorCode(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	if unquoted, err := strconv.Unquote(trimmed); err == nil {
+		return unquoted
+	}
+	return trimmed
 }
 
 // MarshalJSON renders either a completion chunk or the SSE error envelope. A

@@ -154,9 +154,17 @@ func (o *coreUpstreamOutcome) ReportedUsage() (format.CoreUsage, bool) {
 // Anthropic delta, a duplicated message_delta) must not be able to rewrite what
 // the delivered turn is billed for: the counts that describe the consumer's
 // answer are the ones the terminal carried.
-func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOutcome) <-chan format.CoreStreamEvent {
+//
+// The channel honours ctx on every send and stops AT the terminal, draining the
+// remainder of the source: the adapter returns on the terminal, so forwarding
+// more (or blocking on a send nobody reads) would leak this goroutine and leave
+// the upstream producer blocked on a full channel.
+func teeCoreUsage(ctx context.Context, events <-chan format.CoreStreamEvent, outcome *coreUpstreamOutcome) <-chan format.CoreStreamEvent {
 	if events == nil || outcome == nil {
 		return events
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	out := make(chan format.CoreStreamEvent)
 	go func() {
@@ -165,9 +173,18 @@ func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOut
 		for event := range events {
 			if !frozen {
 				outcome.noteStreamUsage(event.Usage)
-				frozen = isTerminalCoreEvent(event)
 			}
-			out <- event
+			select {
+			case out <- event:
+			case <-ctx.Done():
+				drainCoreEvents(events)
+				return
+			}
+			if !frozen && isTerminalCoreEvent(event) {
+				frozen = true
+				drainCoreEvents(events)
+				return
+			}
 		}
 	}()
 	return out
@@ -315,7 +332,7 @@ func (s *Server) executeAnthropicUpstream(
 				}
 				// A synthesized stream still reports usage on its terminal event;
 				// keep the same presence evidence the provider streams give.
-				outcome.CoreEvents = teeCoreUsage(coreResponseToCoreStream(ctx, coreResp), outcome)
+				outcome.CoreEvents = teeCoreUsage(ctx, coreResponseToCoreStream(ctx, coreResp), outcome)
 				return outcome, nil
 			}
 		}
@@ -344,7 +361,7 @@ func (s *Server) executeAnthropicUpstream(
 		if err != nil {
 			return nil, fmt.Errorf("anthropic stream conversion failed: %w", err)
 		}
-		outcome.CoreEvents = teeCoreUsage(sr.Events, outcome)
+		outcome.CoreEvents = teeCoreUsage(ctx, sr.Events, outcome)
 		outcome.ProviderBuf = sr.StreamBuffer
 		return outcome, nil
 	}
@@ -487,7 +504,7 @@ func (s *Server) executeChatUpstream(
 				}
 				// A synthesized stream still reports usage on its terminal event;
 				// keep the same presence evidence the provider streams give.
-				outcome.CoreEvents = teeCoreUsage(coreResponseToCoreStream(ctx, coreResp), outcome)
+				outcome.CoreEvents = teeCoreUsage(ctx, coreResponseToCoreStream(ctx, coreResp), outcome)
 				return outcome, nil
 			}
 		}
@@ -513,7 +530,7 @@ func (s *Server) executeChatUpstream(
 		if err != nil {
 			return nil, fmt.Errorf("chat stream conversion failed: %w", err)
 		}
-		outcome.CoreEvents = teeCoreUsage(sr.Events, outcome)
+		outcome.CoreEvents = teeCoreUsage(ctx, sr.Events, outcome)
 		outcome.ProviderBuf = sr.StreamBuffer
 		return outcome, nil
 	}

@@ -275,18 +275,23 @@ type attemptRecord struct {
 	once   sync.Once
 }
 
-// start writes the start line. It runs BEFORE the request is forwarded.
-func (a *attemptRecord) start() {
+// start writes the start line. It runs BEFORE the request is forwarded, and a
+// failure to write it FAILS THE ATTEMPT: forwarding a generation with no start
+// line would leave the attempt invisible in the evidence — a served answer with
+// no attempt record, or an attempt whose start never existed to be joined with its
+// outcome. The caller answers 503 and the upstream is never contacted.
+func (a *attemptRecord) start() error {
 	if a == nil {
-		return
+		return nil
 	}
 	line := a.line
 	line.Phase = phaseStart
 	line.Status = 0
 	line.Served = false
 	if err := a.writer.append(line); err != nil {
-		log.Printf("upstream capture: write start line: %v", err)
+		return fmt.Errorf("write start line for attempt %s: %w", line.AttemptID, err)
 	}
+	return nil
 }
 
 // settle writes the outcome line exactly once. A later attempt to settle (a
@@ -358,20 +363,25 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			attempt.settle(status, false, strings.TrimSpace(response.Status))
 			return nil
 		}
-		if isEventStream(response) {
-			// A 200 SSE body is only a generation if it did not carry an upstream
-			// error: the answer is known when the body ENDS (or when an error
-			// envelope shows up in it).
-			response.Body = &sseOutcomeBody{body: response.Body, attempt: attempt, status: status}
-			return nil
+		// A 2xx is only a generation if its BODY is an answer: an empty body, an
+		// upstream error envelope inside a stream and a JSON error body all mean
+		// no answer was produced. The body is forwarded unchanged; the verdict is
+		// settled when it ends (or when the error shows up in it).
+		response.Body = &outcomeBody{
+			body:    response.Body,
+			attempt: attempt,
+			status:  status,
+			sse:     isEventStream(response),
 		}
-		attempt.settle(status, true, "")
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Buffer the body so the marker can be recovered and the upstream still
-		// receives the exact bytes the agent sent.
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxCapturedBody))
+		// Buffer a bounded HEAD of the body so the marker can be recovered, and
+		// keep the rest of the body streamable: the upstream must receive the exact
+		// bytes the agent sent. A body larger than the inspection bound is forwarded
+		// UNCHANGED rather than truncated to it, and its attempt is recorded as
+		// unattributed with that reason.
+		head, rest, oversized, err := readRequestBodyHead(r.Body)
 		if err != nil {
 			log.Printf("upstream capture: read request body: %v", err)
 			recordUnattributed(writer, r, provider, http.StatusBadRequest,
@@ -379,8 +389,16 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			http.Error(w, "request body unreadable", http.StatusBadRequest)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
+		inspected := head
+		if oversized {
+			inspected = head[:maxCapturedBody]
+		}
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head), rest))
+		if !oversized {
+			// The whole body was read: pin the length the upstream expects. An
+			// oversized body keeps its original length (or its chunked encoding).
+			r.ContentLength = int64(len(head))
+		}
 		// Preserve the upstream's Host (see proxyHandler).
 		r.Host = upstream.Host
 
@@ -390,9 +408,9 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 				requestID = strings.TrimSpace(r.Header.Get(headerName))
 			}
 			if requestID == "" {
-				requestID = extractMarker(body, pattern)
+				requestID = extractMarker(inspected, pattern)
 			}
-			model := requestModel(body)
+			model := requestModel(inspected)
 			// EVERY generation path is recorded, attributable or not. An
 			// attempt the proxy could not attribute is still proof that the
 			// agent reached the upstream, so a zero-attempt file stays meaningful.
@@ -406,6 +424,8 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 				At:         writer.now().UTC().Format(time.RFC3339Nano),
 			}
 			switch {
+			case oversized:
+				line.Error = fmt.Sprintf("request body exceeds the %d-byte inspection bound: forwarded unchanged", maxCapturedBody)
 			case requestID == "":
 				line.Error = "no correlation marker in the request body"
 			case model == "":
@@ -414,8 +434,14 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			attempt := &attemptRecord{writer: writer, line: line}
 			// The START line goes out BEFORE the request is forwarded: an attempt
 			// that is still in flight (or whose process dies) must be visible as
-			// an unresolved attempt, never as silence.
-			attempt.start()
+			// an unresolved attempt, never as silence. A start line that cannot be
+			// written FAILS CLOSED: an unattributable generation is worse than a
+			// refused one.
+			if err := attempt.start(); err != nil {
+				log.Printf("upstream capture: refusing to forward without a start line: %v", err)
+				http.Error(w, "upstream capture cannot record the attempt", http.StatusServiceUnavailable)
+				return
+			}
 			r = r.WithContext(withAttempt(r.Context(), attempt))
 		}
 		proxy.ServeHTTP(w, r)
@@ -456,48 +482,140 @@ func joinReason(existing, added string) string {
 	}
 }
 
-// sseOutcomeBody forwards an upstream SSE body unchanged while deciding whether
-// the 200 was a real generation. A provider can answer 200 and then send an ERROR
-// envelope inside the stream (an overload, a rejected generation): the bytes exist,
-// but no answer was produced, so such an attempt must not be counted as served.
-type sseOutcomeBody struct {
+// readRequestBodyHead reads at most maxCapturedBody+1 bytes of a request body and
+// returns the head plus a reader that still yields the WHOLE body. oversized
+// reports that the body continued past the inspection bound (the head then holds
+// one byte more than the bound so nothing is lost from the forwarded stream).
+func readRequestBodyHead(body io.Reader) (head []byte, rest io.Reader, oversized bool, err error) {
+	if body == nil {
+		return nil, strings.NewReader(""), false, nil
+	}
+	head, err = io.ReadAll(io.LimitReader(body, maxCapturedBody+1))
+	if err != nil {
+		return nil, body, false, err
+	}
+	return head, body, int64(len(head)) > maxCapturedBody, nil
+}
+
+// outcomeBody forwards an upstream 2xx body unchanged while deciding whether that
+// 2xx was a real generation. A provider can answer 2xx and still produce no
+// answer: an empty body, an error envelope inside an SSE stream, an upstream
+// `response.failed` event, or a JSON error object on a collected body. Those
+// bytes exist, but no answer was produced, so such an attempt must not be counted
+// as served — the gate would otherwise accept a failure as a generation.
+//
+// The verdict is settled once: on the error envelope (while forwarding), on EOF,
+// or on a close that happened before the body ended (abandoned).
+type outcomeBody struct {
 	body    io.ReadCloser
 	attempt *attemptRecord
 	status  int
+	sse     bool
 	sniffer sseErrorSniffer
-	settled bool
+	// json holds a bounded prefix of a non-SSE body, so a JSON error object can be
+	// recognized without buffering a large answer.
+	jsonPrefix []byte
+	seen       int64
+	settled    bool
 }
 
+// maxJSONInspected bounds how much of a non-SSE body the JSON error check holds.
+// An error envelope is small; an answer larger than this is served regardless.
+const maxJSONInspected = 256 << 10
+
 // Read implements io.Reader.
-func (b *sseOutcomeBody) Read(p []byte) (int, error) {
+func (b *outcomeBody) Read(p []byte) (int, error) {
 	n, err := b.body.Read(p)
-	if n > 0 && !b.settled {
-		if message, found := b.sniffer.feed(p[:n]); found {
-			b.settled = true
-			b.attempt.settle(b.status, false, "upstream sent an error instead of an answer: "+message)
+	if n > 0 {
+		b.seen += int64(n)
+		if !b.settled {
+			if b.sse {
+				if message, found := b.sniffer.feed(p[:n]); found {
+					b.settle(false, "upstream sent an error instead of an answer: "+message)
+				}
+			} else if len(b.jsonPrefix) < maxJSONInspected {
+				remaining := maxJSONInspected - len(b.jsonPrefix)
+				if remaining > n {
+					remaining = n
+				}
+				b.jsonPrefix = append(b.jsonPrefix, p[:remaining]...)
+			}
 		}
 	}
 	if err != nil && !b.settled {
-		b.settled = true
 		if errors.Is(err, io.EOF) {
-			// The body ended normally: the upstream produced its answer.
-			b.attempt.settle(b.status, true, "")
+			b.settleAtEOF()
 		} else {
-			b.attempt.settle(b.status, false, "upstream response body read failed: "+err.Error())
+			b.settle(false, "upstream response body read failed: "+err.Error())
 		}
 	}
 	return n, err
 }
 
+// settleAtEOF decides the verdict from what the body carried before it ended.
+func (b *outcomeBody) settleAtEOF() {
+	switch {
+	case b.seen == 0:
+		b.settle(false, "upstream returned an empty 2xx body: no answer was produced")
+	case b.sse:
+		if !b.sniffer.sawData {
+			b.settle(false, "upstream returned an SSE body with no answer events")
+			return
+		}
+		b.settle(true, "")
+	default:
+		if message, found := jsonErrorEnvelope(b.jsonPrefix); found {
+			b.settle(false, "upstream sent an error instead of an answer: "+message)
+			return
+		}
+		b.settle(true, "")
+	}
+}
+
+// settle records the outcome exactly once.
+func (b *outcomeBody) settle(served bool, reason string) {
+	if b.settled {
+		return
+	}
+	b.settled = true
+	b.attempt.settle(b.status, served, reason)
+}
+
 // Close implements io.Closer. A body that is closed BEFORE it ended was
 // abandoned (the client went away, the proxy stopped copying), so the generation
 // is not known to have completed.
-func (b *sseOutcomeBody) Close() error {
+func (b *outcomeBody) Close() error {
 	if !b.settled {
-		b.settled = true
-		b.attempt.settle(b.status, false, "upstream stream was closed before it ended")
+		b.settle(false, "upstream stream was closed before it ended")
 	}
 	return b.body.Close()
+}
+
+// jsonErrorEnvelope reports the upstream error a collected JSON body carries, if
+// any. A body that does not parse (a large prefix, a non-JSON payload) is not an
+// error envelope: it was an answer the proxy cannot fully inspect.
+func jsonErrorEnvelope(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var probe struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return "", false
+	}
+	errorText := strings.TrimSpace(string(probe.Error))
+	if errorText == "" || errorText == "null" {
+		return "", false
+	}
+	var object struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(probe.Error, &object); err == nil && strings.TrimSpace(object.Message) != "" {
+		return strings.TrimSpace(object.Message), true
+	}
+	return "upstream reported an error", true
 }
 
 // maxSniffedLine bounds the memory the error scan needs: only a single SSE LINE is
@@ -508,6 +626,9 @@ const maxSniffedLine = 64 << 10
 // its `data:` payloads line by line.
 type sseErrorSniffer struct {
 	line []byte
+	// sawData records that at least one `data:` payload arrived: an SSE body that
+	// never carried one produced no answer, whatever its status was.
+	sawData bool
 }
 
 // feed consumes bytes and reports the first upstream error it sees.
@@ -527,16 +648,34 @@ func (s *sseErrorSniffer) feed(p []byte) (string, bool) {
 		if message, found := sseLineError(line); found {
 			return message, true
 		}
+		if isSSEDataLine(line) {
+			s.sawData = true
+		}
 	}
 }
 
+// isSSEDataLine reports whether one SSE line carries a non-empty data payload.
+func isSSEDataLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "data:") {
+		return false
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+	return payload != "" && payload != "[DONE]"
+}
+
 // sseLineError reports the upstream error a single SSE line carries, if any.
+//
+// Three shapes carry an error instead of an answer: the OpenAI/Chat error object
+// ({"error":{…}}), the Anthropic error event ({"type":"error",…}) and the
+// Responses failure terminal ({"type":"response.failed","response":{"status":
+// "failed",…}}). Each one means the 2xx produced no generation.
 func sseLineError(line string) (string, bool) {
-	line = strings.TrimSpace(line)
-	if !strings.HasPrefix(line, "data:") {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "data:") {
 		return "", false
 	}
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 	if payload == "" || payload == "[DONE]" {
 		return "", false
 	}
@@ -546,6 +685,12 @@ func sseLineError(line string) (string, bool) {
 			Message string `json:"message"`
 			Type    string `json:"type"`
 		} `json:"error"`
+		Response *struct {
+			Status string `json:"status"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"response"`
 	}
 	if err := json.Unmarshal([]byte(payload), &probe); err != nil {
 		return "", false
@@ -559,6 +704,13 @@ func sseLineError(line string) (string, bool) {
 	}
 	if probe.Type == "error" {
 		return "upstream reported an error inside the stream", true
+	}
+	if probe.Type == "response.failed" || (probe.Response != nil && probe.Response.Status == "failed") {
+		message := "upstream reported a failed response inside the stream"
+		if probe.Response != nil && probe.Response.Error != nil && strings.TrimSpace(probe.Response.Error.Message) != "" {
+			message = strings.TrimSpace(probe.Response.Error.Message)
+		}
+		return message, true
 	}
 	return "", false
 }
