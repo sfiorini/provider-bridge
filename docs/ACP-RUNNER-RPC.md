@@ -101,17 +101,16 @@ both `serverAuth` and `clientAuth` extended key usages.
   credential volume has a different key even when it uses the same TLS
   certificate and runner ID. Keep the identity key with credential volume
   backups and avoid running independent clones of the same volume.
-- The credential volume is exclusive. Startup fails closed when the
-  credential directory belongs to another user (checked on POSIX platforms;
-  Windows ACL inspection is not implemented), and a strict cross-process
-  lock (`store.lock`, an `flock` on POSIX, an `O_EXCL` marker with bounded
-  stale takeover on Windows) refuses a second runner process pointed at the
-  same directory. Reopening the same directory inside one process (a
-  restart simulation or a server handover) shares the held lock. Startup
-  also sweeps abandoned atomic-write temporaries (`*.secret.tmp`,
-  `state.json.tmp`, `.store-identity-*`) so a crash between write and rename
-  cannot leave secret-bearing leftovers; live secrets and the volume
-  identity survive the sweep.
+- The credential volume is exclusive. On POSIX platforms, startup rejects
+  a credential directory owned by another user. Windows deployments rely
+  on the directory ACL for access control. A kernel-held lock on
+  `store.lock` (`flock` on POSIX and `LockFileEx` on Windows) refuses a
+  second store opener, including within the same process. Closing the
+  store or terminating its process releases the lock. Stop the old runner
+  before upgrading from a Windows build that used a marker file. Startup
+  sweeps abandoned atomic-write temporaries (`*.secret.tmp`,
+  `state.json.tmp`, `.store-identity-*`) while preserving live secrets and
+  the volume identity.
 - Peer identity is then checked against the configured `bridgeIdentity`. Only
   that identity may use the RPC surface. The runner's own identity is accepted
   for `runner/health` only (readiness), and its `initialize` response carries no
@@ -253,9 +252,11 @@ must re-handshake before starting turns.
   `referencesOnly` to recover committed references without collecting unknown
   credentials, and it partitions the reference set by the verified store
   proof: only references pinned to that exact store identity and TLS trust
-  anchor are sent to a store. Legacy unpinned references and references
-  pinned to another store are reported to the operator instead of being
-  authorized (or blocking recovery) at a store they do not prove. Failed secret-file deletion
+  anchor are sent to a store. Reconciliation reports legacy unpinned
+  references for explicit re-enrollment and skips reference reconciliation
+  entirely when the runner has no recorded store proof. References pinned
+  elsewhere are reported in the same response. Durable recovery intents
+  still use their own recorded store proof. Failed secret-file deletion
   retains a revoked manifest tombstone for the next reconciliation retry. On
   load, a retired version is dropped
   (leases are in-memory), and a bound version whose

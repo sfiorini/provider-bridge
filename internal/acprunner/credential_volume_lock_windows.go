@@ -7,36 +7,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
+	"sync"
+
+	"golang.org/x/sys/windows"
 )
 
 // credentialVolumeLockFile names the strict cross-process lock inside the
 // credential volume. The lock file itself never carries credentials.
 const credentialVolumeLockFile = "store.lock"
 
-// credentialLockStaleAfter bounds how long an abandoned Windows lock file
-// (a runner killed without cleanup) blocks a restart before takeover.
-const credentialLockStaleAfter = 15 * time.Minute
-
-// lockCredentialVolumeFile takes the strict exclusive lock on one credential
-// directory using an O_EXCL marker file: an independent runner process
-// pointed at the same volume must fail closed instead of concurrently
-// mutating secrets and manifests. Unlike a POSIX flock the marker survives
-// a killed process, so a lock older than the stale bound is taken over.
+// lockCredentialVolumeFile holds an exclusive byte-range lock on a persistent
+// file. Windows releases it when the handle closes or its process dies.
 func lockCredentialVolumeFile(dir string) (func(), error) {
-	path := filepath.Join(dir, credentialVolumeLockFile)
-	removeStaleLock := func() {
-		if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) > credentialLockStaleAfter {
-			_ = os.Remove(path)
-		}
-	}
-	removeStaleLock()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, credentialFilePerm)
+	f, err := os.OpenFile(filepath.Join(dir, credentialVolumeLockFile), os.O_CREATE|os.O_WRONLY, credentialFilePerm)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCredentialStoreHeld, err)
+		return nil, fmt.Errorf("%w: open credential volume lock: %v", ErrCredentialStore, err)
 	}
-	_ = f.Close()
-	return func() { _ = os.Remove(path) }, nil
+	handle := windows.Handle(f.Fd())
+	var offset windows.Overlapped
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset); err != nil {
+		_ = f.Close()
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, fmt.Errorf("%w: %v", ErrCredentialStoreHeld, err)
+		}
+		return nil, fmt.Errorf("%w: lock credential volume: %v", ErrCredentialStore, err)
+	}
+
+	var release sync.Once
+	return func() {
+		release.Do(func() {
+			var offset windows.Overlapped
+			_ = windows.UnlockFileEx(handle, 0, 1, 0, &offset)
+			_ = f.Close()
+		})
+	}, nil
 }
 
 // directoryOwnershipCheckable reports whether this platform can verify the
@@ -48,5 +52,3 @@ const directoryOwnershipCheckable = false
 var verifyCredentialVolumeOwner = platformVerifyCredentialVolumeOwner
 
 func platformVerifyCredentialVolumeOwner(string) error { return nil }
-
-var _ = errors.New // keep errors imported for future platform diagnostics

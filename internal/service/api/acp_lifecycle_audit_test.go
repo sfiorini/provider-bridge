@@ -715,6 +715,10 @@ func TestACPLifecycleRejectsSharedInstanceBeforeDial(t *testing.T) {
 			// Bind also retires the prior version when refs point to
 			// different generations of the same instance.
 			cfg.ProviderDefs["other-version"] = acpSeedReference("127.0.0.1:10", "shared", 2, 3)
+			for _, key := range []string{"acp", "alias", "other-version"} {
+				acp := cfg.ProviderDefs[key].ACP
+				acp.StoreID, acp.TrustAnchor = fake.storeID, fake.anchor
+			}
 		},
 		routerOptions: []RouterOption{WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
 			dials++
@@ -754,6 +758,56 @@ func TestACPLifecycleRejectsSharedInstanceBeforeDial(t *testing.T) {
 	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), errACPCredentialShared.Error()) ||
 		len(fake.bindRequests()) != 0 {
 		t.Fatalf("reconcile attempted an unsafe bind: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestACPAllLegacyRecoverySkipsReplacementStore(t *testing.T) {
+	replacement := newFakeACPRunner()
+	replacement.storeID = "replacement-store"
+	// The replacement has its own staged credential with the exact same
+	// instance, version, revision and profile as the unpinned graph reference.
+	replacement.reconcileResult.Retained = []acprunner.CredentialInfo{{
+		InstanceID: "legacy", Version: 1, GraphRevision: 2, ProfileID: "profile-1",
+		State: "staged", StageID: "replacement-stage",
+	}}
+	dials := 0
+	factory := WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
+		dials++
+		return replacement, nil
+	})
+	f := newFixtureWithOptions(t, fixtureOptions{
+		mutateConfig: func(cfg *config.Config) {
+			cfg.AuthToken = acpTestToken
+			cfg.ProviderDefs["legacy"] = acpSeedReference("127.0.0.1:9", "legacy", 1, 2)
+		},
+		routerOptions: []RouterOption{factory},
+	})
+	before, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := f.authRequest(http.MethodPost, "/acp/runners/runner-1/reconcile", nil, acpAuthHeader)
+	router := NewRouter(f.store, f.rt, nil, nil, &testServer{rt: f.rt}, factory)
+	router.ReconcileACPAtStartup(context.Background())
+	if dials != 0 || len(replacement.reconcileRequests()) != 0 || len(replacement.bindRequests()) != 0 {
+		t.Fatalf("legacy recovery contacted the replacement: %d dials, %+v reconciles, %+v binds",
+			dials, replacement.reconcileRequests(), replacement.bindRequests())
+	}
+	if resp.Code != http.StatusOK {
+		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+	}
+	var report struct {
+		Result acpReconcileOutcome `json:"result"`
+	}
+	f.decode(resp, &report)
+	outcome := report.Result
+	if len(outcome.References) != 0 || len(outcome.Unpinned) != 1 ||
+		!strings.Contains(outcome.Unpinned[0], "re-enroll") {
+		t.Fatalf("reconcile did not report the unpinned reference: %s", resp.Body.String())
+	}
+	if after, err := f.store.CurrentRevision(); err != nil || after != before {
+		t.Fatalf("legacy recovery changed the graph revision: %s -> %s, %v", before, after, err)
 	}
 }
 
@@ -977,6 +1031,14 @@ func TestACPLegacyRevocationWithoutTransportStaysBlocked(t *testing.T) {
 func TestACPReconcileRPCFailureDoesNotSkipPendingRevocation(t *testing.T) {
 	fake := newFakeACPRunner()
 	f := enrollACPFixture(t, fake)
+	// Leave a separate pinned reference on this runner after revoking acp,
+	// so the reference recovery RPC still runs.
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/other/enroll", map[string]any{
+		"runner_id": "runner-1", "address": "127.0.0.1:9", "profile_id": "profile-1",
+		"auth_method": "api-key", "secret": "other-secret",
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("enroll other = %d: %s", resp.Code, resp.Body.String())
+	}
 	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "revoke failed"}
 	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader)
 	if resp.Code != http.StatusBadGateway {

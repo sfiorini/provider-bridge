@@ -66,7 +66,7 @@ var (
 	ErrLeaseGeneration      = errors.New("acprunner: lease belongs to another runner generation")
 	ErrLeaseTTL             = errors.New("acprunner: invalid lease lifetime")
 	ErrCredentialStore      = errors.New("acprunner: credential store is closed")
-	ErrCredentialStoreHeld  = errors.New("acprunner: another runner process holds the credential store")
+	ErrCredentialStoreHeld  = errors.New("acprunner: another runner holds the credential store")
 	ErrCredentialStoreOwner = errors.New("acprunner: credential directory is owned by another user")
 )
 
@@ -285,18 +285,18 @@ func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreO
 	if err := os.MkdirAll(abs, credentialDirPerm); err != nil {
 		return nil, fmt.Errorf("%w: create credential directory: %v", ErrCredentialStore, err)
 	}
-	if err := os.Chmod(abs, credentialDirPerm); err != nil {
-		return nil, fmt.Errorf("%w: restrict credential directory: %v", ErrCredentialStore, err)
-	}
-	// Exclusive volume ownership: fail closed when the directory belongs to
-	// another user, and hold the cross-process lock so an independent clone of
-	// this runner can never mutate the same volume.
+	// Verify the owner before touching an existing volume. Hold the platform
+	// lock before loading or mutating its contents, even within this process.
 	if err := verifyCredentialVolumeOwner(abs); err != nil {
 		return nil, err
 	}
-	releaseLock, err := lockCredentialVolume(abs)
+	releaseLock, err := lockCredentialVolumeFile(abs)
 	if err != nil {
 		return nil, err
+	}
+	if err := os.Chmod(abs, credentialDirPerm); err != nil {
+		releaseLock()
+		return nil, fmt.Errorf("%w: restrict credential directory: %v", ErrCredentialStore, err)
 	}
 	identityKey, err := loadCredentialStoreKey(abs)
 	if err != nil {

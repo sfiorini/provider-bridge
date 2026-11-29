@@ -618,7 +618,7 @@ func TestACPGraphPatchRemovingReferenceRecordsPendingRevocation(t *testing.T) {
 
 func TestACPStartupReconcileRetriesTransientRunnerFailures(t *testing.T) {
 	fake := newFakeACPRunner()
-	f := newACPFakeFixture(t, fake)
+	f := enrollACPFixture(t, fake)
 	router := NewRouter(f.store, f.rt, nil, nil, &testServer{rt: f.rt}, acpFactory(fake), WithACPStartupRetryBackoff(10*time.Millisecond))
 
 	// The runner is briefly unavailable: startup recovery must keep retrying

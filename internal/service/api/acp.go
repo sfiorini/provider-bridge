@@ -656,18 +656,10 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 			outcome.Error = proofErr.Error()
 			outcomes[runnerID] = outcome
 		} else {
+			proof.RunnerID = runnerID
+			outcome.Unpinned = acpUnpinnedRunnerReferences(cfg, proof)
 			if proof.StoreID != "" {
-				// Partition by the verified store proof: only references
-				// pinned to this exact store identity and trust anchor are
-				// sent to it. Unpinned and other-store references are
-				// reported instead of being authorized (or blocking) at a
-				// store they do not prove.
 				outcome.References = acpStoreReferencesFor(cfg, proof)
-				outcome.Unpinned = acpUnpinnedRunnerReferences(cfg, proof)
-			} else {
-				// A runner whose definitions are all legacy/unpinned cannot
-				// be partitioned: retain the legacy full-runner set.
-				outcome.References = acpReferencesForRunner(cfg, runnerID)
 			}
 			seen := make(map[acpRunnerTransport]bool)
 			var transportErr error
@@ -676,6 +668,12 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 				if !isACPProviderDef(def) || def.ACP.RunnerID != runnerID {
 					continue
 				}
+				outcomes[runnerID] = outcome
+				if proof.StoreID == "" {
+					// Without a recorded store proof, a matching credential
+					// at the current endpoint may belong to another volume.
+					break
+				}
 				transport := acpTransportOf(*def.ACP)
 				transport.ProfileID = ""
 				transport.CredentialRevision = 0
@@ -683,12 +681,9 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 					continue
 				}
 				seen[transport] = true
-				outcomes[runnerID] = outcome
 				acp := *def.ACP
-				if proof.StoreID != "" {
-					acp.StoreID, acp.TrustAnchor = proof.StoreID, proof.TrustAnchor
-				}
-				if err := r.reconcileACPTransport(ctx, cfg, proof, acp, outcome); err != nil {
+				acp.StoreID, acp.TrustAnchor = proof.StoreID, proof.TrustAnchor
+				if err := r.reconcileACPTransport(ctx, cfg, acp, outcome); err != nil {
 					transportErr = errors.Join(transportErr, err)
 					continue
 				}
@@ -737,7 +732,7 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 
 const acpRecoveryTimeout = 5 * time.Second
 
-func (r *Router) reconcileACPTransport(ctx context.Context, cfg *config.Config, proof acpRunnerTransport, acp config.ACPProviderConfig, outcome *acpReconcileOutcome) error {
+func (r *Router) reconcileACPTransport(ctx context.Context, cfg *config.Config, acp config.ACPProviderConfig, outcome *acpReconcileOutcome) error {
 	ctx, cancel := context.WithTimeout(ctx, acpRecoveryTimeout)
 	defer cancel()
 	runner, err := r.acpRunner(ctx, acp)
@@ -745,9 +740,6 @@ func (r *Router) reconcileACPTransport(ctx context.Context, cfg *config.Config, 
 		return err
 	}
 	defer runner.Close()
-	if _, _, err := acpRunnerProof(runner); err != nil {
-		return err
-	}
 	refs := outcome.References
 	result, err := runner.Reconcile(ctx, acprunner.ReconcileRequest{References: refs, ReferencesOnly: true})
 	if err != nil {
@@ -760,7 +752,7 @@ func (r *Router) reconcileACPTransport(ctx context.Context, cfg *config.Config, 
 		if info == nil {
 			continue
 		}
-		if acpPartitionedBindConflicts(cfg, acp.RunnerID, proof.StoreID, ref) {
+		if acpPartitionedBindConflicts(cfg, acp.RunnerID, acp.StoreID, ref) {
 			outcome.RecoveryErrs = append(outcome.RecoveryErrs, fmt.Sprintf("bind %s version %d: %v", ref.InstanceID, ref.Version, errACPCredentialShared))
 			continue
 		}
@@ -1032,7 +1024,7 @@ func (r *Router) ReconcileACPAtStartup(ctx context.Context) {
 				failed = append(failed, runnerID)
 			}
 			for _, warning := range outcome.Unpinned {
-				slog.Warn("acp startup reconcile found an unpinned credential reference it will not act on",
+				slog.Warn("acp startup reconcile requires operator action for a credential reference",
 					"runner", runnerID, "reference", warning)
 			}
 			retryPredecessors := false
@@ -1088,33 +1080,6 @@ func findRetainedStage(retained []acprunner.CredentialInfo, ref acprunner.Creden
 		return info
 	}
 	return nil
-}
-
-// acpReferencesForRunner returns every credential reference of a runner,
-// deduplicated. It is the LEGACY recovery set, used only when no definition
-// carries a store proof to partition by.
-func acpReferencesForRunner(cfg *config.Config, runnerID string) []acprunner.CredentialReference {
-	refs := make([]acprunner.CredentialReference, 0)
-	seen := make(map[acprunner.CredentialReference]bool)
-	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
-		def := cfg.ProviderDefs[key]
-		if !isACPProviderDef(def) || def.ACP.RunnerID != runnerID ||
-			def.ACP.CredentialInstance == "" || def.ACP.CredentialVersion == 0 {
-			continue
-		}
-		ref := acpCredentialReference(*def.ACP)
-		if !seen[ref] {
-			refs = append(refs, ref)
-			seen[ref] = true
-		}
-	}
-	sort.SliceStable(refs, func(i, j int) bool {
-		if refs[i].InstanceID != refs[j].InstanceID {
-			return refs[i].InstanceID < refs[j].InstanceID
-		}
-		return refs[i].Version < refs[j].Version
-	})
-	return refs
 }
 
 // acpStoreReferencesFor returns the credential references the verified

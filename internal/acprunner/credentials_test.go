@@ -1,9 +1,14 @@
 package acprunner
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -232,6 +237,9 @@ func TestLeaseIsGenerationScoped(t *testing.T) {
 		t.Fatalf("acquire: %v", err)
 	}
 	// A restarted runner has a new generation: the old lease cannot be used.
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
 	second := newCredentialStore(t, dir, 12, clock)
 	if _, _, err := second.Secret(lease.ID); !errors.Is(err, ErrLeaseNotFound) {
 		t.Fatalf("stale-generation secret error = %v, want ErrLeaseNotFound", err)
@@ -341,6 +349,9 @@ func TestReconcileDropsAbandonedStageAfterCrash(t *testing.T) {
 	}
 	// Simulate a crash between stage and bind: a new generation loads the
 	// volume and must not keep the abandoned secret.
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
 	second := newCredentialStore(t, dir, 2, clock)
 	if _, err := second.Status(credInstanceA); err != nil {
 		t.Fatal(err)
@@ -718,6 +729,9 @@ func TestRecoveredStageRequiresDurableReferenceAndStageIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
 	second := newCredentialStore(t, dir, 2, clock)
 	clock.Advance(time.Minute)
 	second.Sweep()
@@ -737,6 +751,9 @@ func TestRecoveredStageRequiresDurableReferenceAndStageIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := second.Reconcile(ReconcileRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
 		t.Fatal(err)
 	}
 	third := newCredentialStore(t, dir, 3, clock)
@@ -1039,25 +1056,120 @@ func mustLease(t *testing.T, store *CredentialStore, info CredentialInfo) string
 	return lease.ID
 }
 
-// TestCredentialVolumeLockIsExclusiveAcrossProcesses proves two runner
-// processes can never share one credential directory: the platform lock
-// fails closed for a second holder while the first stays alive, and a
-// takeover after release works.
-func TestCredentialVolumeLockIsExclusiveAcrossProcesses(t *testing.T) {
-	dir := t.TempDir()
-	release, err := lockCredentialVolumeFile(dir)
-	if err != nil {
-		t.Fatalf("first lock: %v", err)
+func TestCredentialVolumeLockSurvivesAgeAndReleasesOnProcessDeath(t *testing.T) {
+	const helperDirEnv = "ACP_CREDENTIAL_LOCK_TEST_DIR"
+	if dir := os.Getenv(helperDirEnv); dir != "" {
+		release, err := lockCredentialVolumeFile(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		fmt.Fprintln(os.Stdout, "locked")
+		// Stay alive until killed by the parent or its input pipe closes.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
 	}
-	if _, err := lockCredentialVolumeFile(dir); !errors.Is(err, ErrCredentialStoreHeld) {
+
+	dir := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestCredentialVolumeLockSurvivesAgeAndReleasesOnProcessDeath$")
+	cmd.Env = append(os.Environ(), helperDirEnv+"="+dir)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || strings.TrimSpace(line) != "locked" {
+		t.Fatalf("lock owner did not start: %q, %v", line, err)
+	}
+
+	// Advancing the lock file's apparent age must not let a second process
+	// take ownership while the child still holds the lock.
+	path := filepath.Join(dir, credentialVolumeLockFile)
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if release, err := lockCredentialVolumeFile(dir); !errors.Is(err, ErrCredentialStoreHeld) {
+		if release != nil {
+			release()
+		}
 		t.Fatalf("second holder error = %v, want ErrCredentialStoreHeld", err)
 	}
-	release()
-	releaseAgain, err := lockCredentialVolumeFile(dir)
-	if err != nil {
-		t.Fatalf("lock after release: %v", err)
+	// Use a fresh modification time to check that an abandoned lock does
+	// not require waiting for its file to age before a restart.
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		t.Fatal(err)
 	}
-	releaseAgain()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cmd.Wait().(*exec.ExitError); !ok {
+		t.Fatal("expected the lock owner to exit after being killed")
+	}
+	// Windows can finish releasing a killed process's kernel lock after
+	// Wait returns. Allow for that delay without relying on the file's age.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		release, err := lockCredentialVolumeFile(dir)
+		if err == nil {
+			release()
+			break
+		}
+		if !errors.Is(err, ErrCredentialStoreHeld) || time.Now().After(deadline) {
+			t.Fatalf("lock after process death: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCredentialStoreRejectsSecondOpenUntilClose(t *testing.T) {
+	dir := t.TempDir()
+	first := newCredentialStore(t, dir, 1, newFakeClock())
+	bound := stageAndBind(t, first, credInstanceA, credProfile, credSecretA, 9)
+
+	if second, err := OpenCredentialStore(dir, 2); !errors.Is(err, ErrCredentialStoreHeld) {
+		if second != nil {
+			_ = second.Close()
+		}
+		t.Fatalf("second store open = %v, want ErrCredentialStoreHeld", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newCredentialStore(t, dir, 2, newFakeClock())
+	// Closing the old store again cannot release the new owner's lock.
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if third, err := OpenCredentialStore(dir, 3); !errors.Is(err, ErrCredentialStoreHeld) {
+		if third != nil {
+			_ = third.Close()
+		}
+		t.Fatalf("third store open = %v, want ErrCredentialStoreHeld", err)
+	}
+	secret, _, err := restarted.Secret(mustLease(t, restarted, bound))
+	if err != nil || string(secret) != credSecretA {
+		t.Fatalf("credential did not survive restart: %v", err)
+	}
 }
 
 // TestCredentialStoreRejectsForeignOwnedDirectory fails closed when the

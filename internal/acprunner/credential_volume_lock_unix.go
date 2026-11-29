@@ -14,7 +14,7 @@ import (
 const credentialVolumeLockFile = "store.lock"
 
 // lockCredentialVolumeFile takes the strict exclusive lock on one credential
-// directory: an independent runner process pointed at the same volume must
+// directory: another store instance pointed at the same volume must
 // fail closed instead of concurrently mutating secrets and manifests. The
 // kernel releases the flock when the holding process dies, so a crashed
 // runner never wedges the volume.
@@ -28,7 +28,6 @@ func lockCredentialVolumeFile(dir string) (func(), error) {
 		return nil, fmt.Errorf("%w: %v", ErrCredentialStoreHeld, err)
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
 }
