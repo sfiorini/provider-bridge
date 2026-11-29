@@ -525,24 +525,41 @@ the agent forwards that prompt upstream, and the proxy recovers the token from
 the request body (or from `-header <name>` when a deployment propagates request
 ids itself).
 
-EVERY generation attempt is recorded, and each line says which of three things
-it is:
+EVERY generation attempt is recorded in TWO lines that share one unique
+`attempt_id`:
 
-| `served` | `attributed` | Meaning |
-|---|---|---|
-| `true` | `true` | a real generation, tied to a gate request |
-| `false` | `true` | an attempt for a gate request that produced no answer (`status`, `error`) |
-| any | `false` | an attempt that could **not** be tied to a request: no correlation marker, no parseable `model`, or an unreadable body |
+```json
+{"attempt_id":"4711-1","phase":"start","request_id":"qual-…","provider":"…","model":"…","path":"/v1/messages","at":"…"}
+{"attempt_id":"4711-1","phase":"outcome","request_id":"qual-…","provider":"…","model":"…","path":"/v1/messages","status":200,"served":true,"attributed":true,"at":"…"}
+```
 
-Unattributed lines are never evidence FOR a request, but they are recorded on
-purpose: without them "this request has no upstream evidence" and "nothing ever
-reached the upstream" would be indistinguishable. The gate reports them in a
-failure message and rejects a capture that contains attempts for a request the
-run never made — the file must be **run-scoped** (point the proxy at a fresh
-file, or truncate it, before each run). A non-generating path (model listing,
-health check) is still never recorded: it cannot have served an answer. Because a
-tool round trip issues a second model request, one gate request can legitimately
-produce several lines with the same `request_id`; the proxy appends one line per
+The `start` line is written **before the request is forwarded**, so an attempt
+that is still in flight — or whose process died before it answered — is visible in
+the evidence. The `outcome` line is written exactly once, when the answer (or the
+failure) is known. The gate joins the two by `attempt_id`, and each attempt says
+which of four things it is:
+
+| `phase` | `served` | `attributed` | Meaning |
+|---|---|---|---|
+| `outcome` | `true` | `true` | a real generation, tied to a gate request |
+| `outcome` | `false` | `true` | an attempt for a gate request that produced no answer (`status`, `error`) |
+| `outcome` | any | `false` | an attempt that could **not** be tied to a request: no correlation marker, no parseable `model`, or an unreadable body |
+| `start` | — | any | an **unresolved** attempt: still in flight, or killed before answering |
+
+`served` is true only for a 2xx that produced an answer; a 200 SSE body that
+carried an upstream error envelope is recorded as `served:false` with the
+upstream's reason (the bytes are still forwarded unchanged, so the agent sees
+exactly what the vendor sent). Unattributed lines are never evidence FOR a
+request, but they are recorded on purpose: without them "this request has no
+upstream evidence" and "nothing ever reached the upstream" would be
+indistinguishable. A start-only attempt is never a generation and can never be
+excluded from a zero-egress claim. The gate reports both in a failure message and
+rejects a capture that contains attempts for a request the run never made — the
+file must be **run-scoped** (point the proxy at a fresh file, or truncate it,
+before each run). A non-generating path (model listing, health check) is still
+never recorded: it cannot have served an answer. Because a tool round trip issues
+a second model request, one gate request can legitimately produce several
+attempts with the same `request_id`; the proxy appends one start/outcome pair per
 attempt.
 
 ### Runnable MCP fixture

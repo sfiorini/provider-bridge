@@ -314,6 +314,35 @@ must keep (each has a regression in `ordered_integration_repair_test.go`,
    billable; an absent or unrecognized source is never a bill. Absent usage is
    never rendered or recorded as a measured zero (the Anthropic wire renders
    `usage: null`, a real zero stays an object).
+7. **The probe lease is renewed from ADMISSION.** The half-open lease an attempt
+   takes at admission is kept alive by a `probeKeeper` started right there — not
+   at the commit — and handed to the deferred settlement when a stream commits.
+   An attempt can spend its whole TTL before its first byte (stalled upstream
+   headers, a buffered/collected body), so renewal that starts at the commit
+   leaves that window open. Renewal is owner+generation fenced, bounded by
+   `halfOpenLeaseLifetimeCap`, and stopped BEFORE the lease is released.
+8. **The terminal verdict is frozen at the first DELIVERED terminal.** After the
+   one terminal reached the consumer, `stagedAttemptWriter` drops every later
+   frame before touching state: wire, health and BILLING all come from that
+   terminal, and its usage is frozen then (bounded integers, never the body).
+   Sealing a stream after a delivered success used to turn a finished turn into
+   an unbilled error. A stream with no delivered terminal is an error completion.
+9. **Failure terminals are normalized, never foreign.** A generic SSE `error`
+   event, or a `response.failed` that is not a decodable typed terminal (no
+   Response object, wrong status, no error object, another response's id), is
+   replaced by the bridge's typed `response.failed` with the opened identity and
+   the stream's sequence; a decodable native failure for this stream is
+   forwarded verbatim, exactly once.
+10. **Upstream stream endings are explicit.** The Chat reader publishes
+   `done`/`eof`/`error` on one non-serialized end-marker chunk; the provider
+   adapter fails on `error` even after a `finish_reason`, and the Chat client
+   adapter stops at the first terminal it renders (no finish chunk after an
+   error envelope, no error envelope after a finish chunk).
+11. **Independent evidence proves attempts, not hope.** `upstreamcapture` writes
+   a `start` line BEFORE forwarding and exactly one `outcome` line per
+   `attempt_id`; the gate never counts a start-only (in-flight) attempt as a
+   generation, counts an attempt-only-if-settled zero-egress claim as unproven,
+   and treats a 2xx that carried an upstream SSE error as not served.
 
 The ACP qualification gate (`internal/e2e/acpqualification`, `-tags=e2e`) is
 opt-in and fails closed. Its independent upstream evidence is produced by the

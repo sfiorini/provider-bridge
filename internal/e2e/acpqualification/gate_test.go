@@ -979,3 +979,174 @@ func captureLoadFailure(t gateT, path string) string {
 	}()
 	return recorder.message
 }
+
+// ============================================================================
+// Two-line captures: start before forward, one outcome, 200 SSE errors
+// ============================================================================
+
+// TestWireGateJoinsTwoLineAttempts proves the loader folds a producer's start and
+// outcome lines into ONE attempt, and that a 2xx that carried an error, or an
+// attempt with no outcome, is never a served generation.
+func TestWireGateJoinsTwoLineAttempts(t *testing.T) {
+	path := writeTempCapture(t,
+		// A settled attempt whose 200 carried an upstream SSE error.
+		`{"attempt_id":"1-1","phase":"start","request_id":"qual-aaaa","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+		`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-aaaa","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":false,"error":"upstream sent an error instead of an answer: overloaded"}`,
+		// An attempt that started and never reported an outcome.
+		`{"attempt_id":"1-2","phase":"start","request_id":"qual-aaaa","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+		// A settled attempt that really served.
+		`{"attempt_id":"1-3","phase":"start","request_id":"qual-aaaa","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+		`{"attempt_id":"1-3","phase":"outcome","request_id":"qual-aaaa","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+	)
+	captures := loadUpstreamCaptures(t, path)
+	if len(captures) != 3 {
+		t.Fatalf("captures = %d, want one entry per attempt (3): %+v", len(captures), captures)
+	}
+	for _, capture := range captures {
+		if capture.AttemptID == "1-2" {
+			if !capture.InFlight {
+				t.Fatalf("a start-only attempt was not marked in flight: %+v", capture)
+			}
+			if capture.servedGeneration() {
+				t.Fatalf("an in-flight attempt counted as a served generation: %+v", capture)
+			}
+			continue
+		}
+		if capture.InFlight {
+			t.Fatalf("a settled attempt was marked in flight: %+v", capture)
+		}
+	}
+	if captures[0].servedGeneration() {
+		t.Fatalf("a 200 that carried an upstream error counted as a generation: %+v", captures[0])
+	}
+	if !captures[2].servedGeneration() {
+		t.Fatalf("a settled 200 did not count as a generation: %+v", captures[2])
+	}
+}
+
+// TestWireGateInFlightAttemptIsNotAServedGeneration proves a served case cannot
+// satisfy its requirement with an attempt that has no outcome: the answer it
+// produced is unknown, so it is evidence of egress only.
+func TestWireGateInFlightAttemptIsNotAServedGeneration(t *testing.T) {
+	attributed := true
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	record := acpWireCase{Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified",
+		RequestID: "qual-aaaa", Status: http.StatusOK}
+	entry := &turnEvidence{Dispatch: bridgeTurnLine{
+		Msg: "acp turn dispatch", RequestID: "qual-aaaa", TurnID: "turn-1",
+		RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+		CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+	}}
+	inFlight := upstreamCapture{AttemptID: "1-1", Phase: capturePhaseStart, InFlight: true,
+		RequestID: "qual-aaaa", Provider: "opencode-go", Model: "glm-5", Path: "/messages",
+		Served: false, Attributed: &attributed}
+
+	// One in-flight attempt is NOT one generation: a 2-generation requirement must
+	// still fail when only the in-flight attempt exists alongside one settled one.
+	h.expectFailureContaining("an in-flight attempt satisfied a generation requirement", "in-flight attempts for this request", func(n *acpWireHarness) {
+		n.requireUpstreamCapture(cfg, record, entry, []upstreamCapture{
+			inFlight,
+			{AttemptID: "1-2", Phase: capturePhaseOutcome, RequestID: "qual-aaaa", Provider: "opencode-go",
+				Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+		}, 2)
+	})
+	// One settled generation satisfies a one-generation requirement even with a
+	// sibling still in flight.
+	h.requireUpstreamCapture(cfg, record, entry, []upstreamCapture{
+		inFlight,
+		{AttemptID: "1-2", Phase: capturePhaseOutcome, RequestID: "qual-aaaa", Provider: "opencode-go",
+			Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+	}, 1)
+}
+
+// TestWireGateZeroEgressRejectsAnInFlightAttempt proves a zero-egress case cannot
+// pass while an attempt is unresolved: a start line with no outcome (with or
+// without a request id) may well be this request's egress, so the claim is
+// unproven.
+func TestWireGateZeroEgressRejectsAnInFlightAttempt(t *testing.T) {
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	record := acpWireCase{Name: "messages/ineligible", Endpoint: "/v1/messages", Model: "qualified",
+		RequestID: "qual-aaaa", ExpectNoTurn: true}
+
+	for _, tc := range []struct {
+		name    string
+		attempt upstreamCapture
+		want    string
+	}{
+		{
+			// An attempt with no id cannot be excluded from any case: this is the
+			// zero-egress rule itself.
+			name: "no request id",
+			attempt: upstreamCapture{AttemptID: "1-1", Phase: capturePhaseStart,
+				InFlight: true, Provider: "opencode-go", Model: "glm-5", Path: "/messages"},
+			want: "an unattributable or unfinished attempt cannot be excluded",
+		},
+		{
+			// This request's own unfinished attempt is equally unresolved: it proves
+			// the request reached the upstream without proving what it produced.
+			name: "this request's id",
+			attempt: upstreamCapture{AttemptID: "1-2", Phase: capturePhaseStart,
+				InFlight: true, RequestID: "qual-aaaa", Provider: "opencode-go", Model: "glm-5", Path: "/messages"},
+			want: "an unattributable or unfinished attempt cannot be excluded",
+		},
+	} {
+		tc := tc
+		h.expectFailureContaining("a zero-egress case passed with an in-flight attempt ("+tc.name+")",
+			tc.want, func(n *acpWireHarness) {
+				n.requireNoDispatch(cfg, record, nil, []upstreamCapture{tc.attempt})
+			})
+	}
+
+	// The control: a capture with nothing for this run satisfies zero egress.
+	h.requireNoDispatch(cfg, record, nil, []upstreamCapture{
+		{AttemptID: "1-9", Phase: capturePhaseOutcome, RequestID: "qual-bbbb", Provider: "opencode-go",
+			Model: "glm-5", Path: "/messages", Status: 200, Served: true},
+	})
+}
+
+// TestWireGateCaptureLoaderRejectsContradictoryAttemptLines proves the loader
+// refuses a start line that claims an outcome, an unknown phase, and a second
+// outcome for one attempt: each would let one attempt carry contradictory
+// evidence.
+func TestWireGateCaptureLoaderRejectsContradictoryAttemptLines(t *testing.T) {
+	cases := []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		{
+			name: "start line claiming an outcome",
+			lines: []string{
+				`{"attempt_id":"1-1","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+			},
+			want: "claims an outcome",
+		},
+		{
+			name: "unknown phase",
+			lines: []string{
+				`{"attempt_id":"1-1","phase":"middle","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+			},
+			want: "unknown phase",
+		},
+		{
+			name: "second outcome",
+			lines: []string{
+				`{"attempt_id":"1-1","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+				`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+				`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":500,"served":false}`,
+			},
+			want: "second outcome",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTempCapture(t, tc.lines...)
+			if reason := captureLoadFailure(t, path); !strings.Contains(reason, tc.want) {
+				t.Fatalf("loader accepted %q (reason %q, want %q)", tc.name, reason, tc.want)
+			}
+		})
+	}
+}

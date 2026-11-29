@@ -10,6 +10,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -89,6 +90,45 @@ func readCapture(t *testing.T, path string) []captureLine {
 	return out
 }
 
+// resolvedAttempts joins an attempt's start and outcome lines by attempt_id, the
+// way the gate does: ONE entry per upstream attempt. An attempt with only a start
+// line stays at phase "start" — its outcome is UNKNOWN (in flight, or killed), and
+// the gate must never read it as a generation.
+func resolvedAttempts(lines []captureLine) []captureLine {
+	order := make([]string, 0, len(lines))
+	byID := make(map[string]*captureLine, len(lines))
+	for _, line := range lines {
+		id := line.AttemptID
+		if id == "" {
+			// A producer without attempt ids wrote whole lines.
+			copied := line
+			id = fmt.Sprintf("#%d", len(order))
+			byID[id] = &copied
+			order = append(order, id)
+			continue
+		}
+		entry, ok := byID[id]
+		if !ok {
+			copied := line
+			byID[id] = &copied
+			order = append(order, id)
+			continue
+		}
+		if line.Phase == phaseOutcome {
+			entry.Phase = line.Phase
+			entry.Status = line.Status
+			entry.Served = line.Served
+			entry.Error = line.Error
+			entry.At = line.At
+		}
+	}
+	out := make([]captureLine, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out
+}
+
 // post sends one upstream-shaped request through the proxy.
 func post(t *testing.T, proxyURL, path, body string, header http.Header) {
 	t.Helper()
@@ -119,7 +159,7 @@ func TestCaptureRecordsOneLinePerGeneration(t *testing.T) {
 	body := `{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`
 	post(t, proxyURL, "/v1/messages", body, nil)
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 1 {
 		t.Fatalf("capture lines = %d, want 1 (%+v)", len(lines), lines)
 	}
@@ -150,7 +190,7 @@ func TestCaptureSupportsMultipleGenerationsPerTurn(t *testing.T) {
 	post(t, proxyURL, "/v1/messages", first, nil)
 	post(t, proxyURL, "/chat/completions", second, nil)
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 2 {
 		t.Fatalf("capture lines = %d, want 2 (one per upstream generation): %+v", len(lines), lines)
 	}
@@ -177,7 +217,7 @@ func TestCaptureRecordsUnattributableAttempts(t *testing.T) {
 	post(t, proxyURL, "/v1/models", `{"model":"glm-5"}`, nil)
 	post(t, proxyURL, "/v1/messages", `not json qual-cccccccccccccccc`, nil)
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 3 {
 		t.Fatalf("capture lines = %d, want 3 unattributed attempts (the model listing is not a generation): %+v",
 			len(lines), lines)
@@ -214,7 +254,7 @@ func TestCaptureUsesCorrelationHeaderWhenConfigured(t *testing.T) {
 	header.Set("X-Provider-Bridge-Request-Id", "qual-dddddddddddddddd")
 	post(t, proxyURL, "/v1/chat/completions", `{"model":"glm-5","messages":[{"role":"user","content":"hello"}]}`, header)
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 1 || lines[0].RequestID != "qual-dddddddddddddddd" {
 		t.Fatalf("capture = %+v, want the request id from the correlation header", lines)
 	}
@@ -250,7 +290,7 @@ func TestCaptureForwardErrorIsRecordedAsAFailedAttempt(t *testing.T) {
 	if response.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502 when the upstream is unreachable", response.StatusCode)
 	}
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 1 {
 		t.Fatalf("capture = %+v, want one recorded ATTEMPT for the failed forward", lines)
 	}
@@ -370,7 +410,7 @@ func TestCaptureRecordsRejectedAttempts(t *testing.T) {
 		t.Fatalf("proxy status = %d, want the upstream 429", response.StatusCode)
 	}
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 1 {
 		t.Fatalf("capture lines = %d, want the rejected attempt recorded: %+v", len(lines), lines)
 	}
@@ -410,7 +450,7 @@ func TestCaptureKeepsEveryReasonOnAFailedUnattributedAttempt(t *testing.T) {
 		t.Fatalf("proxy status = %d, want the upstream 429", response.StatusCode)
 	}
 
-	lines := readCapture(t, capturePath)
+	lines := resolvedAttempts(readCapture(t, capturePath))
 	if len(lines) != 1 {
 		t.Fatalf("capture lines = %d, want the unattributed attempt recorded: %+v", len(lines), lines)
 	}
@@ -478,5 +518,237 @@ func TestServedStatus(t *testing.T) {
 		if got := servedStatus(status); got != want {
 			t.Fatalf("servedStatus(%d) = %v, want %v", status, got, want)
 		}
+	}
+}
+
+// ============================================================================
+// Two-line attempts: start BEFORE the forward, one outcome, 200 SSE errors
+// ============================================================================
+
+// TestCaptureWritesTheStartLineBeforeForwarding proves the attempt is recorded
+// BEFORE the request reaches the upstream: while the request is in flight the
+// capture already holds its start line and no outcome — the state a gate must be
+// able to see, because an attempt whose result is unknown cannot be excluded from
+// a zero-egress claim.
+func TestCaptureWritesTheStartLineBeforeForwarding(t *testing.T) {
+	var capturePath string
+	release := make(chan struct{})
+	var inFlight []captureLine
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight = resolvedAttempts(readCapture(t, capturePath))
+		mu.Unlock()
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	t.Cleanup(upstream.Close)
+	proxyURL, path := startCaptureProxy(t, upstream.URL)
+	capturePath = path
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+			strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+		if err != nil {
+			return
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		observed := append([]captureLine(nil), inFlight...)
+		mu.Unlock()
+		if len(observed) > 0 {
+			// The upstream saw the request, so the start line must already exist.
+			attempt := observed[0]
+			if attempt.Phase != phaseStart || attempt.AttemptID == "" {
+				t.Fatalf("in-flight attempt = %+v, want a start line with an attempt id", attempt)
+			}
+			if attempt.RequestID != "qual-0123456789abcdef" || attempt.Model != "glm-5" {
+				t.Fatalf("in-flight attempt lost its attribution: %+v", attempt)
+			}
+			if attempt.Status != 0 || attempt.Served {
+				t.Fatalf("in-flight attempt claimed an outcome it does not have: %+v", attempt)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the capture held no start line while the request was in flight")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	close(release)
+	<-done
+	// The outcome follows, with the SAME attempt id, exactly once.
+	attempts := resolvedAttempts(readCapture(t, capturePath))
+	if len(attempts) != 1 {
+		t.Fatalf("attempts = %d, want exactly 1 (%+v)", len(attempts), attempts)
+	}
+	if attempts[0].Phase != phaseOutcome || attempts[0].Status != http.StatusOK || !attempts[0].Served {
+		t.Fatalf("attempt = %+v, want one served outcome", attempts[0])
+	}
+}
+
+// TestCaptureRecordsAnInFlightAttemptWhenTheUpstreamNeverAnswers proves an
+// attempt whose upstream never answers stays visible as a START-ONLY line: the
+// gate sees an unresolved attempt instead of silence.
+func TestCaptureRecordsAnInFlightAttemptWhenTheUpstreamNeverAnswers(t *testing.T) {
+	block := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-block
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+	// Registered AFTER the proxy: cleanups run LIFO, so the parked handler is
+	// released before the servers are closed (a closed server waits for its
+	// active handlers).
+	t.Cleanup(func() { close(block) })
+
+	request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+		strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	request = request.WithContext(context.Background())
+	go func() {
+		response, err := http.DefaultClient.Do(request)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+		}
+	}()
+
+	// Wait until the start line is on disk, then read the capture as a gate would.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		attempts := resolvedAttempts(readCapture(t, capturePath))
+		if len(attempts) == 1 {
+			if attempts[0].Phase != phaseStart {
+				t.Fatalf("attempt = %+v, want a start line while the upstream is silent", attempts[0])
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an unanswered attempt was never recorded")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestCaptureRecordsA200SSEErrorAsNotServed proves a 200 stream that carries an
+// upstream ERROR is not a generation: the bytes are forwarded unchanged, but the
+// outcome says served=false with the upstream's reason.
+func TestCaptureRecordsA200SSEErrorAsNotServed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{name: "openai error envelope", payload: `{"error":{"message":"overloaded","type":"server_error"}}`, want: "overloaded"},
+		{name: "anthropic error event", payload: `{"type":"error","error":{"type":"overloaded_error","message":"try later"}}`, want: "try later"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+				fmt.Fprint(w, "data: "+tc.payload+"\n\n")
+			}))
+			t.Cleanup(upstream.Close)
+			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+			request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+				strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatalf("proxy request: %v", err)
+			}
+			body, _ := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			// The proxy is transparent: the agent still receives the upstream bytes.
+			if !strings.Contains(string(body), tc.payload) {
+				t.Fatalf("the proxy altered the forwarded body: %s", body)
+			}
+
+			attempts := resolvedAttempts(readCapture(t, capturePath))
+			if len(attempts) != 1 {
+				t.Fatalf("attempts = %+v, want exactly 1", attempts)
+			}
+			attempt := attempts[0]
+			if attempt.Phase != phaseOutcome {
+				t.Fatalf("attempt = %+v, want an outcome", attempt)
+			}
+			if attempt.Served {
+				t.Fatalf("a 200 that carried an upstream error was recorded as a served generation: %+v", attempt)
+			}
+			if attempt.Status != http.StatusOK {
+				t.Fatalf("status = %d, want the upstream's 200", attempt.Status)
+			}
+			if !strings.Contains(attempt.Error, tc.want) {
+				t.Fatalf("error = %q, want the upstream's reason %q", attempt.Error, tc.want)
+			}
+		})
+	}
+}
+
+// TestCaptureRecordsA200StreamAsServed proves the positive half: a 200 SSE body
+// with content and no error envelope is a served generation.
+func TestCaptureRecordsA200StreamAsServed(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+	request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+
+	attempts := resolvedAttempts(readCapture(t, capturePath))
+	if len(attempts) != 1 || !attempts[0].Served || attempts[0].Error != "" {
+		t.Fatalf("attempts = %+v, want one served generation", attempts)
+	}
+}
+
+// TestCaptureSSESnifferIsBounded proves the error scan cannot buffer the stream:
+// a multi-megabyte body of ordinary deltas is scanned with bounded memory and left
+// served.
+func TestCaptureSSESnifferIsBounded(t *testing.T) {
+	var sniffer sseErrorSniffer
+	chunk := []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", 512) + "\"}}]}\n\n")
+	for i := 0; i < 4096; i++ {
+		if message, found := sniffer.feed(chunk); found {
+			t.Fatalf("a clean delta was read as an error: %q", message)
+		}
+	}
+	if len(sniffer.line) > maxSniffedLine {
+		t.Fatalf("the sniffer retained %d bytes, want at most %d", len(sniffer.line), maxSniffedLine)
 	}
 }

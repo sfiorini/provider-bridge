@@ -490,7 +490,9 @@ runnable producer ships with the gate:
 `internal/e2e/acpqualification/upstreamcapture` (see
 [docs/ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md#runnable-upstream-capture-producer)).
 Run it as the egress hop in front of the provider endpoint, or implement the same
-one-line-per-generation contract in your proxy.
+contract in your proxy: one `phase:"start"` line written BEFORE the request is
+forwarded and exactly one `phase:"outcome"` line afterwards, sharing a unique
+`attempt_id` (see the producer's package documentation for the field list).
 
 Do not attach the runner to the default Compose network and do not use
 `network_mode: host`; either turns the container boundary into the only

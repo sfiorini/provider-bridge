@@ -1771,6 +1771,16 @@ func joinTurnEvidence(t gateT, lines []bridgeTurnLine) map[string]*turnEvidence 
 // failed. A line without a status comes from an older producer that recorded only
 // served generations and is treated as served.
 type upstreamCapture struct {
+	// AttemptID ties a producer's START line to its OUTCOME line.
+	AttemptID string `json:"attempt_id"`
+	// Phase is "start" or "outcome" for a two-line producer; empty for a producer
+	// that recorded only finished attempts.
+	Phase string `json:"phase"`
+	// InFlight marks an attempt whose producer wrote its start line but no
+	// outcome: the attempt may still be running (or died), so its result is
+	// UNKNOWN. It is never a generation, and it can never be excluded from a case
+	// that claims zero egress.
+	InFlight  bool   `json:"-"`
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id"`
 	Provider  string `json:"provider"`
@@ -1804,24 +1814,55 @@ func (c upstreamCapture) attemptForRequest(requestID string) bool {
 	return requestID != "" && c.RequestID == requestID
 }
 
-// unresolvedAttempt reports an attempt with NO request id at all. It proves egress
-// happened, but it cannot be excluded from ANY case: a lost marker leaves nothing
-// to tell which request it belongs to. A case that claims zero egress must
-// therefore treat such a line as unresolved rather than absent.
+// unresolvedAttempt reports an attempt whose evidence is not settled: either it
+// carries no request id at all (a lost marker leaves nothing to tell which request
+// it belongs to), or its producer recorded a start with no outcome (still in
+// flight, or killed). It proves egress happened and cannot be excluded from ANY
+// case, so a zero-egress claim must treat it as unresolved rather than absent.
 func (c upstreamCapture) unresolvedAttempt() bool {
-	return c.RequestID == ""
+	return c.RequestID == "" || c.InFlight
 }
 
-// served reports whether this attempt produced an answer. A producer that predates
-// the status field recorded only served generations.
+// servedGeneration reports whether this attempt produced a real answer, which is
+// stricter than "the upstream answered 2xx":
+//
+//   - an IN-FLIGHT attempt has no outcome, so it proves nothing;
+//   - a non-2xx status is a rejection;
+//   - a 2xx that carries an error (the producer saw an upstream SSE error
+//     envelope instead of an answer) produced no generation;
+//   - a producer that predates the status field recorded only served generations.
 func (c upstreamCapture) servedGeneration() bool {
-	if c.Status == 0 {
-		return true
+	if c.InFlight {
+		return false
 	}
-	return c.Served || (c.Status >= 200 && c.Status < 300)
+	if c.Status == 0 {
+		return c.Error == ""
+	}
+	if c.Status < 200 || c.Status >= 300 {
+		return false
+	}
+	if c.Error != "" {
+		return false
+	}
+	return true
 }
 
-// loadUpstreamCaptures reads the independent capture file.
+// capturePhaseStart/capturePhaseOutcome are the two phases of a two-line producer
+// (see the upstreamcapture command).
+const (
+	capturePhaseStart   = "start"
+	capturePhaseOutcome = "outcome"
+)
+
+// loadUpstreamCaptures reads the independent capture file and JOINS an attempt's
+// start line to its outcome line by attempt_id, so every returned entry is ONE
+// upstream attempt:
+//
+//   - start + outcome  → a settled attempt (its outcome is the evidence);
+//   - start only       → InFlight: the result is unknown, never a generation;
+//   - outcome only     → settled (a producer may write one line);
+//   - no attempt id    → a whole line from a producer that predates the two-line
+//     format.
 func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 	t.Helper()
 	file, err := os.Open(path)
@@ -1829,7 +1870,8 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		t.Fatalf("open upstream capture %s: %v", path, err)
 	}
 	defer file.Close()
-	var out []upstreamCapture
+	var raw []upstreamCapture
+	var rawLines [][]byte
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -1840,6 +1882,16 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		var entry upstreamCapture
 		if err := json.Unmarshal(line, &entry); err != nil {
 			t.Fatalf("decode upstream capture line %q: %v", line, err)
+		}
+		switch entry.Phase {
+		case "":
+		case capturePhaseStart:
+			if entry.Status != 0 || entry.Served {
+				t.Fatalf("upstream capture start line %q claims an outcome: a start line proves only that the attempt began", line)
+			}
+		case capturePhaseOutcome:
+		default:
+			t.Fatalf("upstream capture line %q names an unknown phase %q", line, entry.Phase)
 		}
 		if entry.Provider == "" {
 			t.Fatalf("upstream capture line %q has no provider: it cannot evidence egress", line)
@@ -1865,10 +1917,50 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		if entry.attributedAttempt() && (entry.RequestID == "" || entry.Model == "") {
 			t.Fatalf("upstream capture line %q claims attribution without a request_id/model", line)
 		}
-		out = append(out, entry)
+		raw = append(raw, entry)
+		rawLines = append(rawLines, append([]byte(nil), line...))
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("scan upstream capture %s: %v", path, err)
+	}
+	return joinCaptureAttempts(t, raw, rawLines)
+}
+
+// joinCaptureAttempts folds the captured lines into one entry per attempt.
+func joinCaptureAttempts(t gateT, raw []upstreamCapture, rawLines [][]byte) []upstreamCapture {
+	out := make([]upstreamCapture, 0, len(raw))
+	index := make(map[string]int, len(raw))
+	for i, entry := range raw {
+		if entry.AttemptID == "" {
+			out = append(out, entry)
+			continue
+		}
+		pos, seen := index[entry.AttemptID]
+		if !seen {
+			index[entry.AttemptID] = len(out)
+			out = append(out, entry)
+			continue
+		}
+		// One attempt, two lines. The OUTCOME settles it; a second outcome for the
+		// same attempt is a producer bug that would let one attempt carry two
+		// contradictory results.
+		if entry.Phase != capturePhaseOutcome {
+			t.Fatalf("upstream capture line %q is a second start for attempt %q: one attempt has one start",
+				rawLines[i], entry.AttemptID)
+		}
+		if out[pos].Phase == capturePhaseOutcome {
+			t.Fatalf("upstream capture line %q is a second outcome for attempt %q: one attempt has one outcome",
+				rawLines[i], entry.AttemptID)
+		}
+		out[pos].Phase = entry.Phase
+		out[pos].Status = entry.Status
+		out[pos].Served = entry.Served
+		if entry.Error != "" {
+			out[pos].Error = entry.Error
+		}
+	}
+	for i := range out {
+		out[i].InFlight = out[i].AttemptID != "" && out[i].Phase != capturePhaseOutcome
 	}
 	return out
 }
@@ -1997,7 +2089,7 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 	if minGenerations < 1 {
 		minGenerations = 1
 	}
-	var mine, served, rejected, unresolved []upstreamCapture
+	var mine, served, rejected, unresolved, inFlight []upstreamCapture
 	for _, capture := range captures {
 		// A matching request id is this request's egress even when the producer
 		// could not parse the model. Such a line can never evidence a SUCCESSFUL
@@ -2009,6 +2101,11 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 		}
 		mine = append(mine, capture)
 		switch {
+		case capture.InFlight:
+			// The attempt exists but has no outcome: it can never count as a
+			// generation, and it is reported so "not enough served" is not
+			// mistaken for "the upstream was never asked".
+			inFlight = append(inFlight, capture)
 		case !capture.attributedAttempt():
 			unresolved = append(unresolved, capture)
 		case capture.servedGeneration():
@@ -2039,10 +2136,13 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 		// request, but it explains why the evidence is missing: the marker never
 		// survived to the upstream body. Reporting both keeps "the agent never
 		// tried" distinct from "the agent tried and we could not tell for whom".
+		// An IN-FLIGHT attempt is reported separately: its result is unknown, so it
+		// is neither evidence nor absence.
 		h.t.Fatalf("%s (model=%q) has %d served independent upstream generation(s), want at least %d "+
-			"(attempts: %s; unattributable attempts in this capture: %d): the provider/model that generated "+
-			"the answer must be evidenced from the upstream side",
-			record.Name, record.Model, len(served), minGenerations, upstreamAttemptDetail(mine), unattributedAttempts(captures))
+			"(attempts: %s; in-flight attempts for this request: %d; unattributable attempts in this capture: %d): "+
+			"the provider/model that generated the answer must be evidenced from the upstream side",
+			record.Name, record.Model, len(served), minGenerations, upstreamAttemptDetail(mine),
+			len(inFlight), unattributedAttempts(captures))
 	}
 	wantProvider, wantModel, ok := qualifiedUpstreamPair(cfg.ModelOption)
 	if !ok {
@@ -2077,20 +2177,24 @@ func (h *acpWireHarness) requireNoDispatch(cfg wiresEnv, record acpWireCase, tur
 			record.Name, len(turns), turnAttributionHint(record, turns))
 	}
 	// Zero egress needs BOTH halves. requireUpstreamCapture proves that no attempt
-	// carries THIS request's id, but an attempt with no id at all cannot be
-	// excluded from this case: its correlation marker may have been lost, so it
-	// could be this request's egress. Counting it is the only honest verdict.
+	// carries THIS request's id, but an attempt that cannot be excluded from this
+	// case refutes the claim: either it carries no id at all (a lost marker leaves
+	// nothing to tell which request it belongs to) or it is IN FLIGHT (its outcome
+	// is unknown, so it may well be this request's egress). Counting both is the
+	// only honest verdict.
 	unresolved := unresolvedAttempts(captures)
 	if len(unresolved) != 0 {
 		h.t.Fatalf("%s was expected to leave ZERO upstream attempts, but the capture holds %d attempt(s) that "+
-			"cannot be attributed to any request (%s): an unattributable attempt cannot be excluded from this case",
+			"cannot be excluded from this case (%s): an unattributable or unfinished attempt cannot be excluded "+
+			"from a zero-egress claim",
 			record.Name, len(unresolved), upstreamAttemptDetail(unresolved))
 	}
 	h.requireUpstreamCapture(cfg, record, nil, captures, 0)
 }
 
-// unresolvedAttempts returns the recorded attempts with no request id. They prove
-// egress happened and cannot be assigned to any single case.
+// unresolvedAttempts returns the attempts whose evidence is not settled: those
+// with no request id and those still in flight. They prove egress happened and
+// cannot be assigned to — or excluded from — any single case.
 func unresolvedAttempts(captures []upstreamCapture) []upstreamCapture {
 	var unresolved []upstreamCapture
 	for _, capture := range captures {
@@ -2148,7 +2252,10 @@ func upstreamAttemptDetail(attempts []upstreamCapture) string {
 	parts := make([]string, 0, len(attempts))
 	for _, attempt := range attempts {
 		state := "served"
-		if !attempt.servedGeneration() {
+		switch {
+		case attempt.InFlight:
+			state = "IN FLIGHT (no outcome recorded)"
+		case !attempt.servedGeneration():
 			state = "NOT served"
 			if attempt.Status != 0 {
 				state += fmt.Sprintf(" (HTTP %d)", attempt.Status)
@@ -2930,6 +3037,31 @@ func (h *acpWireHarness) expectFailure(name string, assert func(*acpWireHarness)
 		h.t.Fatalf("the assertion accepted %s; it must fail", name)
 	}
 	h.t.Logf("self-test: %s correctly fails with: %s", name, recorder.message)
+}
+
+// expectFailureContaining is expectFailure that also checks WHY the assertion
+// failed: a test proving a rule is enforced must see the RULE's own message, not
+// an incidental failure from a neighbouring check.
+func (h *acpWireHarness) expectFailureContaining(name, want string, assert func(*acpWireHarness)) {
+	h.t.Helper()
+	recorder := &failureRecorder{}
+	nested := &acpWireHarness{t: recorder, cfg: h.cfg, client: h.client}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if _, ok := recovered.(fatalfSentinel); !ok {
+					panic(recovered)
+				}
+			}
+		}()
+		assert(nested)
+	}()
+	if !recorder.failed {
+		h.t.Fatalf("the assertion accepted %s; it must fail", name)
+	}
+	if !strings.Contains(recorder.message, want) {
+		h.t.Fatalf("%s failed for the wrong reason: %s (want %q)", name, recorder.message, want)
+	}
 }
 
 // failureRecorder records the first Fatalf of a self-test assertion.

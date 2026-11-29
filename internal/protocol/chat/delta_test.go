@@ -207,6 +207,9 @@ func TestReadStreamToleratesArrayDelta(t *testing.T) {
 
 	var got []ChatStreamChunk
 	for chunk := range ch {
+		if chunk.IsEndMarker() {
+			continue
+		}
 		got = append(got, chunk)
 	}
 	if len(got) != 2 {

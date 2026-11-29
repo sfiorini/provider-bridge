@@ -10,11 +10,26 @@
 //	  → forwards to -upstream and appends one JSONL line to -out:
 //	    {"request_id","turn_id","provider","model","path","status","served","at"}
 //
+// An attempt is written in TWO lines that share one unique `attempt_id`:
+//
+//	{"attempt_id":"123-1","phase":"start", ...identity...}
+//	{"attempt_id":"123-1","phase":"outcome","status":200,"served":true}
+//
+// The START line is written BEFORE the request is forwarded, so an attempt that
+// is still in flight — or one whose process died before answering — is visible in
+// the evidence. A single line written after the upstream answered could not
+// express "an attempt exists whose outcome is unknown", which is exactly the state
+// in which a zero-egress claim is unprovable. The OUTCOME line is written exactly
+// once, from the answer (or the failure).
+//
 // A line is written for every attempt, including one the upstream REJECTED
 // (HTTP 4xx/5xx) or that never reached it (forward error, recorded with the
-// proxy's own 502). `served` is true only for a 2xx answer, so the gate can tell
-// a generation that produced an answer from an egress attempt that failed
-// instead of the failure silently vanishing from the evidence.
+// proxy's own 502). `served` is true only for a 2xx answer that produced a
+// generation: a 2xx body that carries an upstream ERROR (the SSE error envelope a
+// provider sends inside a 200 stream) is recorded as served=false with the reason,
+// because it produced no answer. The gate can therefore tell a real generation
+// from an egress attempt that failed instead of the failure silently vanishing
+// from the evidence.
 //
 // Correlation is end to end and independent of the bridge: the gate embeds a
 // unique marker (`qual-<16 hex>`) in the prompt of each request it sends, the
@@ -91,6 +106,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,6 +139,13 @@ var generationPaths = []string{
 // "nothing ever reached the upstream" indistinguishable — the exact confusion the
 // independent capture exists to prevent.
 type captureLine struct {
+	// AttemptID identifies ONE generation attempt across its start and outcome
+	// lines. A start line with no outcome is an attempt whose result is unknown
+	// (still in flight, or killed): the gate must never read it as a generation.
+	AttemptID string `json:"attempt_id"`
+	// Phase is "start" or "outcome". An empty phase marks a line from a producer
+	// that predates the two-line format (it recorded only finished attempts).
+	Phase     string `json:"phase,omitempty"`
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id,omitempty"`
 	Provider  string `json:"provider"`
@@ -220,11 +243,91 @@ func requestModel(body []byte) string {
 	return strings.TrimSpace(probe.Model)
 }
 
-// pendingLineKey carries the capture line a request WOULD record. The line is
-// appended only after the upstream answered successfully, so a request that never
-// reached an upstream (dial failure, upstream 5xx/4xx) is never recorded as a
-// generation.
-type pendingLineKey struct{}
+const (
+	// phaseStart is written BEFORE the request is forwarded.
+	phaseStart = "start"
+	// phaseOutcome is written exactly once, when the attempt's answer is known.
+	phaseOutcome = "outcome"
+)
+
+// attemptIDCounter makes every attempt id unique within this process; the pid
+// prefix keeps it unique across restarts and concurrent producers.
+var attemptIDCounter atomic.Uint64
+
+// newAttemptID returns the id that ties an attempt's start and outcome lines
+// together.
+func newAttemptID() string {
+	return fmt.Sprintf("%d-%d", os.Getpid(), attemptIDCounter.Add(1))
+}
+
+// attemptRecordKey carries the mutable record of ONE generation attempt through
+// the proxy: the handler starts it before forwarding, and ModifyResponse (or the
+// error handler) settles it from the answer.
+type attemptRecordKey struct{}
+
+// attemptRecord is one generation attempt's capture state. It writes the START
+// line before the forward and exactly ONE outcome line afterwards, so an attempt
+// that never produces an answer (crash, in-flight, cancelled) stays visible as an
+// unresolved attempt instead of disappearing.
+type attemptRecord struct {
+	writer *captureWriter
+	line   captureLine
+	once   sync.Once
+}
+
+// start writes the start line. It runs BEFORE the request is forwarded.
+func (a *attemptRecord) start() {
+	if a == nil {
+		return
+	}
+	line := a.line
+	line.Phase = phaseStart
+	line.Status = 0
+	line.Served = false
+	if err := a.writer.append(line); err != nil {
+		log.Printf("upstream capture: write start line: %v", err)
+	}
+}
+
+// settle writes the outcome line exactly once. A later attempt to settle (a
+// second callback, a close after EOF) is ignored, so one attempt can never produce
+// two contradictory outcomes.
+func (a *attemptRecord) settle(status int, served bool, reason string) {
+	if a == nil {
+		return
+	}
+	a.once.Do(func() {
+		line := a.line
+		line.Phase = phaseOutcome
+		line.Status = status
+		line.Served = served
+		line.Error = joinReason(line.Error, reason)
+		if err := a.writer.append(line); err != nil {
+			log.Printf("upstream capture: write outcome line: %v", err)
+		}
+	})
+}
+
+// attemptFromContext returns the attempt record attached to a request, if any.
+func attemptFromContext(ctx context.Context) *attemptRecord {
+	if ctx == nil {
+		return nil
+	}
+	record, _ := ctx.Value(attemptRecordKey{}).(*attemptRecord)
+	return record
+}
+
+// withAttempt attaches the attempt record to a request context.
+func withAttempt(ctx context.Context, record *attemptRecord) context.Context {
+	return context.WithValue(ctx, attemptRecordKey{}, record)
+}
+
+// isEventStream reports whether a response is an SSE stream, which is the only
+// 2xx body whose content can still prove that no generation happened (the
+// upstream error envelope).
+func isEventStream(response *http.Response) bool {
+	return strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream")
+}
 
 // proxyHandler builds the capture proxy handler.
 func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regexp.Regexp, writer *captureWriter) http.Handler {
@@ -238,26 +341,31 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 		// Record the attempt even though nothing was served: a dial/TLS failure is
 		// evidence of egress that produced no answer, and it must not look like the
 		// agent never tried.
-		recordAttempt(writer, r, http.StatusBadGateway, false, err.Error())
+		attemptFromContext(r.Context()).settle(http.StatusBadGateway, false, err.Error())
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}
-	// Record EVERY attributable attempt the upstream answered, served or not.
+	// Record EVERY attempt the upstream answered, served or not.
 	proxy.ModifyResponse = func(response *http.Response) error {
 		if response == nil || response.Request == nil {
 			return nil
 		}
-		line, ok := response.Request.Context().Value(pendingLineKey{}).(captureLine)
-		if !ok {
+		attempt := attemptFromContext(response.Request.Context())
+		if attempt == nil {
 			return nil
 		}
-		line.Status = response.StatusCode
-		line.Served = servedStatus(response.StatusCode)
-		if !line.Served {
-			line.Error = joinReason(line.Error, strings.TrimSpace(response.Status))
+		status := response.StatusCode
+		if !servedStatus(status) {
+			attempt.settle(status, false, strings.TrimSpace(response.Status))
+			return nil
 		}
-		if err := writer.append(line); err != nil {
-			log.Printf("upstream capture: write capture line: %v", err)
+		if isEventStream(response) {
+			// A 200 SSE body is only a generation if it did not carry an upstream
+			// error: the answer is known when the body ENDS (or when an error
+			// envelope shows up in it).
+			response.Body = &sseOutcomeBody{body: response.Body, attempt: attempt, status: status}
+			return nil
 		}
+		attempt.settle(status, true, "")
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +397,7 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			// attempt the proxy could not attribute is still proof that the
 			// agent reached the upstream, so a zero-attempt file stays meaningful.
 			line := captureLine{
+				AttemptID:  newAttemptID(),
 				RequestID:  requestID,
 				Provider:   provider,
 				Model:      model,
@@ -302,33 +411,15 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			case model == "":
 				line.Error = "request body carries no parseable model field"
 			}
-			r = r.WithContext(withPendingLine(r.Context(), line))
+			attempt := &attemptRecord{writer: writer, line: line}
+			// The START line goes out BEFORE the request is forwarded: an attempt
+			// that is still in flight (or whose process dies) must be visible as
+			// an unresolved attempt, never as silence.
+			attempt.start()
+			r = r.WithContext(withAttempt(r.Context(), attempt))
 		}
 		proxy.ServeHTTP(w, r)
 	})
-}
-
-// withPendingLine attaches the line to record once the upstream answers.
-func withPendingLine(ctx context.Context, line captureLine) context.Context {
-	return context.WithValue(ctx, pendingLineKey{}, line)
-}
-
-// recordAttempt writes the pending line of one attempt as a NON-served result.
-// Used when the forward failed before any response existed.
-func recordAttempt(writer *captureWriter, r *http.Request, status int, served bool, reason string) {
-	if r == nil {
-		return
-	}
-	line, ok := r.Context().Value(pendingLineKey{}).(captureLine)
-	if !ok {
-		return
-	}
-	line.Status = status
-	line.Served = served
-	line.Error = joinReason(line.Error, strings.TrimSpace(reason))
-	if err := writer.append(line); err != nil {
-		log.Printf("upstream capture: write capture line: %v", err)
-	}
 }
 
 // recordUnattributed writes one generation-path attempt that could not even be
@@ -339,11 +430,13 @@ func recordUnattributed(writer *captureWriter, r *http.Request, provider string,
 		return
 	}
 	line := captureLine{
-		Provider: provider,
-		Path:     r.URL.Path,
-		Status:   status,
-		Error:    strings.TrimSpace(reason),
-		At:       writer.now().UTC().Format(time.RFC3339Nano),
+		AttemptID: newAttemptID(),
+		Phase:     phaseOutcome,
+		Provider:  provider,
+		Path:      r.URL.Path,
+		Status:    status,
+		Error:     strings.TrimSpace(reason),
+		At:        writer.now().UTC().Format(time.RFC3339Nano),
 	}
 	if err := writer.append(line); err != nil {
 		log.Printf("upstream capture: write capture line: %v", err)
@@ -361,6 +454,113 @@ func joinReason(existing, added string) string {
 	default:
 		return existing + "; " + added
 	}
+}
+
+// sseOutcomeBody forwards an upstream SSE body unchanged while deciding whether
+// the 200 was a real generation. A provider can answer 200 and then send an ERROR
+// envelope inside the stream (an overload, a rejected generation): the bytes exist,
+// but no answer was produced, so such an attempt must not be counted as served.
+type sseOutcomeBody struct {
+	body    io.ReadCloser
+	attempt *attemptRecord
+	status  int
+	sniffer sseErrorSniffer
+	settled bool
+}
+
+// Read implements io.Reader.
+func (b *sseOutcomeBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 && !b.settled {
+		if message, found := b.sniffer.feed(p[:n]); found {
+			b.settled = true
+			b.attempt.settle(b.status, false, "upstream sent an error instead of an answer: "+message)
+		}
+	}
+	if err != nil && !b.settled {
+		b.settled = true
+		if errors.Is(err, io.EOF) {
+			// The body ended normally: the upstream produced its answer.
+			b.attempt.settle(b.status, true, "")
+		} else {
+			b.attempt.settle(b.status, false, "upstream response body read failed: "+err.Error())
+		}
+	}
+	return n, err
+}
+
+// Close implements io.Closer. A body that is closed BEFORE it ended was
+// abandoned (the client went away, the proxy stopped copying), so the generation
+// is not known to have completed.
+func (b *sseOutcomeBody) Close() error {
+	if !b.settled {
+		b.settled = true
+		b.attempt.settle(b.status, false, "upstream stream was closed before it ended")
+	}
+	return b.body.Close()
+}
+
+// maxSniffedLine bounds the memory the error scan needs: only a single SSE LINE is
+// ever held, never the stream.
+const maxSniffedLine = 64 << 10
+
+// sseErrorSniffer looks for an upstream ERROR inside a 200 SSE body by scanning
+// its `data:` payloads line by line.
+type sseErrorSniffer struct {
+	line []byte
+}
+
+// feed consumes bytes and reports the first upstream error it sees.
+func (s *sseErrorSniffer) feed(p []byte) (string, bool) {
+	s.line = append(s.line, p...)
+	for {
+		idx := bytes.IndexByte(s.line, '\n')
+		if idx < 0 {
+			if len(s.line) > maxSniffedLine {
+				// One absurdly long line: drop it rather than buffering the body.
+				s.line = s.line[:0]
+			}
+			return "", false
+		}
+		line := string(s.line[:idx])
+		s.line = s.line[idx+1:]
+		if message, found := sseLineError(line); found {
+			return message, true
+		}
+	}
+}
+
+// sseLineError reports the upstream error a single SSE line carries, if any.
+func sseLineError(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "data:") {
+		return "", false
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if payload == "" || payload == "[DONE]" {
+		return "", false
+	}
+	var probe struct {
+		Type  string `json:"type"`
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(payload), &probe); err != nil {
+		return "", false
+	}
+	if probe.Error != nil {
+		message := strings.TrimSpace(probe.Error.Message)
+		if message == "" {
+			message = "upstream reported an error inside the stream"
+		}
+		return message, true
+	}
+	if probe.Type == "error" {
+		return "upstream reported an error inside the stream", true
+	}
+	return "", false
 }
 
 // main runs the capture proxy.

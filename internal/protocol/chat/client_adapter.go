@@ -697,6 +697,10 @@ func (a *ChatClientAdapter) chatStreamLoop(
 					Usage:   usage,
 				})
 			}
+			// The first terminal ends the turn: a managed stream carries exactly
+			// ONE, and nothing (a late failure envelope included) may follow the
+			// finish chunk the consumer already received.
+			return
 
 		case format.CoreEventIncomplete:
 			if event.Model != "" {
@@ -730,6 +734,8 @@ func (a *ChatClientAdapter) chatStreamLoop(
 					Usage:   usage,
 				})
 			}
+			// An incomplete turn is still a TERMINAL: the stream ends here.
+			return
 
 		case format.CoreEventFailed:
 			errType := "server_error"
@@ -745,8 +751,12 @@ func (a *ChatClientAdapter) chatStreamLoop(
 				code = event.Error.Code
 			}
 			// A committed stream cannot be replaced by an HTTP error. Deliver the
-			// OpenAI SSE error envelope and end without a successful finish.
+			// OpenAI SSE error envelope and end: an error is TERMINAL, so a later
+			// completion event may never be rendered as a successful finish after
+			// it (a consumer that already received an error would see a turn that
+			// both failed and succeeded).
 			send(ChatStreamChunk{Error: &ChatStreamError{Message: msg, Type: errType, Code: code}})
+			return
 
 		case format.CorePing:
 			// Chat Completions has no ping event; ignore.

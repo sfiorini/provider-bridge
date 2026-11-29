@@ -155,6 +155,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cases, an integer Messages cap within the fixture ceiling and native Messages
   stop reasons.
 
+- The half-open probe lease is renewed from ADMISSION, not from the commit: a
+  `probeKeeper` starts when the attempt takes the lease and is handed to the
+  deferred settlement when a stream commits, so an attempt that spends its TTL
+  before its first byte — stalled upstream headers, a buffered (collected)
+  generation, a raw Responses body — can no longer lose its scope to a competing
+  request. Renewal stays owner+generation fenced, is capped at 10 minutes, and is
+  stopped before the lease is released on every non-deferred end (including
+  cancellation).
+- A Chat Completions upstream body now reports HOW it ended: the stream reader
+  publishes `done` (`data: [DONE]`), `eof`, or `error` (with the read failure) on
+  one non-serialized end-marker chunk instead of leaving a closed channel to mean
+  all three. The provider adapter honors it — a read error fails the turn even
+  after a `finish_reason`, `[DONE]` without one is truncated, and a 200 body
+  carrying an upstream error object is a failure — and the Chat client adapter
+  stops at the first terminal it renders, so no finish chunk can follow an error
+  envelope (or the reverse).
+- The staged Responses wire freezes its verdict at the first DELIVERED terminal:
+  a later frame (foreign terminal, malformed success, duplicate) is dropped before
+  any state is touched, so it can no longer flip the billing verdict of a
+  delivered success into "no terminal delivered" and lose the bill. A generic SSE
+  `error` event, or a `response.failed` that is not a decodable typed terminal, is
+  NORMALIZED into the bridge's typed `response.failed` (opened id and model, empty
+  `output`, error object, the stream's sequence) instead of being forwarded raw.
+- The managed raw Responses billing evidence is bounded: the writer freezes the
+  usage the delivered terminal carried instead of retaining the whole streamed
+  body, and the completion record is registered BEFORE the upstream body is
+  copied — a trailing read error used to skip the registration entirely, so a
+  turn that delivered its terminal and then broke was recorded as a generic copy
+  failure with nothing billed. Billed stream usage is also frozen at the Core
+  terminal, so a late Anthropic delta can no longer rewrite what a delivered turn
+  is billed for.
+- The independent upstream capture records each attempt in TWO lines sharing one
+  unique `attempt_id`: a `start` line written BEFORE the request is forwarded and
+  exactly one `outcome` line afterwards. An attempt with no outcome (in flight, or
+  killed) is visible instead of absent, a 200 SSE body that carried an upstream
+  error is recorded as `served:false` with the reason, and the gate never counts a
+  start-only attempt as a generation while treating it as unresolved for a
+  zero-egress claim. The gate's loader joins the two lines and rejects a start
+  line that claims an outcome, an unknown phase, and a second outcome for one
+  attempt.
+
 ### Added
 
 - `docs/ACP-AND-MODEL-ROUTING-DESIGN.md` records the ordered-routing, health and

@@ -656,6 +656,16 @@ candidateLoop:
 		if shouldCapture {
 			target = io.MultiWriter(writer, &captured)
 		}
+		if managedAttempt {
+			// Register the completion BEFORE forwarding. A read that fails partway
+			// through the upstream body returns from io.Copy directly, and a
+			// registration placed after the copy therefore never ran for exactly the
+			// turns whose evidence matters most: a stream that delivered its
+			// terminal and THEN hit a read error was recorded as a generic copy
+			// failure with nothing billed, instead of as the delivered turn it was.
+			server.deferManagedRawCompletion(managed, request.Context(), responsesRequest.Model, actualModel,
+				providerKey, proxyStart, pm, responsesRequest.Stream)
+		}
 		if _, err := io.Copy(target, upstreamResp.Body); err != nil {
 			hookErr = "copy upstream response"
 			log.Error("failed to copy upstream response", "error", err)
@@ -670,8 +680,6 @@ candidateLoop:
 		}
 
 		if managedAttempt {
-			server.deferManagedRawCompletion(managed, request.Context(), responsesRequest.Model, actualModel,
-				providerKey, proxyStart, pm, responsesRequest.Stream)
 			record.Model = fmt.Sprintf("%s (%s)", responsesRequest.Model, providerKey)
 			return
 		}
@@ -731,10 +739,14 @@ candidateLoop:
 // the staging writer that owns the consumer wire. The record is emitted when the
 // attempt closes, from the frames the terminal gate actually DELIVERED:
 //
-//   - a validated success terminal was delivered → bill the usage those delivered
-//     frames carry (parsed with the shared SSE reader, so CRLF framing is read);
+//   - a validated success terminal was delivered → bill the usage that terminal
+//     carried, frozen by the writer when it was forwarded (parsed with the shared
+//     SSE reader, so CRLF framing is read);
 //   - no delivered terminal → the turn is an ERROR completion and nothing is
 //     billed, however much usage an upstream frame the gate suppressed carried.
+//
+// The writer keeps only the frozen usage, never the streamed body: pricing a
+// managed turn no longer requires holding its whole answer in memory.
 func (server *Server) deferManagedRawCompletion(
 	stage *stagedAttemptWriter,
 	ctx context.Context,
@@ -746,16 +758,17 @@ func (server *Server) deferManagedRawCompletion(
 	if stage == nil {
 		return
 	}
-	stage.DeferCompletion(func(delivered []byte, terminalDelivered bool) {
+	stage.DeferCompletion(func(delivered stagedDeliveredUsage) {
 		var billingUsage stats.BillingUsage
 		var metricTelemetry plugin.RequestUsage
 		status, errMsg := "success", ""
-		if !terminalDelivered {
+		switch {
+		case !delivered.Delivered:
 			status = "error"
 			errMsg = "the consumer received no validated success terminal"
-		} else if u, raw, source, ok := openAIUsageFromResponse(delivered, stream); ok {
-			billingUsage = u.BillingUsage()
-			metricTelemetry = usageFromStats(config.ProtocolOpenAIResponse, source, u, raw)
+		case delivered.Present:
+			billingUsage = delivered.Usage.BillingUsage()
+			metricTelemetry = usageFromStats(config.ProtocolOpenAIResponse, delivered.Source, delivered.Usage, delivered.Raw)
 			if server.stats != nil {
 				server.stats.RecordBilling(model, actualModel, billingUsage)
 				logBillingUsageLine(model, actualModel, billingUsage, server.stats)
@@ -765,7 +778,7 @@ func (server *Server) deferManagedRawCompletion(
 			metricTelemetry = zeroUsage(config.ProtocolOpenAIResponse, "none")
 		}
 		cost := float64(0)
-		if server.stats != nil && terminalDelivered {
+		if server.stats != nil && delivered.Delivered {
 			cost = computeCostWithProviderPricing(pm, server.stats, model, actualModel, providerKey, billingUsage)
 		}
 		server.onRequestCompletedFor(ctx, model, actualModel, providerKey, start,

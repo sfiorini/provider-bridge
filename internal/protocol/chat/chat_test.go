@@ -35,6 +35,20 @@ func newTestAdapter() *chat.ChatProviderAdapter {
 	return chat.NewChatProviderAdapter(0, nil, format.CorePluginHooks{})
 }
 
+// collectChunks drains a Chat stream, dropping the reader's end marker: the marker
+// is TRANSPORT metadata (how the HTTP body ended), not an upstream chunk, so a test
+// that counts what the upstream sent must not count it.
+func collectChunks(ch <-chan chat.ChatStreamChunk) []chat.ChatStreamChunk {
+	var chunks []chat.ChatStreamChunk
+	for c := range ch {
+		if c.IsEndMarker() {
+			continue
+		}
+		chunks = append(chunks, c)
+	}
+	return chunks
+}
+
 // ============================================================================
 // Types: JSON round-trip
 // ============================================================================
@@ -676,10 +690,7 @@ func TestStreamChat_Success(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var chunks []chat.ChatStreamChunk
-	for c := range ch {
-		chunks = append(chunks, c)
-	}
+	chunks := collectChunks(ch)
 
 	if len(chunks) != 5 {
 		t.Fatalf("got %d chunks, want 5", len(chunks))
@@ -736,10 +747,7 @@ func TestStreamChat_EmptyLine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var chunks []chat.ChatStreamChunk
-	for c := range ch {
-		chunks = append(chunks, c)
-	}
+	chunks := collectChunks(ch)
 
 	if len(chunks) != 1 {
 		t.Fatalf("got %d chunks, want 1 (empty lines should be skipped)", len(chunks))
@@ -771,10 +779,7 @@ func TestStreamChat_NonDataLine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var chunks []chat.ChatStreamChunk
-	for c := range ch {
-		chunks = append(chunks, c)
-	}
+	chunks := collectChunks(ch)
 
 	if len(chunks) != 1 {
 		t.Fatalf("got %d chunks, want 1 (non-data lines skipped)", len(chunks))
@@ -829,10 +834,7 @@ func TestStreamChat_ParseError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var chunks []chat.ChatStreamChunk
-	for c := range ch {
-		chunks = append(chunks, c)
-	}
+	chunks := collectChunks(ch)
 
 	if len(chunks) != 2 {
 		t.Fatalf("got %d chunks, want 2 (parse error line should be skipped)", len(chunks))
@@ -895,10 +897,7 @@ func TestStreamChat_DeltaToolCall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var chunks []chat.ChatStreamChunk
-	for c := range ch {
-		chunks = append(chunks, c)
-	}
+	chunks := collectChunks(ch)
 
 	if len(chunks) != 2 {
 		t.Fatalf("got %d chunks, want 2", len(chunks))

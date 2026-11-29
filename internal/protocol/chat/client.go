@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -181,9 +180,34 @@ func (c *Client) newRequest(ctx context.Context, req *ChatRequest) (*http.Reques
 
 // readStream reads SSE lines from the HTTP response body and sends parsed
 // ChatStreamChunk into the channel. Closes the channel when the stream ends.
+//
+// HOW the body ended is published explicitly, on the ONE end-marker chunk this
+// function emits last (see ChatStreamChunk.End). A closed channel alone cannot
+// distinguish the three endings that matter:
+//
+//   - the upstream sent `data: [DONE]` and claims the stream is complete;
+//   - the body ended without it (a provider that never sends the marker, or a
+//     response cut off by a proxy);
+//   - the read/scan FAILED (a truncated chunked body, a reset connection, an
+//     undecodable payload).
+//
+// Treating all three as "the channel closed" made a cut-off generation look
+// like a completed turn: the consumer received a finished answer and the bridge
+// billed a generation the upstream never claimed. The marker is transport
+// metadata, so it is never serialized and never forwarded downstream.
 func (c *Client) readStream(ctx context.Context, body io.ReadCloser, ch chan<- ChatStreamChunk) {
 	defer close(ch)
 	defer body.Close()
+
+	// finish publishes the end marker (best effort: a cancelled context means
+	// nobody is listening, not that the upstream failed).
+	finish := func(end StreamEndKind, reason string) {
+		marker := ChatStreamChunk{End: end, EndError: strings.TrimSpace(reason)}
+		select {
+		case ch <- marker:
+		case <-ctx.Done():
+		}
+	}
 
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -196,23 +220,30 @@ func (c *Client) readStream(ctx context.Context, body io.ReadCloser, ch chan<- C
 			continue
 		}
 
-		// Check for the terminal DONE marker.
-		if line == "data: [DONE]" {
-			return
-		}
-
-		// Only process data: lines.
+		// Only process data: lines. A `data:` line does not require a space
+		// after the colon (the SSE grammar allows either form).
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" {
 			continue
 		}
 
+		// The upstream's own terminal marker.
+		if data == "[DONE]" {
+			finish(StreamEndDone, "")
+			return
+		}
+
 		var chunk ChatStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			// Some OpenAI-compatible providers emit non-JSON keep-alive or
+			// summary lines as `data:` payloads (issue #11). Dropping such a line
+			// keeps a working stream working; the upstream's own finish_reason is
+			// still the only thing that can claim the turn is complete, so a body
+			// that only ever carried junk fails on the missing finish_reason
+			// rather than being reported as a success.
 			slog.Warn("chat API stream parse error", "error", err, "data", data[:min(len(data), 200)])
 			continue
 		}
@@ -224,9 +255,16 @@ func (c *Client) readStream(ctx context.Context, body io.ReadCloser, ch chan<- C
 		}
 	}
 
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		slog.Warn("chat API stream scanner error", "error", err)
+	if err := scanner.Err(); err != nil {
+		// A read failure is NOT an end of turn: the body was cut off. bufio
+		// only reports io.EOF through Scan() returning false, so anything here
+		// is a transport error worth reporting.
+		finish(StreamEndError, "upstream chat stream read error: "+err.Error())
+		return
 	}
+	// A clean end of body without [DONE]. The adapter decides whether the
+	// upstream's own finish_reason is enough to call it complete.
+	finish(StreamEndEOF, "")
 }
 
 // safeUsage returns a non-nil Usage pointer for safe field access.

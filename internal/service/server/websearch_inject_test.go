@@ -130,6 +130,11 @@ func TestChatSearchBufferedStream_NoToolCallPassThrough(t *testing.T) {
 	}
 	var chunks []chat.ChatStreamChunk
 	for c := range ch {
+		if c.IsEndMarker() {
+			// The reader's transport marker is not upstream content: the search
+			// loop must not present it as a chunk of the answer.
+			continue
+		}
 		chunks = append(chunks, c)
 	}
 	if len(chunks) != 3 {

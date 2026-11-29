@@ -328,7 +328,6 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 		var seqNum int64
 		var finalUsage *format.CoreUsage
 		var lastModel string
-		var seenCompletion bool
 		// sawFinish records that the UPSTREAM itself ended the turn: a chunk
 		// carried a non-empty finish_reason. It is the only evidence that the
 		// stream is complete. An upstream whose body simply ends is a TRUNCATED
@@ -336,6 +335,13 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 		// a success, and every consumer (and the bridge's own accounting) would
 		// believe it.
 		var sawFinish bool
+		// readerEnd/readerEndError carry how the HTTP body ended, as published by
+		// the stream reader's end marker. `error` OVERRIDES everything: a body the
+		// reader could not finish cannot produce a completion, not even when a
+		// finish_reason arrived first (the answer may have been cut off after it,
+		// and the upstream never confirmed the end).
+		var readerEnd StreamEndKind
+		var readerEndError string
 
 		emit := func(ev format.CoreStreamEvent) {
 			seqNum++
@@ -345,48 +351,86 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 			case <-ctx.Done():
 			}
 		}
+		failStream := func(message string) {
+			emit(format.CoreStreamEvent{
+				Type: format.CoreEventFailed,
+				Error: &format.CoreError{
+					Type:    "upstream_error",
+					Message: message,
+				},
+			})
+		}
 
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case chunk, ok := <-ch:
-				// Append to local per-stream buffer with size cap.
-				bufMu.Lock()
-				if len(buf) < 1024 {
-					buf = append(buf, chunk)
+				if ok && chunk.IsEndMarker() {
+					// Transport metadata from the reader: record it, never forward it.
+					readerEnd = chunk.End
+					readerEndError = chunk.EndError
+					continue
 				}
-				bufMu.Unlock()
+				if ok {
+					// Append to local per-stream buffer with size cap.
+					bufMu.Lock()
+					if len(buf) < 1024 {
+						buf = append(buf, chunk)
+					}
+					bufMu.Unlock()
+					// A 200 body that carries an error object is an UPSTREAM failure,
+					// not a turn: report it as one and stop. Its choices (if any) must
+					// not be rendered as an answer.
+					if chunk.Error != nil {
+						typeName := chunk.Error.Type
+						if typeName == "" {
+							typeName = "upstream_error"
+						}
+						message := chunk.Error.Message
+						if message == "" {
+							message = "upstream reported an error inside the chat stream"
+						}
+						emit(format.CoreStreamEvent{Type: format.CoreEventFailed,
+							Error: &format.CoreError{Type: typeName, Message: message, Code: chunk.Error.Code}})
+						return
+					}
+				}
 				if !ok {
-					// Channel closed: the upstream stream ENDED. A completed turn
-					// needs the upstream's own finish_reason; EOF without one is a
-					// truncated generation and must fail instead of being reported
-					// as a completion the upstream never claimed.
-					if !seenCompletion {
-						if !sawFinish {
-							emit(format.CoreStreamEvent{
-								Type: format.CoreEventFailed,
-								Error: &format.CoreError{
-									Type:    "upstream_error",
-									Message: "upstream chat stream ended without a finish_reason",
-								},
-							})
-							return
+					// Channel closed: the upstream stream ENDED. The reader's end marker
+					// says HOW, and that decides the terminal:
+					//
+					//   - a read failure is a FAILED turn, whatever arrived before it;
+					//   - [DONE] or EOF with the upstream's own finish_reason is a
+					//     completed turn;
+					//   - [DONE] or EOF without one is a truncated generation, which must
+					//     fail instead of being reported as a completion the upstream
+					//     never claimed.
+					if readerEnd == StreamEndError {
+						message := readerEndError
+						if message == "" {
+							message = "upstream chat stream ended in a read error"
 						}
-						if finalUsage != nil {
-							emit(format.CoreStreamEvent{
-								Type:   format.CoreEventCompleted,
-								Status: "completed",
-								Model:  lastModel,
-								Usage:  finalUsage,
-							})
-						} else {
-							emit(format.CoreStreamEvent{
-								Type:   format.CoreEventCompleted,
-								Status: "completed",
-								Model:  lastModel,
-							})
-						}
+						failStream(message)
+						return
+					}
+					if !sawFinish {
+						failStream("upstream chat stream ended without a finish_reason")
+						return
+					}
+					if finalUsage != nil {
+						emit(format.CoreStreamEvent{
+							Type:   format.CoreEventCompleted,
+							Status: "completed",
+							Model:  lastModel,
+							Usage:  finalUsage,
+						})
+					} else {
+						emit(format.CoreStreamEvent{
+							Type:   format.CoreEventCompleted,
+							Status: "completed",
+							Model:  lastModel,
+						})
 					}
 					return
 				}

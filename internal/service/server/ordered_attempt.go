@@ -1415,6 +1415,102 @@ type orderedOutcome struct {
 	Settlement *healthSettlement
 }
 
+// probeKeeper keeps the half-open probe leases ONE attempt took at admission
+// alive for as long as that attempt can still produce evidence about the scope.
+//
+// It starts at ADMISSION, not at the commit. The lease TTL bounds a crashed
+// probe, but an attempt can be slow BEFORE anything is committed — an upstream
+// that stalls its response headers, a buffered (non-streaming) generation, a
+// collected Responses body — and a renewal loop that only starts once the
+// attempt committed leaves exactly that window unprotected: a competing request
+// takes the lease after the TTL, and the only evidence about the scope then
+// comes from an attempt that no longer owns it. The same keeper is handed to the
+// deferred settlement when the attempt commits a stream (whose terminal can be
+// minutes away) and stopped by every path that ends without one.
+type probeKeeper struct {
+	rt     *orderedRuntime
+	scopes []healthScope
+	owner  string
+
+	stopOnce sync.Once
+	stop     chan struct{}
+	done     chan struct{}
+	// running records that the renewal goroutine exists, so stopRenewing never
+	// waits on a goroutine that was never started (nil scopes, no health
+	// registry).
+	running bool
+}
+
+// newProbeKeeper starts keeping an attempt's probe leases alive. A nil or
+// scope-less keeper is inert, and every method tolerates a nil receiver.
+func newProbeKeeper(rt *orderedRuntime, scopes []healthScope, owner string) *probeKeeper {
+	keeper := &probeKeeper{rt: rt, scopes: scopes, owner: owner}
+	keeper.start()
+	return keeper
+}
+
+// start launches the renewal loop. Renewal is bounded: after
+// halfOpenLeaseLifetimeCap it stops, so a renderer that dies without settling
+// lets the lease expire instead of keeping the scope probing forever.
+func (k *probeKeeper) start() {
+	if k == nil || k.rt == nil || k.rt.health == nil || len(k.scopes) == 0 {
+		return
+	}
+	interval := k.rt.leaseRenewInterval
+	if interval <= 0 {
+		interval = halfOpenLeaseTTL / halfOpenLeaseRenewDivisor
+	}
+	k.stop = make(chan struct{})
+	k.done = make(chan struct{})
+	k.running = true
+	go func() {
+		defer close(k.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		started := k.rt.health.now()
+		for {
+			select {
+			case <-k.stop:
+				return
+			case <-ticker.C:
+				if k.rt.health.now().Sub(started) > halfOpenLeaseLifetimeCap {
+					return
+				}
+				k.renewOnce()
+			}
+		}
+	}()
+}
+
+// renewOnce re-asserts ownership of every lease this keeper holds. Only the
+// current owner of the current credential generation is extended (see
+// orderedHealth.renew): a superseded owner or a retired generation can neither
+// keep nor steal a live probe.
+func (k *probeKeeper) renewOnce() {
+	if k == nil || k.rt == nil || k.rt.health == nil {
+		return
+	}
+	for _, scope := range k.scopes {
+		k.rt.health.renew(scope, k.owner)
+	}
+}
+
+// stopRenewing ends the renewal loop and waits for it, so a settled attempt can
+// never renew a lease it has already released. It is idempotent and safe on a
+// keeper that never started.
+func (k *probeKeeper) stopRenewing() {
+	if k == nil {
+		return
+	}
+	k.stopOnce.Do(func() {
+		if !k.running {
+			return
+		}
+		close(k.stop)
+		<-k.done
+	})
+}
+
 // healthSettlement settles the health of one committed attempt AFTER its
 // terminal is known. Exactly one outcome counts; later calls are ignored.
 //
@@ -1428,80 +1524,43 @@ type healthSettlement struct {
 	scopes []healthScope
 	owner  string
 	member attemptMember
-	// stopRenew/renewDone bound the renewal goroutine: a settlement that never
-	// arrives at a terminal stops renewing here (and its leases expire at the
-	// cap) instead of keeping a scope blocked forever.
-	stopRenew chan struct{}
-	renewDone chan struct{}
+	// probes is the keeper the attempt started at ADMISSION. Adopting it (rather
+	// than starting a second one at the commit) means the lease is renewed
+	// continuously from admission through settlement: there is no window in which
+	// a slow attempt holds an expired lease.
+	probes *probeKeeper
 }
 
-// newHealthSettlement builds a deferred settlement and starts keeping its
-// half-open probe leases alive. The return value is nil-safe: every method
+// newHealthSettlement builds a deferred settlement over the probe leases the
+// attempt took at admission. When the attempt's keeper is supplied it is
+// adopted; otherwise a keeper is started here, so a directly constructed
+// settlement is still self-renewing. The return value is nil-safe: every method
 // tolerates a nil receiver, so callers may hold nil for a non-deferred attempt.
-func newHealthSettlement(rt *orderedRuntime, scopes []healthScope, owner string, member attemptMember) *healthSettlement {
+func newHealthSettlement(rt *orderedRuntime, scopes []healthScope, owner string, member attemptMember, probes ...*probeKeeper) *healthSettlement {
 	settlement := &healthSettlement{rt: rt, scopes: scopes, owner: owner, member: member}
-	settlement.startRenewal()
+	if len(probes) > 0 && probes[0] != nil {
+		settlement.probes = probes[0]
+		return settlement
+	}
+	settlement.probes = newProbeKeeper(rt, scopes, owner)
 	return settlement
-}
-
-// startRenewal re-asserts the settlement's probe leases while the stream is still
-// active. The loop stops at the first settlement verdict, or when the lease
-// lifetime cap is reached (a renderer that died without settling must not keep a
-// scope probing forever).
-func (h *healthSettlement) startRenewal() {
-	if h == nil || h.rt == nil || h.rt.health == nil || len(h.scopes) == 0 {
-		return
-	}
-	interval := h.rt.leaseRenewInterval
-	if interval <= 0 {
-		interval = halfOpenLeaseTTL / halfOpenLeaseRenewDivisor
-	}
-	h.stopRenew = make(chan struct{})
-	h.renewDone = make(chan struct{})
-	go func() {
-		defer close(h.renewDone)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		started := h.rt.health.now()
-		for {
-			select {
-			case <-h.stopRenew:
-				return
-			case <-ticker.C:
-				if h.rt.health.now().Sub(started) > halfOpenLeaseLifetimeCap {
-					return
-				}
-				h.renewProbes()
-			}
-		}
-	}()
 }
 
 // renewProbes re-asserts ownership of every probe lease this settlement holds.
 func (h *healthSettlement) renewProbes() {
-	if h == nil || h.rt == nil || h.rt.health == nil {
+	if h == nil {
 		return
 	}
-	for _, scope := range h.scopes {
-		h.rt.health.renew(scope, h.owner)
-	}
+	h.probes.renewOnce()
 }
 
 // stopRenewal ends the renewal loop and waits for it, so a settled attempt
 // cannot renew a lease it has already released.
 func (h *healthSettlement) stopRenewal() {
-	if h == nil || h.stopRenew == nil {
+	if h == nil {
 		return
 	}
-	select {
-	case <-h.stopRenew:
-		// already stopped
-	default:
-		close(h.stopRenew)
-	}
-	if h.renewDone != nil {
-		<-h.renewDone
-	}
+	h.probes.stopRenewing()
 }
 
 // Success clears the scopes of the attempt that committed a validated success
@@ -1549,6 +1608,8 @@ func (h *healthSettlement) releaseProbes() {
 	if h.rt == nil {
 		return
 	}
+	// Stop renewing BEFORE releasing: a renewal that landed after the release
+	// could extend a lease the scope no longer owns.
 	h.stopRenewal()
 	for _, scope := range h.scopes {
 		h.rt.health.release(scope, h.owner)
@@ -1674,8 +1735,16 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 
 		admitted := true
 		admittedScopes := make([]healthScope, 0, len(scopes))
+		// probeScopes are the scopes whose half-open probe lease this attempt
+		// actually took. They are renewed from admission onward: the attempt may
+		// spend its whole TTL waiting for upstream headers, collecting a buffered
+		// body or rendering a terminal.
+		probeScopes := make([]healthScope, 0, 1)
 		for _, scope := range scopes {
 			decision := rt.health.admit(scope, owner)
+			if decision.HalfOpen {
+				probeScopes = append(probeScopes, scope)
+			}
 			if !decision.Allowed {
 				admitted = false
 				// Any half-open lease already taken for this member is
@@ -1716,6 +1785,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		// Hold the probe lease from ADMISSION: until this attempt settles, no
+		// other request may probe a scope whose only evidence is still in flight.
+		probes := newProbeKeeper(rt, probeScopes, owner)
 		state := &attemptState{owner: owner, member: member, cancel: cancel}
 		attemptCtx = context.WithValue(attemptCtx, attemptStateKey{}, state)
 		// The attempt's transport, credential selection, feature policy and
@@ -1745,6 +1817,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		// proving, before the only evidence exists.
 		deferred := committed && failure == nil && state.healthDeferred
 		if !deferred {
+			// The attempt is over (success, failure or a buffered body): stop
+			// renewing before releasing, so no renewal can outlive the lease.
+			probes.stopRenewing()
 			for _, scope := range scopes {
 				rt.health.release(scope, owner)
 			}
@@ -1779,7 +1854,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 					"model", plan.Model, "provider", candidate.ProviderKey,
 					"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal)
 				return &orderedOutcome{Member: member, Committed: true,
-					Settlement: newHealthSettlement(rt, scopes, owner, member)}, nil
+					Settlement: newHealthSettlement(rt, scopes, owner, member, probes)}, nil
 			}
 			for _, scope := range scopes {
 				rt.health.reportSuccess(scope, owner)

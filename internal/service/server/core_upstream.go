@@ -146,8 +146,14 @@ func (o *coreUpstreamOutcome) ReportedUsage() (format.CoreUsage, bool) {
 	return o.StreamUsage()
 }
 
-// teeCoreUsage wraps a Core event channel so the outcome remembers the last
-// usage report without altering the events the inbound adapter renders.
+// teeCoreUsage wraps a Core event channel so the outcome remembers the usage
+// report without altering the events the inbound adapter renders.
+//
+// The report is FROZEN at the first terminal event. A Core stream is over when it
+// says so, and an upstream adapter that keeps emitting frames afterwards (a late
+// Anthropic delta, a duplicated message_delta) must not be able to rewrite what
+// the delivered turn is billed for: the counts that describe the consumer's
+// answer are the ones the terminal carried.
 func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOutcome) <-chan format.CoreStreamEvent {
 	if events == nil || outcome == nil {
 		return events
@@ -155,8 +161,12 @@ func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOut
 	out := make(chan format.CoreStreamEvent)
 	go func() {
 		defer close(out)
+		frozen := false
 		for event := range events {
-			outcome.noteStreamUsage(event.Usage)
+			if !frozen {
+				outcome.noteStreamUsage(event.Usage)
+				frozen = isTerminalCoreEvent(event)
+			}
 			out <- event
 		}
 	}()

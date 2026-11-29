@@ -315,11 +315,29 @@ and bytes until the attempt commits:
   with. When the stream opened with an id, a terminal without one is invalid.
   An invalid terminal is never forwarded: before the commit it aborts, after it
   the stream ends with one native `response.failed`.
-- **An invalid terminal after the commit SEALS the stream.** Once an invalid (or
-  foreign) terminal has been received on a committed stream, the verdict is a
-  failure: later frames are dropped — including a late, perfectly valid
-  `response.completed` — and Finish closes the stream with one native failure
-  terminal. A failure may never be "recovered" into a success.
+- **The verdict is FROZEN at the first delivered terminal.** Once the one
+  terminal reached the consumer, later frames are dropped before any state is
+  touched: they cannot change the wire, the health verdict or the billing
+  verdict. An invalid or foreign terminal received *before* any terminal
+  delivered SEALS the stream as a failure: later frames are dropped — including
+  a late, perfectly valid `response.completed` — and Finish closes the stream
+  with one native failure terminal. A failure may never be "recovered" into a
+  success, and a delivered success may never be turned into one. (Sealing after a
+  *delivered* success used to flip the billing verdict to "no terminal
+  delivered", so a turn the consumer received and finished was recorded — and
+  priced — as an error.)
+- **An undecodable failure terminal is NORMALIZED.** A generic SSE `error` event,
+  a `response.failed` without a Response object, with a status other than
+  `failed`, without an error object, or naming a different response is not a
+  terminal a Responses client can decode. It is replaced by the bridge's typed
+  `response.failed` (opened id and model, `"object":"response"`,
+  `"status":"failed"`, an empty `output`, the error object and the stream's own
+  `sequence_number`), never forwarded raw. A decodable native failure for THIS
+  stream is forwarded verbatim, exactly once.
+- **The billing evidence is bounded.** The writer freezes the usage the delivered
+  terminal carried (a few integers) instead of retaining the forwarded body: a
+  multi-megabyte answer is no longer held in memory a second time only to be
+  priced, and no suppressed or late frame can alter the frozen report.
 - **The native failure terminal is typed.** The appended `response.failed`
   carries the `sequence_number` that continues the stream (one past the last
   event it carried) and a Response object with the id **and** model the stream
@@ -387,6 +405,21 @@ runs *after* the commit (Responses frame transform, `applyAnthropicPublicModel`,
   completion at EOF reported a cut-off answer (and billed a generation the
   upstream never claimed) as a finished turn. The truncation is delivered to a
   Chat consumer as one SSE error envelope, with no `[DONE]`.
+- **The Chat stream reader publishes HOW the body ended.** A closed channel
+  cannot distinguish the upstream's own `data: [DONE]` from a body that just
+  stopped from a read that FAILED, so the reader emits one end-marker chunk
+  (`StreamEndDone` / `StreamEndEOF` / `StreamEndError` + reason) that is never
+  serialized and never forwarded. The provider adapter honors it: an error
+  overrides a finish_reason that arrived earlier, `[DONE]` without a
+  finish_reason is truncated, and a 200 body carrying an error object is an
+  upstream failure rather than a turn.
+- **The Chat client adapter stops at the FIRST terminal.** A finish chunk after
+  an error envelope (or an error envelope after a finish chunk) gives one turn
+  two contradictory verdicts, so the loop ends at the first terminal it renders.
+- **The billed stream usage is frozen at the terminal.** `teeCoreUsage` stops
+  recording usage once the Core stream reaches its terminal: a late delta, or a
+  duplicated `message_delta`, can no longer rewrite what the delivered turn is
+  billed for.
 - **Accounting merges the halves of a streamed measurement.** An Anthropic
   upstream reports the prompt count on `message_start` and the output count on
   `message_delta` (whose own input is 0). `StreamUsage` merges the two measured
@@ -448,9 +481,17 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    records **every** generation attempt: served, rejected, forward-failed, and
    *unattributable* (no correlation marker or no parseable model), so "no
    evidence for this request" is distinguishable from "nothing reached the
-   upstream". Unattributed lines are never evidence for a request, and the gate
-   rejects a capture that contains attempts for a request this run never made —
-   evidence must be run-scoped.
+   upstream". Each attempt is written in TWO lines sharing one unique
+   `attempt_id`: a `phase:"start"` line **before the request is forwarded** and
+   exactly one `phase:"outcome"` line when the answer is known. A start line with
+   no outcome is an **unresolved** attempt (still in flight, or killed): it is
+   never a generation, and it can never be excluded from a case that claims zero
+   egress. `served` is true only for a 2xx that produced an answer — a 200 SSE
+   body carrying an upstream error envelope is recorded as `served:false` with
+   the upstream's reason (the bytes are still forwarded unchanged). Unattributed
+   lines are never evidence for a request, and the gate rejects a capture that
+   contains attempts for a request this run never made — evidence must be
+   run-scoped.
 4. **Fixture validation** before any evidence is trusted: exact JSON types
    (`store` boolean and explicitly `false` for a served Responses fixture,
    integer `max_tokens` within the fixture cap, boolean `stream`), the model the
@@ -462,8 +503,13 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    attempt that carries the request's id but no parseable model is *unresolved*
    for that case: it proves the request reached the upstream, so it satisfies no
    served-generation requirement and is rejected rather than counted as absent.
-   The loader also rejects a line whose `attributed` flag contradicts its own
-   identity fields.
+   An attempt with only a `phase:"start"` line is equally excluded from any
+   zero-egress claim — its outcome is unknown, so it may be this request's
+   egress. The loader joins an attempt's start and outcome lines, rejects a start
+   line that claims an outcome, an unknown phase, and a second outcome for one
+   attempt, and rejects a line whose `attributed` flag contradicts its own
+   identity fields. A served generation also requires the outcome to have
+   produced an answer: a 2xx that carried an upstream SSE error is not one.
 
 What it still does not prove is recorded in the gate's `limitations` block: an
 MCP round trip is corroborated but not proven by capture lines (only the
@@ -487,6 +533,12 @@ log.
   manager (immutable revision identity) it was built from.
 - **Settling health at the commit.** Rejected by the audit that produced this
   repair: a commit is a promise, not an outcome.
+- **Starting lease renewal at the commit.** Rejected by the same audit: an
+  attempt can spend its whole lease TTL before its first byte (stalled headers, a
+  buffered body), so renewal starts at admission and is handed to the settlement.
+- **Forwarding an upstream error frame as-is.** Rejected: a Responses consumer
+  parses a typed event, so a generic `error` event or a malformed
+  `response.failed` is replaced by the bridge's own typed failure terminal.
 
 ## 11. Known limitations
 
@@ -510,9 +562,17 @@ log.
   `[DONE]` used to be reported as a completed (possibly empty) turn, so a
   deployment relying on that leniency will now see an error envelope instead of a
   silent success.
-- A managed raw Responses passthrough keeps the frames it forwarded in memory for
-  the completion verdict, in addition to the trace capture. A very large streamed
-  response therefore holds roughly twice its size during the attempt.
+- A managed raw Responses passthrough now keeps only the usage frozen from its
+  delivered terminal, not the forwarded frames. What still holds the whole
+  upstream body during an attempt is the TRACE capture (`shouldCapture`), which is
+  diagnostic evidence: with tracing disabled a managed stream is not retained.
+- The capture's 200-error detection scans SSE `data:` payloads line by line, so
+  it recognizes the error envelopes the supported providers send. A NON-SSE 2xx
+  body that carries an error object is recorded as served; the gate's evidence
+  for such a member is the bridge-side turn, not the capture.
+- The gate treats an attempt with only a start line as unresolved, so a capture
+  read while a genuine generation is still in flight cannot satisfy a served
+  requirement (the gate reports the in-flight attempt instead of guessing).
 - Two dispatch paths still exist (`handleWithAdapters` for the Responses inbound
   and `executeCoreUpstream` for the Core inbounds). They now share the commit and
   settlement semantics, but the reconciliation in AGENTS.md §6 is still the

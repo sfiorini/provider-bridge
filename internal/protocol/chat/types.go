@@ -174,7 +174,41 @@ type ChatStreamChunk struct {
 	// serialized, so a caller that omits stream_options.include_usage does not
 	// receive usage it did not request.
 	AccountingUsage *Usage `json:"-"`
+	// End reports HOW the upstream HTTP body ended, and is set only on the ONE
+	// marker chunk the stream reader emits after the last parsed chunk. A closed
+	// channel cannot distinguish "the upstream said [DONE]" from "the body just
+	// stopped" from "the read failed": all three look identical, so a cut-off
+	// generation used to be reported (and billed) as a completed turn. It is
+	// metadata about the transport, never wire content, so it is not serialized.
+	End StreamEndKind `json:"-"`
+	// EndError is the read/scan failure that ended the body when End is
+	// StreamEndError. It is the UPSTREAM's failure text, never rendered to a
+	// consumer verbatim.
+	EndError string `json:"-"`
 }
+
+// StreamEndKind reports how an upstream Chat Completions HTTP body ended.
+type StreamEndKind string
+
+const (
+	// StreamEndUnknown is the zero value: no marker was observed. It is what a
+	// channel built in-process (a replay, a test, a synthesized stream) carries,
+	// and the adapter treats it exactly like StreamEndEOF.
+	StreamEndUnknown StreamEndKind = ""
+	// StreamEndDone is the upstream's own `data: [DONE]` marker.
+	StreamEndDone StreamEndKind = "done"
+	// StreamEndEOF is a body that ended without `data: [DONE]`.
+	StreamEndEOF StreamEndKind = "eof"
+	// StreamEndError is a body whose read failed (a truncated chunked body, a
+	// reset connection, an undecodable payload). The generation may have been
+	// cut off mid-answer, so its content can never be presented as complete.
+	StreamEndError StreamEndKind = "error"
+)
+
+// IsEndMarker reports whether this chunk is the reader's end marker rather than
+// upstream content. A marker must never be forwarded, buffered for a trace, or
+// serialized onto a consumer wire: it describes the HTTP body, not the answer.
+func (c ChatStreamChunk) IsEndMarker() bool { return c.End != StreamEndUnknown }
 
 // ChatStreamError is the OpenAI-compatible error object delivered inside an SSE
 // stream after the response has already been committed.

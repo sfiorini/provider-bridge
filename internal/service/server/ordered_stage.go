@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"providerbridge/internal/format"
+	"providerbridge/internal/protocol/openai"
+	"providerbridge/internal/service/stats"
 )
 
 // errStageAbort signals that the staged attempt must stop: it overflowed, spent
@@ -51,7 +53,16 @@ const (
 	// commit it is dropped so Finish closes the stream with one native failure
 	// terminal instead of handing the client a terminal it cannot decode.
 	frameTerminalInvalid
-	// frameFailure aborts the attempt before commit.
+	// frameTerminalFailure is a DECODABLE native failure terminal: a Responses
+	// `response.failed` event carrying a Response object with status "failed"
+	// and, when the stream opened with one, that stream's response id. Only this
+	// shape may be forwarded as the failure terminal.
+	frameTerminalFailure
+	// frameFailure aborts the attempt before commit. After the commit it is
+	// NORMALIZED: a generic `error` event, or a response.failed whose payload is
+	// not a decodable Responses terminal, is replaced by the bridge's own typed
+	// response.failed frame — forwarding it raw would hand a strict client a
+	// terminal it cannot decode.
 	frameFailure
 )
 
@@ -124,9 +135,30 @@ type stagedAttemptWriter struct {
 	// failure terminal continues the sequence instead of restarting it.
 	lastSeqNum int64
 	sawSeq     bool
-	delivered  []byte
-	completion func(delivered []byte, terminalDelivered bool)
-	finished   bool
+	// deliveredUsage is the BILLING evidence of what the consumer received: the
+	// last measured usage report the DELIVERED frames carried, frozen when the
+	// validated terminal reached it. It replaces retaining the whole streamed body
+	// solely to price it — a large answer used to be held in memory twice (trace
+	// capture plus delivery) for one usage object — and it cannot be altered by a
+	// frame the terminal gate drops, or by a frame that arrives after the terminal.
+	deliveredUsage stagedDeliveredUsage
+	completion     func(delivered stagedDeliveredUsage)
+	finished       bool
+}
+
+// stagedDeliveredUsage is the bounded billing verdict of one managed raw
+// passthrough.
+//
+// Delivered is true only when a VALIDATED success terminal reached the consumer;
+// Present says the delivered frames carried a measured usage report, and the
+// frozen values are that report. A turn that delivered no terminal is billed as
+// an error, and an absent report is never recorded as a measured zero.
+type stagedDeliveredUsage struct {
+	Delivered bool
+	Present   bool
+	Usage     stats.Usage
+	Raw       openai.Usage
+	Source    string
 }
 
 // stageOutcome is the result of closing one staged attempt.
@@ -313,7 +345,7 @@ func (w *stagedAttemptWriter) classifyPendingLocked() bool {
 		if class == frameTerminalSuccess {
 			w.sawTerminal = true
 		}
-		if class == frameFailure || class == frameTerminalInvalid {
+		if class == frameFailure || class == frameTerminalFailure || class == frameTerminalInvalid {
 			w.sawFailure = true
 			w.failureMsg = message
 		}
@@ -321,7 +353,10 @@ func (w *stagedAttemptWriter) classifyPendingLocked() bool {
 			continue
 		}
 		switch class {
-		case frameFailure, frameTerminalInvalid:
+		case frameFailure, frameTerminalFailure, frameTerminalInvalid:
+			// Before the commit an upstream failure is the FALLBACK window: no
+			// bytes reached the consumer, so a sibling member may still serve and
+			// the failure must not cool this offer.
 			decided = true
 			w.aborted = true
 			w.abortErr = fmt.Errorf("%w: upstream failure frame: %s", errStageAbort, message)
@@ -436,21 +471,36 @@ func terminateSSEFrame(frame []byte) []byte {
 // that already reported response.completed can never append response.failed, and
 // a forwarded failure never gains a second failure terminal.
 func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
+	if w.terminalForwarded || w.failureWritten || w.sealed {
+		// The verdict is FROZEN once the one terminal reached the client (or the
+		// stream was sealed as a failure). A later frame — a foreign terminal, a
+		// malformed success, a duplicate, extra content — must not alter the
+		// wire, the health verdict or the billing verdict: it is dropped before
+		// any state is touched. (Sealing after a DELIVERED success used to flip
+		// the billing verdict to "no terminal delivered", so a turn the consumer
+		// received was recorded and billed as an error.)
+		return nil, false
+	}
 	class, message := classifySSEFrame(frame, w.protocol)
 	if refined, identityMessage := w.settleFrameIdentity(frame, class); refined != class {
 		class, message = refined, identityMessage
 	}
-	if w.sealed {
-		// The stream is already a failure: a later frame (a "recovered" success
-		// terminal included) must never rewrite that verdict.
-		return nil, false
+	if class == frameTerminalFailure {
+		if snapshot := responsesSnapshot(frame); snapshot.id != "" && w.responseID != "" && snapshot.id != w.responseID {
+			// It ends a DIFFERENT response than the one this stream opened:
+			// forwarding it would give the consumer a terminal for someone
+			// else's turn. Normalize it onto this stream's identity instead.
+			class = frameFailure
+			message = fmt.Sprintf("upstream failure named response %q, want the opened %q: %s",
+				snapshot.id, w.responseID, messageOr(message, "upstream reported an error"))
+		}
 	}
-	settled := w.terminalForwarded || w.failureWritten
 	switch class {
 	case frameTerminalSuccess:
-		if settled {
-			return nil, false
-		}
+		// Freeze the billing evidence ON the terminal that is about to be
+		// delivered: its usage is the report the consumer's answer carries, and
+		// nothing after it may change that.
+		w.rememberUsageLocked(frame)
 		w.sawTerminal = true
 		w.terminalForwarded = true
 	case frameTerminalInvalid:
@@ -462,18 +512,32 @@ func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
 		w.sawFailure = true
 		w.failureMsg = message
 		return nil, false
-	case frameFailure:
-		if settled {
-			return nil, false
-		}
+	case frameTerminalFailure:
+		// A decodable native failure terminal is forwarded as the ONE failure
+		// terminal: it already carries this stream's identity and the upstream's
+		// error object.
 		w.sawFailure = true
 		w.failureWritten = true
 		w.failureMsg = message
-	default:
-		if settled {
-			// Nothing may follow the single terminal of a managed stream.
-			return nil, false
+	case frameFailure:
+		// An error arrived, but not in the shape a Responses client can decode (a
+		// generic `error` event, or a response.failed whose payload is not a
+		// typed terminal). The consumer still needs a terminal it can parse, so
+		// the bridge NORMALIZES it into its own typed response.failed frame with
+		// this stream's identity and sequence — never a raw foreign frame.
+		w.sawFailure = true
+		w.failureWritten = true
+		w.failureMsg = message
+		sequence := int64(-1)
+		if snapshot := responsesSnapshot(frame); snapshot.seq != nil {
+			// The upstream's own slot in the stream: continue its sequence
+			// instead of fabricating a new one.
+			sequence = *snapshot.seq
 		}
+		if err := w.emitFailureTerminalAtLocked(message, sequence); err != nil {
+			w.writeErr = err
+		}
+		return nil, false
 	}
 	if w.transform != nil {
 		frame = w.transform(frame)
@@ -493,17 +557,42 @@ func (w *stagedAttemptWriter) writeRawLocked(p []byte) error {
 		w.writeErr = err
 		return err
 	}
-	w.delivered = append(w.delivered, p...)
+	w.noteDeliveredUsage(p)
 	w.flush()
 	return nil
 }
 
+// noteDeliveredUsage records the LAST measured usage report the bytes that
+// actually reached the consumer carried. Only the values are kept (a few
+// integers), never the bytes: a streamed answer can be megabytes long and a
+// completion needs one usage object.
+func (w *stagedAttemptWriter) noteDeliveredUsage(p []byte) {
+	if w.terminalForwarded || w.sealed {
+		// The verdict (and its usage) is frozen at the delivered terminal.
+		return
+	}
+	w.rememberUsageLocked(p)
+}
+
+// rememberUsageLocked refreshes the frozen usage from bytes that reached the
+// consumer. The LAST measured report wins, which is the report the terminal frame
+// carries on both the Responses and Chat wires.
+func (w *stagedAttemptWriter) rememberUsageLocked(p []byte) {
+	stream := w.protocol == stageResponsesSSE
+	usage, raw, source, ok := openAIUsageFromResponse(p, stream)
+	if !ok {
+		return
+	}
+	w.deliveredUsage = stagedDeliveredUsage{Present: true, Usage: usage, Raw: raw, Source: source}
+}
+
 // DeferCompletion registers the completion record of a managed raw passthrough.
-// It is invoked exactly once when the attempt closes, with the bytes that reached
-// the consumer and whether a validated success terminal was among them. The raw
+// It is invoked exactly once when the attempt closes, with the bounded billing
+// evidence of what reached the consumer: whether a validated success terminal was
+// among the delivered frames, and the usage that terminal carried. The raw
 // passthrough must never bill or record the completion itself: the frames it
 // "wrote" may have been suppressed by the terminal gate.
-func (w *stagedAttemptWriter) DeferCompletion(fn func(delivered []byte, terminalDelivered bool)) {
+func (w *stagedAttemptWriter) DeferCompletion(fn func(delivered stagedDeliveredUsage)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.completion = fn
@@ -514,6 +603,17 @@ func (w *stagedAttemptWriter) flush() {
 	if flusher, ok := w.dst.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// retainedBodyBytes reports how many bytes of the forwarded body the writer is
+// still holding. Completion accounting must not need the body (only the usage the
+// delivered terminal carried), so this is expected to stay zero for a stream: a
+// multi-megabyte answer would otherwise be retained twice — once for the trace
+// capture and once for a single usage object.
+func (w *stagedAttemptWriter) retainedBodyBytes() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pending) + len(w.post)
 }
 
 // Committed reports whether anything reached the client.
@@ -549,12 +649,21 @@ func (w *stagedAttemptWriter) Finish() stageOutcome {
 	terminalDelivered := w.terminalDeliveredLocked(outcome)
 	completion := w.completion
 	w.completion = nil
-	delivered := append([]byte(nil), w.delivered...)
+	delivered := w.deliveredUsage
+	// The verdict (and the usage frozen at the delivered terminal) is the
+	// evidence; a turn that never delivered its terminal carries no billing.
+	delivered.Delivered = terminalDelivered
+	if !terminalDelivered {
+		delivered.Present = false
+		delivered.Usage = stats.Usage{}
+		delivered.Raw = openai.Usage{}
+		delivered.Source = ""
+	}
 	w.mu.Unlock()
 	if completion != nil {
 		// Outside the lock: completion accounting prices the turn and runs plugin
 		// hooks, and nothing it does may re-enter this writer.
-		completion(delivered, terminalDelivered)
+		completion(delivered)
 	}
 	return outcome
 }
@@ -655,10 +764,11 @@ func (w *stagedAttemptWriter) classifyFinalTailLocked() {
 		class, message = refined, identityMessage
 	}
 	switch class {
-	case frameFailure, frameTerminalInvalid:
-		if w.committed && class == frameTerminalInvalid {
-			// The stream already committed content: an invalid terminal seals it
-			// as a failure and can never be recovered into a success.
+	case frameFailure, frameTerminalFailure, frameTerminalInvalid:
+		if w.committed && class != frameTerminalFailure {
+			// The stream already committed content: an invalid (or
+			// unnormalizable) terminal seals it as a failure and can never be
+			// recovered into a success.
 			w.sealed = true
 		}
 		w.sawFailure = true
@@ -738,6 +848,18 @@ func (w *stagedAttemptWriter) emitFailureTerminalLocked(message string) error {
 	if w.sawSeq {
 		sequence = w.lastSeqNum + 1
 		w.lastSeqNum = sequence
+	}
+	return w.emitFailureTerminalAtLocked(message, sequence)
+}
+
+// emitFailureTerminalAtLocked writes the native failure terminal at an explicit
+// sequence (-1 for a stream that never carried one). It exists for the
+// normalized case: an upstream error frame that carried a sequence number keeps
+// its own slot instead of shifting the stream by one.
+func (w *stagedAttemptWriter) emitFailureTerminalAtLocked(message string, sequence int64) error {
+	if sequence >= 0 && sequence > w.lastSeqNum {
+		w.lastSeqNum = sequence
+		w.sawSeq = true
 	}
 	frame := []byte("event: response.failed\ndata: " +
 		string(responsesFailureFrame(w.responseID, w.responseModel, sequence, message)) + "\n\n")
@@ -895,9 +1017,17 @@ func classifyResponsesSSEFrame(frame []byte) (frameClass, string) {
 		if probe.Response != nil && probe.Response.Error != nil && probe.Response.Error.Message != "" {
 			message = probe.Response.Error.Message
 		}
-		return frameFailure, message
+		if invalid := validateResponsesFailureTerminal(&probe); invalid != "" {
+			// A response.failed a strict client cannot decode (no Response
+			// object, the wrong status, no error object) is normalized below.
+			return frameFailure, invalid + ": " + message
+		}
+		return frameTerminalFailure, message
 	}
 	if eventName == "error" || probe.Type == "error" {
+		// The generic SSE error event is not a Responses terminal at all. It is
+		// recorded as a failure so the writer can NORMALIZE it into the typed
+		// response.failed frame a Responses client expects.
 		message := "upstream reported an error"
 		if probe.Error != nil && probe.Error.Message != "" {
 			message = probe.Error.Message
@@ -973,6 +1103,25 @@ func messageOr(message, fallback string) string {
 		return fallback
 	}
 	return message
+}
+
+// validateResponsesFailureTerminal reports why one response.failed payload is not
+// the typed terminal a Responses client can decode, or "" when it is.
+//
+// A `{"type":"response.failed"}` event without a Response object, with a status
+// other than "failed", or without an error object is undecodable as a terminal:
+// forwarding it would leave the consumer with content and no usable verdict.
+func validateResponsesFailureTerminal(probe *sseFrameProbe) string {
+	if probe.Response == nil {
+		return "upstream response.failed carried no response object"
+	}
+	if probe.Response.Status != "failed" {
+		return fmt.Sprintf("upstream response.failed carried status %q", probe.Response.Status)
+	}
+	if probe.Response.Error == nil || strings.TrimSpace(probe.Response.Error.Message) == "" {
+		return "upstream response.failed carried no error object"
+	}
+	return ""
 }
 
 // validateResponsesTerminal checks that a Responses terminal payload is the
