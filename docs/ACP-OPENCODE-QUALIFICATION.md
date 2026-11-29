@@ -336,9 +336,8 @@ Naming it explicitly without the coordinates below fails. A package sweep
 | `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
 | `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to |
 | `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
-| `PB_ACP_QUALIFY_MCP_NONCE_URL` | fixture endpoint returning `{"nonce":"..."}`, fresh per call |
-| `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | fixture endpoint returning `{"invocations":[{"nonce":"..."}]}` |
-| `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt containing `{nonce}` |
+| `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | fixture endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}` |
+| `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt that asks for the tool's output and contains **no** nonce |
 | `PB_ACP_QUALIFY_OUT` | optional evidence directory (default: a temp dir) |
 
 `PB_ACP_QUALIFY_CAP_PROVEN=1` alone does **not** enable ACP Messages. It also
@@ -372,18 +371,53 @@ member.
   chunk, one finish chunk, a usage-only final chunk with an empty `choices` array
   after the finish (the fixture asks for `include_usage`), then `[DONE]`, and no
   `tool_calls` leaking agent traffic.
-- **Turn correlation**: every dispatched turn logs
-  `msg="acp turn dispatch"` with `request_model`, `turn_id`, `runner_id`,
-  `profile_id`, `instance_id`, `credential_version`, `credential_generation`,
-  `model_option` and `mcp`. The gate asserts the exact number of turns (8 for the
-  wire matrix plus 1 for the nonce turn), the pinned runner/profile/instance/
-  credential version on every turn, the exact model option, a non-empty
-  credential generation, and that the mixed wrapper, the HTTP model and every
-  rejected Messages request started **zero** turns.
-- **MCP nonce**: one real read-only HTTP MCP tool run, correlated by a fresh
-  nonce between the fixture server, the model answer and the invocation log. The
-  nonce must appear exactly once in the invocation log and in the answer, and no
-  `tool_calls`/`tool_use` may reach the consumer.
+- **Chat stream typing**: every chunk carries `object`, `created` and a stable
+  `id`, the single choice has `index` 0, the usage-only chunk carries numeric
+  `prompt_tokens`/`completion_tokens`/`total_tokens`, and `[DONE]` is last.
+- **Responses content parts**: `response.content_part.added` and
+  `response.content_part.done` each appear exactly once, in lifecycle order, and
+  `content_part.done` (like `output_text.done` and the `output_item.done`
+  content) carries the **complete** text, not just its type.
+- **Per-request turn correlation**: every request sends its own
+  `X-Provider-Bridge-Request-Id`, and the bridge carries it on the three lines one
+  ACP turn produces:
+  - `msg="acp turn dispatch"` — before the RPC, with `request_model`,
+    `request_id`, `turn_id`, `runner_id`, `profile_id`, `instance_id`,
+    `credential_version`, `credential_generation`, `model_option` and `mcp`;
+  - `msg="acp turn started"` — the runner acknowledgement, adding
+    `runner_generation` and the `applied_model_option` the agent reported;
+  - `msg="acp turn result"` — the single terminal outcome with `outcome`,
+    `stop_reason`, `usage_reported` and `usage_source`.
+
+  The gate joins those lines per `turn_id`, requires the request id to match on
+  all three, and then asserts **per request** that a served request produced
+  exactly one chain and every rejected, HTTP-served, mixed-wrapper or
+  `count_tokens` request produced **zero** turns. The expected count is derived
+  from the branch: 9 turns on the approved release branch (2 targets × 2
+  endpoints × 2 modes, plus the nonce turn) and 13 with a cap-proof artifact
+  (the four Messages fixtures become real turns). A turn attributed to no known
+  request fails the gate. `usage_source` must never be `agent-context`: the
+  agent's context-window occupancy is diagnostic, not turn usage.
+- **MCP nonce**: one real read-only HTTP MCP tool run. The fixture
+  (`internal/e2e/acpqualification/mcpfixture`) generates the nonce when the tool
+  is **called** and records it against a fresh invocation id; the prompt never
+  contains it, so only a real invocation can make it appear in the model answer.
+  The gate requires exactly one NEW invocation, the nonce absent from the prompt,
+  the nonce present in the answer, and no `tool_calls`/`tool_use` on the consumer
+  wire.
 
 Every request, redacted body, dispatch record and digest is written to the
 evidence directory, including `summary.json`.
+
+### Runnable MCP fixture
+
+The nonce gate needs the fixture, reachable from the **runner** (the agent calls
+it) and from the machine running the gate (it reads the invocation log):
+
+    go build -o /tmp/pb-mcp ./internal/e2e/acpqualification/mcpfixture
+    /tmp/pb-mcp -addr 0.0.0.0:8931
+
+Register it with the runner as an HTTP MCP server named `nonce-tool` pointed at
+`http://<fixture-host>:8931/mcp`, and enable that name in the provider's approved
+MCP list. `GET /invocations` returns the recorded calls; the fixture logs only
+invocation counts, never the secrets.

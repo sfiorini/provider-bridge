@@ -17,14 +17,20 @@
 //   - a mixed wrapper, where the same Messages request must instead be served by
 //     the eligible HTTP member with zero agent turns;
 //   - count_tokens, which must never start an agent turn;
-//   - one real read-only HTTP MCP tool invocation, correlated by a fresh nonce
-//     between the MCP fixture server and the model answer.
+//   - one real read-only HTTP MCP tool invocation, correlated by a secret nonce
+//     the FIXTURE generates at tool-call time: the nonce is never in the prompt,
+//     so only a real tool execution can put it in the model's answer.
 //
-// Correlation uses the bridge's structured JSON log: every dispatched ACP turn
-// logs `msg="acp turn dispatch"` with the pinned runner, profile, credential
-// generation and the exact model option. The harness asserts the exact number
-// and coordinates of those dispatches, so a mock, an HTTP success or a "skipped"
-// ACP member cannot satisfy the gate, and a rejected request proves zero turns.
+// Correlation is per request, not aggregate. Every request sends its own
+// `X-Provider-Bridge-Request-Id`; the bridge carries that id on every line an ACP
+// turn produces — `msg="acp turn dispatch"` before the RPC, `msg="acp turn
+// started"` for the runner acknowledgement (runner generation and the model
+// option the agent actually applied) and `msg="acp turn result"` for the single
+// terminal outcome — together with the pinned runner, profile, credential
+// generation and exact model option. The harness asserts, request by request,
+// exactly one such chain for a served request and ZERO for every rejected,
+// HTTP-served or count_tokens request, so a mock, an HTTP success or a "skipped"
+// ACP member cannot satisfy the gate.
 //
 // The harness deliberately fails instead of skipping when it is selected with
 // `go test -tags=e2e ./internal/e2e/acpqualification -run '^TestRealAgentWires$'`
@@ -36,6 +42,7 @@ package acpqualification_test
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -67,7 +74,6 @@ const (
 	envCredential     = "PB_ACP_QUALIFY_CREDENTIAL_VERSION"
 	envWireOut        = "PB_ACP_QUALIFY_OUT"
 	envBridgeLog      = "PB_ACP_QUALIFY_BRIDGE_LOG"
-	envMCPNonceURL    = "PB_ACP_QUALIFY_MCP_NONCE_URL"
 	envMCPInvocation  = "PB_ACP_QUALIFY_MCP_INVOCATION_URL"
 	envMCPServer      = "PB_ACP_QUALIFY_MCP_SERVER"
 	envMCPPrompt      = "PB_ACP_QUALIFY_MCP_PROMPT"
@@ -94,7 +100,6 @@ type wiresEnv struct {
 	Credential     uint64
 	OutDir         string
 	BridgeLog      string
-	MCPNonceURL    string
 	MCPInvocation  string
 	MCPServer      string
 	MCPPrompt      string
@@ -236,9 +241,9 @@ func TestRealAgentWires(t *testing.T) {
 	records = append(records, nonceRecord)
 
 	// --- Correlate the consumer wire with the turns the bridge dispatched -----
-	dispatches := harness.requireDispatches(cfg)
+	turns := harness.requireDispatches(cfg, records)
 
-	harness.writeSummary(records, dispatches, nonce)
+	harness.writeSummary(records, turns, nonce)
 }
 
 // requireWiresEnv validates the opt-in environment. A missing coordinate fails
@@ -257,7 +262,6 @@ func requireWiresEnv(t *testing.T) wiresEnv {
 		Profile:        strings.TrimSpace(os.Getenv(envProfile)),
 		Instance:       strings.TrimSpace(os.Getenv(envInstance)),
 		BridgeLog:      strings.TrimSpace(os.Getenv(envBridgeLog)),
-		MCPNonceURL:    strings.TrimSpace(os.Getenv(envMCPNonceURL)),
 		MCPInvocation:  strings.TrimSpace(os.Getenv(envMCPInvocation)),
 		MCPServer:      strings.TrimSpace(os.Getenv(envMCPServer)),
 		MCPPrompt:      os.Getenv(envMCPPrompt),
@@ -279,7 +283,6 @@ func requireWiresEnv(t *testing.T) wiresEnv {
 		envInstance:      cfg.Instance,
 		envCredential:    strings.TrimSpace(os.Getenv(envCredential)),
 		envBridgeLog:     cfg.BridgeLog,
-		envMCPNonceURL:   cfg.MCPNonceURL,
 		envMCPInvocation: cfg.MCPInvocation,
 		envMCPServer:     cfg.MCPServer,
 		envMCPPrompt:     cfg.MCPPrompt,
@@ -299,8 +302,9 @@ func requireWiresEnv(t *testing.T) wiresEnv {
 		}
 		t.Skipf("qualification deployment absent (package sweep): %s", message)
 	}
-	if !strings.Contains(cfg.MCPPrompt, "{nonce}") {
-		t.Fatalf("%s must contain the {nonce} placeholder", envMCPPrompt)
+	if strings.Contains(cfg.MCPPrompt, "{nonce}") {
+		t.Fatalf("%s must NOT contain a nonce placeholder: the tool result must be a secret the "+
+			"fixture generates at call time, so echoing it can only prove a real invocation", envMCPPrompt)
 	}
 	version, err := strconv.ParseUint(strings.TrimSpace(os.Getenv(envCredential)), 10, 64)
 	if err != nil || version == 0 {
@@ -376,9 +380,13 @@ func requireCapProof(t *testing.T, cfg wiresEnv) {
 
 // acpWireCase is one recorded request/response pair.
 type acpWireCase struct {
-	Name        string          `json:"name"`
-	Endpoint    string          `json:"endpoint"`
-	Model       string          `json:"model"`
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
+	Model    string `json:"model"`
+	// RequestID is the correlation id sent with this request. The bridge logs it
+	// on every line the request's ACP turn produces, so the gate can prove which
+	// requests started a turn - and that a rejected request started none.
+	RequestID   string          `json:"request_id"`
 	Streaming   bool            `json:"streaming"`
 	Request     json.RawMessage `json:"request"`
 	Status      int             `json:"status"`
@@ -390,9 +398,18 @@ type acpWireCase struct {
 	Note string `json:"note"`
 }
 
+// gateT is the part of *testing.T the assertions use. It is an interface so a
+// self-test can run an assertion against a recorder and REQUIRE it to fail: a
+// gate assertion that never fails is worse than no assertion at all.
+type gateT interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Logf(format string, args ...any)
+}
+
 // acpWireHarness performs and records the qualification requests.
 type acpWireHarness struct {
-	t      *testing.T
+	t      gateT
 	cfg    wiresEnv
 	client *http.Client
 }
@@ -404,8 +421,10 @@ func (h *acpWireHarness) post(endpoint, label, model string, stream bool, body [
 	if err != nil {
 		h.t.Fatalf("build %s request: %v", endpoint, err)
 	}
+	requestID := newWireRequestID()
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+	request.Header.Set(wireCorrelationHeader, requestID)
 	if stream {
 		request.Header.Set("Accept", "text/event-stream")
 	}
@@ -422,6 +441,7 @@ func (h *acpWireHarness) post(endpoint, label, model string, stream bool, body [
 	record := acpWireCase{
 		Name:        fmt.Sprintf("%s/%s", strings.TrimPrefix(endpoint, "/v1/"), label),
 		Endpoint:    endpoint,
+		RequestID:   requestID,
 		Model:       model,
 		Streaming:   stream,
 		Request:     json.RawMessage(body),
@@ -525,7 +545,7 @@ type sseFrame struct {
 }
 
 // parseSSE splits an SSE body into frames, preserving order.
-func parseSSE(t *testing.T, body string) []sseFrame {
+func parseSSE(t gateT, body string) []sseFrame {
 	t.Helper()
 	var frames []sseFrame
 	for _, block := range strings.Split(body, "\n\n") {
@@ -556,7 +576,7 @@ func parseSSE(t *testing.T, body string) []sseFrame {
 }
 
 // decodeFrame decodes an SSE frame's JSON data.
-func decodeFrame(t *testing.T, frame sseFrame) map[string]any {
+func decodeFrame(t gateT, frame sseFrame) map[string]any {
 	t.Helper()
 	if frame.Data == "" || frame.Data == "[DONE]" {
 		return nil
@@ -568,9 +588,11 @@ func decodeFrame(t *testing.T, frame sseFrame) map[string]any {
 	return payload
 }
 
-// requireResponsesStream asserts the exact Responses lifecycle: one created, one
-// in_progress after it, item lifecycle before the deltas, deltas that add up to
-// the terminal output_text, and exactly one successful terminal.
+// requireResponsesStream asserts the exact Responses lifecycle, typed event by
+// typed event: one created, one in_progress after it, then the item and content
+// part lifecycle before the deltas, deltas that add up to the terminal
+// output_text, a done event for the text AND for the part carrying the complete
+// text, and exactly one successful terminal as the last frame.
 func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string) {
 	h.t.Helper()
 	frames := parseSSE(h.t, record.Body)
@@ -582,6 +604,9 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	var deltas strings.Builder
 	var terminal map[string]any
 	var terminalIndex int
+	var partAdded, partDone *contentPartFrame
+	var textDone string
+	var itemDone *outputItemFrame
 	for index, frame := range frames {
 		payload := decodeFrame(h.t, frame)
 		event := frame.Event
@@ -590,12 +615,46 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 				event = typ
 			}
 		}
+		// Typed events: the payload must name itself. A frame whose type
+		// disagrees with its event name is a protocol bug, not a variant.
+		if payload != nil {
+			if typ, _ := payload["type"].(string); typ != "" && typ != event {
+				h.t.Fatalf("%s frame event %q carries type %q (data=%s)", record.Name, event, typ, frame.Data)
+			}
+		}
 		counts[event]++
 		order = append(order, event)
 		switch event {
 		case "response.output_text.delta":
 			delta, _ := payload["delta"].(string)
 			deltas.WriteString(delta)
+		case "response.output_text.done":
+			textDone, _ = payload["text"].(string)
+		case "response.content_part.added", "response.content_part.done":
+			part := &contentPartFrame{}
+			if raw, ok := payload["part"].(map[string]any); ok {
+				part.Type, _ = raw["type"].(string)
+				part.Text, _ = raw["text"].(string)
+			}
+			if event == "response.content_part.added" {
+				partAdded = part
+			} else {
+				partDone = part
+			}
+		case "response.output_item.done":
+			item := &outputItemFrame{}
+			if raw, ok := payload["item"].(map[string]any); ok {
+				item.Type, _ = raw["type"].(string)
+				item.Status, _ = raw["status"].(string)
+				if content, ok := raw["content"].([]any); ok {
+					for _, entry := range content {
+						part, _ := entry.(map[string]any)
+						text, _ := part["text"].(string)
+						item.Text += text
+					}
+				}
+			}
+			itemDone = item
 		case "response.completed", "response.incomplete", "response.failed":
 			if terminal != nil {
 				h.t.Fatalf("%s emitted more than one terminal (%v)", record.Name, order)
@@ -613,18 +672,67 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	if order[0] != "response.created" {
 		h.t.Fatalf("%s first frame = %q, want response.created (%v)", record.Name, order[0], order)
 	}
-	createdAt := indexOf(order, "response.created")
-	inProgressAt := indexOf(order, "response.in_progress")
-	if inProgressAt < createdAt {
-		h.t.Fatalf("%s in_progress precedes created (%v)", record.Name, order)
+	// Typed lifecycle positions, in the order the Responses contract defines.
+	positions := map[string]int{}
+	for _, event := range []string{
+		"response.created",
+		"response.in_progress",
+		"response.output_item.added",
+		"response.content_part.added",
+		"response.output_text.delta",
+		"response.output_text.done",
+		"response.content_part.done",
+		"response.output_item.done",
+		"response.completed",
+	} {
+		position := indexOf(order, event)
+		if position < 0 {
+			h.t.Fatalf("%s is missing %q (%v)", record.Name, event, order)
+		}
+		positions[event] = position
 	}
-	addedAt := indexOf(order, "response.output_item.added")
-	deltaAt := indexOf(order, "response.output_text.delta")
-	if addedAt < 0 || deltaAt < 0 {
-		h.t.Fatalf("%s is missing item lifecycle or deltas (%v)", record.Name, order)
+	previous := -1
+	for _, event := range []string{
+		"response.created",
+		"response.in_progress",
+		"response.output_item.added",
+		"response.content_part.added",
+		"response.output_text.delta",
+		"response.output_text.done",
+		"response.content_part.done",
+		"response.output_item.done",
+		"response.completed",
+	} {
+		if positions[event] <= previous {
+			h.t.Fatalf("%s emitted %q out of order (%v)", record.Name, event, order)
+		}
+		previous = positions[event]
 	}
-	if addedAt > deltaAt {
-		h.t.Fatalf("%s emitted text before the output item was added (%v)", record.Name, order)
+	if counts["response.content_part.added"] != 1 || counts["response.content_part.done"] != 1 {
+		h.t.Fatalf("%s content_part added/done = %d/%d, want 1/1 (%v)",
+			record.Name, counts["response.content_part.added"], counts["response.content_part.done"], order)
+	}
+	if counts["response.output_text.done"] != 1 || counts["response.output_item.done"] != 1 {
+		h.t.Fatalf("%s output_text.done/output_item.done = %d/%d, want 1/1 (%v)",
+			record.Name, counts["response.output_text.done"], counts["response.output_item.done"], order)
+	}
+	if partAdded == nil || partAdded.Type != "output_text" {
+		h.t.Fatalf("%s content_part.added = %+v, want an output_text part", record.Name, partAdded)
+	}
+	if partDone == nil || partDone.Type != "output_text" {
+		h.t.Fatalf("%s content_part.done = %+v, want an output_text part", record.Name, partDone)
+	}
+	if partDone.Text != deltas.String() {
+		h.t.Fatalf("%s content_part.done text = %q, want the complete %q", record.Name, partDone.Text, deltas.String())
+	}
+	if textDone != deltas.String() {
+		h.t.Fatalf("%s output_text.done text = %q, want the complete %q", record.Name, textDone, deltas.String())
+	}
+	if itemDone == nil || itemDone.Type != "message" || itemDone.Status != "completed" {
+		h.t.Fatalf("%s output_item.done = %+v, want a completed message item", record.Name, itemDone)
+	}
+	if itemDone.Text != deltas.String() {
+		h.t.Fatalf("%s output_item.done content = %q, want the complete %q", record.Name, itemDone.Text, deltas.String())
 	}
 	if terminal == nil {
 		h.t.Fatalf("%s ended without a terminal event (%v)", record.Name, order)
@@ -652,6 +760,19 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	if terminalIndex != len(frames)-1 {
 		h.t.Fatalf("%s emitted frames after the terminal: %v", record.Name, order[terminalIndex+1:])
 	}
+}
+
+// contentPartFrame is the part carried by a content_part event.
+type contentPartFrame struct {
+	Type string
+	Text string
+}
+
+// outputItemFrame is the item carried by an output_item.done event.
+type outputItemFrame struct {
+	Type   string
+	Status string
+	Text   string
 }
 
 // requireChatCompletion asserts a collected Chat completion with the public model.
@@ -727,7 +848,10 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 			continue
 		}
 		if payload["object"] != "chat.completion.chunk" {
-			h.t.Fatalf("%s chunk object = %v, want chat.completion.chunk", record.Name, payload["object"])
+			h.t.Fatalf("%s chunk object = %v, want chat.completion.chunk (data=%s)", record.Name, payload["object"], frame.Data)
+		}
+		if created, _ := payload["created"].(float64); created <= 0 {
+			h.t.Fatalf("%s chunk has no created timestamp (data=%s)", record.Name, frame.Data)
 		}
 		if payload["model"] != model {
 			h.t.Fatalf("%s chunk model = %v, want %q", record.Name, payload["model"], model)
@@ -743,8 +867,15 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 		}
 		choices, _ := payload["choices"].([]any)
 		if len(choices) == 0 {
-			if _, hasUsage := payload["usage"]; !hasUsage {
+			usage, hasUsage := payload["usage"].(map[string]any)
+			if !hasUsage {
 				h.t.Fatalf("%s emitted an empty-choices chunk without usage", record.Name)
+			}
+			// The usage-only chunk reports the verified wire counts as numbers.
+			for _, field := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
+				if _, ok := usage[field].(float64); !ok {
+					h.t.Fatalf("%s usage-only chunk has no numeric %s (usage=%v)", record.Name, field, usage)
+				}
 			}
 			usageChunks++
 			usageAt = index
@@ -754,6 +885,9 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 			h.t.Fatalf("%s chunk choices = %d, want 1", record.Name, len(choices))
 		}
 		choice, _ := choices[0].(map[string]any)
+		if choiceIndex, _ := choice["index"].(float64); choiceIndex != 0 {
+			h.t.Fatalf("%s choice index = %v, want 0", record.Name, choiceIndex)
+		}
 		delta, _ := choice["delta"].(map[string]any)
 		if role, _ := delta["role"].(string); role != "" {
 			if role != "assistant" {
@@ -841,29 +975,29 @@ func (h *acpWireHarness) requireMessagesTruncation(record acpWireCase, model str
 // MCP nonce fixture
 // ============================================================================
 
-// mcpNonce fetches one fresh nonce from the MCP fixture server.
-func (h *acpWireHarness) mcpNonce() string {
-	h.t.Helper()
-	response, err := h.client.Get(h.cfg.MCPNonceURL)
-	if err != nil {
-		h.t.Fatalf("fetch MCP nonce: %v", err)
+// wireCorrelationHeader is the per-request correlation header the bridge logs.
+const wireCorrelationHeader = "X-Provider-Bridge-Request-Id"
+
+// newWireRequestID builds a unique correlation id for one gate request.
+func newWireRequestID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("qual-%d", time.Now().UnixNano())
 	}
-	defer response.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
-	if response.StatusCode != http.StatusOK {
-		h.t.Fatalf("MCP nonce endpoint status = %d (body=%s)", response.StatusCode, payload)
-	}
-	var decoded struct {
-		Nonce string `json:"nonce"`
-	}
-	if err := json.Unmarshal(payload, &decoded); err != nil || decoded.Nonce == "" {
-		h.t.Fatalf("MCP nonce endpoint returned no nonce (body=%s)", payload)
-	}
-	return decoded.Nonce
+	return "qual-" + hex.EncodeToString(buf[:])
 }
 
-// mcpInvocations lists the nonces the read-only MCP tool has been asked for.
-func (h *acpWireHarness) mcpInvocations() []string {
+// mcpInvocation is one real tool invocation recorded by the fixture. The nonce
+// is produced by the TOOL, never by the harness, so its presence in the model's
+// answer proves the tool ran.
+type mcpInvocation struct {
+	ID    string `json:"id"`
+	Nonce string `json:"nonce"`
+	Tool  string `json:"tool,omitempty"`
+}
+
+// mcpInvocations lists the invocations the fixture has recorded, in order.
+func (h *acpWireHarness) mcpInvocations() []mcpInvocation {
 	h.t.Helper()
 	response, err := h.client.Get(h.cfg.MCPInvocation)
 	if err != nil {
@@ -875,31 +1009,34 @@ func (h *acpWireHarness) mcpInvocations() []string {
 		h.t.Fatalf("MCP invocation endpoint status = %d (body=%s)", response.StatusCode, payload)
 	}
 	var decoded struct {
-		Invocations []struct {
-			Nonce string `json:"nonce"`
-		} `json:"invocations"`
+		Invocations []mcpInvocation `json:"invocations"`
 	}
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		h.t.Fatalf("decode MCP invocation log: %v (body=%s)", err, payload)
 	}
-	seen := make([]string, 0, len(decoded.Invocations))
 	for _, invocation := range decoded.Invocations {
-		if invocation.Nonce != "" {
-			seen = append(seen, invocation.Nonce)
+		if invocation.ID == "" || invocation.Nonce == "" {
+			h.t.Fatalf("MCP invocation %+v has no id/nonce: the fixture must identify every call", invocation)
 		}
 	}
-	return seen
+	return decoded.Invocations
 }
 
 // requireMCPNonce drives one real read-only MCP tool invocation and correlates it
-// with the model answer: the tool must run exactly once for this nonce, the model
-// must report the nonce it fetched, and no tool traffic may leak onto the
+// with the model answer. The fixture generates the nonce when the tool is CALLED
+// and records it against a fresh invocation id; the prompt never contains it.
+// Exactly one new invocation must appear, its nonce must reach the model answer,
+// the nonce must be absent from the prompt, and no tool traffic may leak onto the
 // consumer wire.
 func (h *acpWireHarness) requireMCPNonce(cfg wiresEnv) (acpWireCase, string) {
 	h.t.Helper()
-	nonce := h.mcpNonce()
 	before := h.mcpInvocations()
-	prompt := strings.ReplaceAll(cfg.MCPPrompt, "{nonce}", nonce)
+	seen := make(map[string]struct{}, len(before))
+	for _, invocation := range before {
+		seen[invocation.ID] = struct{}{}
+	}
+	// The prompt names the tool and asks for its output; it carries no secret.
+	prompt := cfg.MCPPrompt
 	body, _ := json.Marshal(map[string]any{
 		"model":    cfg.Wrapper,
 		"messages": []map[string]any{{"role": "user", "content": prompt}},
@@ -909,29 +1046,28 @@ func (h *acpWireHarness) requireMCPNonce(cfg wiresEnv) (acpWireCase, string) {
 		h.t.Fatalf("MCP nonce turn status = %d, want 200 (body=%s)", record.Status, record.Body)
 	}
 	h.requireChatCompletion(record, cfg.Wrapper)
-	if !strings.Contains(record.Body, nonce) {
-		h.t.Fatalf("the model answer does not report the nonce %q: the MCP tool result never reached it (body=%s)",
-			nonce, record.Body)
-	}
 	if strings.Contains(record.Body, "tool_calls") || strings.Contains(record.Body, "tool_use") {
 		h.t.Fatalf("agent MCP traffic leaked onto the consumer wire (body=%s)", record.Body)
 	}
+
 	after := h.mcpInvocations()
-	count := 0
-	for _, seen := range after {
-		if seen == nonce {
-			count++
+	var fresh []mcpInvocation
+	for _, invocation := range after {
+		if _, existed := seen[invocation.ID]; !existed {
+			fresh = append(fresh, invocation)
 		}
 	}
-	previous := 0
-	for _, seen := range before {
-		if seen == nonce {
-			previous++
-		}
+	if len(fresh) != 1 {
+		h.t.Fatalf("the read-only MCP tool recorded %d new invocation(s), want exactly 1 (invocations=%d)",
+			len(fresh), len(after))
 	}
-	if count-previous != 1 {
-		h.t.Fatalf("the read-only MCP tool ran for nonce %q %d times, want exactly 1 (invocations=%d)",
-			nonce, count-previous, len(after))
+	nonce := fresh[0].Nonce
+	if strings.Contains(prompt, nonce) {
+		h.t.Fatalf("the fixture nonce %q was already in the prompt: echoing it cannot prove a tool call", nonce)
+	}
+	if !strings.Contains(record.Body, nonce) {
+		h.t.Fatalf("the model answer does not report the tool's secret nonce %q: the MCP tool result never reached it (body=%s)",
+			nonce, record.Body)
 	}
 	return record, nonce
 }
@@ -940,32 +1076,49 @@ func (h *acpWireHarness) requireMCPNonce(cfg wiresEnv) (acpWireCase, string) {
 // Bridge turn evidence
 // ============================================================================
 
-// turnDispatch is one `acp turn dispatch` line from the bridge's JSON log.
-type turnDispatch struct {
+// bridgeTurnLine is one structured bridge log line about an ACP turn. The three
+// messages (dispatch, started, result) share this shape so the gate can join them
+// on turn_id and request_id.
+type bridgeTurnLine struct {
 	Msg                  string   `json:"msg"`
 	RequestModel         string   `json:"request_model"`
+	RequestID            string   `json:"request_id"`
 	TurnID               string   `json:"turn_id"`
 	Provider             string   `json:"provider"`
 	Offer                string   `json:"offer"`
 	RunnerID             string   `json:"runner_id"`
+	RunnerGeneration     uint64   `json:"runner_generation"`
 	ProfileID            string   `json:"profile_id"`
 	InstanceID           string   `json:"instance_id"`
 	CredentialVersion    uint64   `json:"credential_version"`
 	CredentialGeneration string   `json:"credential_generation"`
 	ModelOption          string   `json:"model_option"`
+	AppliedModelOption   string   `json:"applied_model_option"`
 	MCP                  []string `json:"mcp"`
 	Stream               bool     `json:"stream"`
+	Outcome              string   `json:"outcome"`
+	StopReason           string   `json:"stop_reason"`
+	UsageReported        bool     `json:"usage_reported"`
+	UsageSource          string   `json:"usage_source"`
 }
 
-// loadDispatches reads the bridge JSON log and returns the ACP dispatches.
-func loadDispatches(t *testing.T, path string) []turnDispatch {
+// turnEvidence is the joined dispatch → acknowledgement → result chain of one
+// runner turn.
+type turnEvidence struct {
+	Dispatch bridgeTurnLine
+	Started  *bridgeTurnLine
+	Result   *bridgeTurnLine
+}
+
+// loadTurnLines reads the bridge JSON log and returns every ACP turn line.
+func loadTurnLines(t gateT, path string) []bridgeTurnLine {
 	t.Helper()
 	file, err := os.Open(path)
 	if err != nil {
 		t.Fatalf("open bridge log %s: %v", path, err)
 	}
 	defer file.Close()
-	var out []turnDispatch
+	var out []bridgeTurnLine
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
@@ -973,11 +1126,12 @@ func loadDispatches(t *testing.T, path string) []turnDispatch {
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var entry turnDispatch
+		var entry bridgeTurnLine
 		if err := json.Unmarshal(line, &entry); err != nil {
 			continue
 		}
-		if entry.Msg == "acp turn dispatch" {
+		switch entry.Msg {
+		case "acp turn dispatch", "acp turn started", "acp turn result":
 			out = append(out, entry)
 		}
 	}
@@ -987,112 +1141,233 @@ func loadDispatches(t *testing.T, path string) []turnDispatch {
 	return out
 }
 
-// requireDispatches asserts the exact dispatches behind the wire matrix: one per
-// ACP-eligible request, the pinned runner/profile/credential generation on every
-// one, the exact model option, and zero turns for the rejected and mixed
-// requests.
-func (h *acpWireHarness) requireDispatches(cfg wiresEnv) []turnDispatch {
-	h.t.Helper()
-	dispatches := loadDispatches(h.t, cfg.BridgeLog)
-	// The matrix sends, per public ACP target, a Responses and a Chat request in
-	// both modes: 2 targets x 2 endpoints x 2 modes = 8 turns, plus the MCP nonce
-	// turn. Rejected Messages requests, count_tokens and the mixed/HTTP fallbacks
-	// must add zero.
-	expected := map[string]map[bool]int{}
-	add := func(model string, stream bool, count int) {
-		if expected[model] == nil {
-			expected[model] = map[bool]int{}
+// joinTurnEvidence joins the three lines per turn and refuses an incomplete
+// chain: a dispatched turn must be acknowledged and must reach a terminal.
+func joinTurnEvidence(t gateT, lines []bridgeTurnLine) map[string]*turnEvidence {
+	t.Helper()
+	turns := map[string]*turnEvidence{}
+	for _, line := range lines {
+		if line.TurnID == "" {
+			t.Fatalf("%s line has no turn_id", line.Msg)
 		}
-		expected[model][stream] += count
-	}
-	add(cfg.Wrapper, false, 2) // Responses collected + Chat collected
-	add(cfg.Wrapper, true, 2)  // Responses streaming + Chat streaming
-	add(cfg.Slug, false, 2)
-	add(cfg.Slug, true, 2)
-	add(cfg.Wrapper, false, 1) // MCP nonce turn
-
-	total := 0
-	for _, modes := range expected {
-		for _, count := range modes {
-			total += count
+		if line.RequestID == "" {
+			t.Fatalf("turn %s %s line has no request_id: turns must be attributable to a request", line.TurnID, line.Msg)
 		}
-	}
-	if len(dispatches) != total {
-		h.t.Fatalf("bridge dispatched %d ACP turns, want exactly %d for this matrix: "+
-			"a rejected or mixed/HTTP request started an agent turn, or a request never reached its ACP member",
-			len(dispatches), total)
-	}
-	got := map[string]map[bool]int{}
-	for _, dispatch := range dispatches {
-		if dispatch.RunnerID != cfg.RunnerID {
-			h.t.Fatalf("turn %s ran on runner %q, want the pinned %q", dispatch.TurnID, dispatch.RunnerID, cfg.RunnerID)
+		entry := turns[line.TurnID]
+		if entry == nil {
+			entry = &turnEvidence{}
+			turns[line.TurnID] = entry
 		}
-		if dispatch.ProfileID != cfg.Profile {
-			h.t.Fatalf("turn %s used profile %q, want %q", dispatch.TurnID, dispatch.ProfileID, cfg.Profile)
-		}
-		if dispatch.InstanceID != cfg.Instance {
-			h.t.Fatalf("turn %s used credential instance %q, want %q", dispatch.TurnID, dispatch.InstanceID, cfg.Instance)
-		}
-		if dispatch.CredentialVersion != cfg.Credential {
-			h.t.Fatalf("turn %s used credential version %d, want %d", dispatch.TurnID, dispatch.CredentialVersion, cfg.Credential)
-		}
-		if dispatch.CredentialGeneration == "" || dispatch.CredentialGeneration == "none" {
-			h.t.Fatalf("turn %s has no credential generation scope: an ACP credential must scope its health state", dispatch.TurnID)
-		}
-		if dispatch.ModelOption != cfg.ModelOption {
-			h.t.Fatalf("turn %s requested model option %q, want the qualified %q", dispatch.TurnID, dispatch.ModelOption, cfg.ModelOption)
-		}
-		if len(dispatch.MCP) == 0 {
-			h.t.Fatalf("turn %s negotiated no MCP server; the administrator-approved servers must be presented", dispatch.TurnID)
-		}
-		if dispatch.RequestModel == cfg.Mixed || dispatch.RequestModel == cfg.HTTPModel {
-			h.t.Fatalf("turn %s ran for %q, which must be served by an HTTP member", dispatch.TurnID, dispatch.RequestModel)
-		}
-		// The MCP nonce turn is attributed to the wrapper in collected mode and
-		// carries the approved MCP server; both are counted separately so the
-		// per-model totals below stay exact.
-		if got[dispatch.RequestModel] == nil {
-			got[dispatch.RequestModel] = map[bool]int{}
-		}
-		got[dispatch.RequestModel][dispatch.Stream]++
-	}
-	for model, modes := range got {
-		for stream, count := range modes {
-			if expected[model][stream] != count {
-				h.t.Fatalf("bridge dispatched %d turn(s) for model=%q stream=%v, want %d",
-					count, model, stream, expected[model][stream])
+		copied := line
+		switch line.Msg {
+		case "acp turn dispatch":
+			if entry.Dispatch.TurnID != "" {
+				t.Fatalf("turn %s was dispatched twice", line.TurnID)
 			}
-		}
-	}
-	approvedMCP := false
-	for _, dispatch := range dispatches {
-		for _, name := range dispatch.MCP {
-			if name == cfg.MCPServer {
-				approvedMCP = true
+			entry.Dispatch = copied
+		case "acp turn started":
+			if entry.Started != nil {
+				t.Fatalf("turn %s was acknowledged twice", line.TurnID)
 			}
+			entry.Started = &copied
+		case "acp turn result":
+			if entry.Result != nil {
+				t.Fatalf("turn %s produced two terminal results", line.TurnID)
+			}
+			entry.Result = &copied
 		}
 	}
-	if !approvedMCP {
-		h.t.Fatalf("no dispatch presented the administrator-approved MCP server %q (approved: %v)", cfg.MCPServer, mcpNames(dispatches))
+	for turnID, entry := range turns {
+		if entry.Dispatch.TurnID == "" {
+			t.Fatalf("turn %s has no dispatch line", turnID)
+		}
+		if entry.Started == nil {
+			t.Fatalf("turn %s was never acknowledged by the runner", turnID)
+		}
+		if entry.Result == nil {
+			t.Fatalf("turn %s has no terminal outcome", turnID)
+		}
+		if entry.Started.RequestID != entry.Dispatch.RequestID || entry.Result.RequestID != entry.Dispatch.RequestID {
+			t.Fatalf("turn %s correlates to different requests (dispatch=%q started=%q result=%q)", turnID,
+				entry.Dispatch.RequestID, entry.Started.RequestID, entry.Result.RequestID)
+		}
 	}
-	return dispatches
+	return turns
 }
 
-// mcpNames lists every MCP server name any dispatch presented.
-func mcpNames(dispatches []turnDispatch) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, dispatch := range dispatches {
-		for _, name := range dispatch.MCP {
-			if _, dup := seen[name]; dup {
-				continue
-			}
-			seen[name] = struct{}{}
-			out = append(out, name)
+// requireDispatches asserts the exact turn per request: one correlated
+// dispatch/acknowledgement/terminal chain for every request an ACP member served,
+// and ZERO turns for every request the bridge rejected, answered over HTTP or
+// counted locally. Expected counts are derived from the branch this run takes
+// (a cap-proof artifact makes the Messages fixtures ACP-eligible).
+func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) []turnEvidence {
+	h.t.Helper()
+	turns := joinTurnEvidence(h.t, loadTurnLines(h.t, cfg.BridgeLog))
+
+	byRequest := map[string][]*turnEvidence{}
+	for _, entry := range turns {
+		byRequest[entry.Dispatch.RequestID] = append(byRequest[entry.Dispatch.RequestID], entry)
+	}
+
+	expectedTurns := 0
+	for _, record := range records {
+		expected, stream := h.expectedTurns(cfg, record)
+		expectedTurns += expected
+		got := byRequest[record.RequestID]
+		if len(got) != expected {
+			h.t.Fatalf("%s (model=%q stream=%v) produced %d ACP turn(s), want %d: %s",
+				record.Name, record.Model, record.Streaming, len(got), expected,
+				turnAttributionHint(record, got))
+		}
+		if expected == 0 {
+			continue
+		}
+		if expected > 1 {
+			h.t.Fatalf("%s expects %d turns; the gate only models one turn per request", record.Name, expected)
+		}
+		entry := got[0]
+		if entry.Dispatch.RequestModel != record.Model {
+			h.t.Fatalf("%s turn was attributed to request_model %q, want %q",
+				record.Name, entry.Dispatch.RequestModel, record.Model)
+		}
+		if entry.Dispatch.Stream != stream {
+			h.t.Fatalf("%s turn ran with stream=%v, want %v", record.Name, entry.Dispatch.Stream, stream)
+		}
+		h.requireTurnCoordinates(cfg, entry)
+	}
+
+	if len(turns) != expectedTurns {
+		h.t.Fatalf("bridge logged %d ACP turn(s), want exactly %d for this branch (cap_proven=%v): "+
+			"an unattributed turn ran, or a served request never reached its ACP member",
+			len(turns), expectedTurns, cfg.CapProven)
+	}
+	return turnEvidenceSlice(turns)
+}
+
+// expectedTurns derives the turn count one recorded request must produce.
+func (h *acpWireHarness) expectedTurns(cfg wiresEnv, record acpWireCase) (int, bool) {
+	if record.Endpoint == "/v1/messages/count_tokens" {
+		return 0, false
+	}
+	acpModel := record.Model == cfg.Wrapper || record.Model == cfg.Slug
+	switch record.Endpoint {
+	case "/v1/responses", "/v1/chat/completions":
+		if acpModel {
+			return 1, record.Streaming
+		}
+		return 0, false
+	case "/v1/messages":
+		// The approved release branch refuses Messages for ACP members until a
+		// shipping artifact proves per-turn output caps. With that proof the two
+		// ACP models serve Messages through a real turn; a mixed wrapper and the
+		// HTTP model never do.
+		if acpModel && cfg.CapProven {
+			return 1, record.Streaming
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// requireTurnCoordinates asserts the pinned identity of one turn end to end:
+// dispatch, runner acknowledgement and terminal outcome must agree, and the
+// agent must have APPLIED the requested model option.
+func (h *acpWireHarness) requireTurnCoordinates(cfg wiresEnv, entry *turnEvidence) {
+	h.t.Helper()
+	dispatch := entry.Dispatch
+	started := *entry.Started
+	result := *entry.Result
+
+	if dispatch.RunnerID != cfg.RunnerID {
+		h.t.Fatalf("turn %s ran on runner %q, want the pinned %q", dispatch.TurnID, dispatch.RunnerID, cfg.RunnerID)
+	}
+	if dispatch.ProfileID != cfg.Profile {
+		h.t.Fatalf("turn %s used profile %q, want %q", dispatch.TurnID, dispatch.ProfileID, cfg.Profile)
+	}
+	if dispatch.InstanceID != cfg.Instance {
+		h.t.Fatalf("turn %s used credential instance %q, want %q", dispatch.TurnID, dispatch.InstanceID, cfg.Instance)
+	}
+	if dispatch.CredentialVersion != cfg.Credential {
+		h.t.Fatalf("turn %s used credential version %d, want %d", dispatch.TurnID, dispatch.CredentialVersion, cfg.Credential)
+	}
+	if dispatch.CredentialGeneration == "" || dispatch.CredentialGeneration == "none" {
+		h.t.Fatalf("turn %s has no credential generation scope: an ACP credential must scope its health state", dispatch.TurnID)
+	}
+	if dispatch.ModelOption != cfg.ModelOption {
+		h.t.Fatalf("turn %s requested model option %q, want the qualified %q", dispatch.TurnID, dispatch.ModelOption, cfg.ModelOption)
+	}
+	if len(dispatch.MCP) == 0 {
+		h.t.Fatalf("turn %s negotiated no MCP server; the administrator-approved servers must be presented", dispatch.TurnID)
+	}
+	if !containsString(dispatch.MCP, cfg.MCPServer) {
+		h.t.Fatalf("turn %s did not present the approved MCP server %q (presented: %v)",
+			dispatch.TurnID, cfg.MCPServer, dispatch.MCP)
+	}
+
+	// The runner ACKNOWLEDGEMENT is the only proof of what the agent applied.
+	if started.RunnerGeneration == 0 {
+		h.t.Fatalf("turn %s acknowledgement reports no runner generation", dispatch.TurnID)
+	}
+	if started.AppliedModelOption != "" && started.AppliedModelOption != cfg.ModelOption {
+		h.t.Fatalf("turn %s had model option %q applied by the agent, want %q",
+			dispatch.TurnID, started.AppliedModelOption, cfg.ModelOption)
+	}
+	if started.ProfileID != dispatch.ProfileID || started.InstanceID != dispatch.InstanceID ||
+		started.CredentialVersion != dispatch.CredentialVersion || started.RunnerID != dispatch.RunnerID {
+		h.t.Fatalf("turn %s acknowledgement coordinates %+v disagree with the dispatch", dispatch.TurnID, started)
+	}
+
+	// The terminal outcome must be a real success, and the usage provenance must
+	// never be the agent's context-window diagnostic.
+	switch result.Outcome {
+	case "success", "incomplete":
+	default:
+		h.t.Fatalf("turn %s ended with outcome %q, want a successful terminal", dispatch.TurnID, result.Outcome)
+	}
+	if result.UsageSource == "agent-context" {
+		h.t.Fatalf("turn %s recorded the agent's context-window occupancy as turn usage", dispatch.TurnID)
+	}
+	if result.UsageReported && result.UsageSource != "agent-reported" {
+		h.t.Fatalf("turn %s reported usage from source %q, want agent-reported", dispatch.TurnID, result.UsageSource)
+	}
+}
+
+// turnAttributionHint renders what ran instead, for a failure message.
+func turnAttributionHint(record acpWireCase, got []*turnEvidence) string {
+	if len(got) == 0 {
+		return "no turn carried this request's correlation id"
+	}
+	return fmt.Sprintf("turn(s) %v were attributed to this request", func() []string {
+		ids := make([]string, 0, len(got))
+		for _, entry := range got {
+			ids = append(ids, entry.Dispatch.TurnID)
+		}
+		return ids
+	}())
+}
+
+// turnEvidenceSlice returns the evidence in a stable order.
+func turnEvidenceSlice(turns map[string]*turnEvidence) []turnEvidence {
+	ids := make([]string, 0, len(turns))
+	for id := range turns {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]turnEvidence, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, *turns[id])
+	}
+	return out
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
 		}
 	}
-	sort.Strings(out)
-	return out
+	return false
 }
 
 // ============================================================================
@@ -1101,15 +1376,17 @@ func mcpNames(dispatches []turnDispatch) []string {
 
 // writeSummary records the run summary, the environment (without the secret) and
 // the digests of the artifacts the claims rest on.
-func (h *acpWireHarness) writeSummary(records []acpWireCase, dispatches []turnDispatch, nonce string) {
+func (h *acpWireHarness) writeSummary(records []acpWireCase, turns []turnEvidence, nonce string) {
 	h.t.Helper()
 	digest, err := hashFile(h.cfg.BridgeLog)
 	if err != nil {
 		h.t.Fatalf("digest bridge log: %v", err)
 	}
 	mcpSummary := []string{}
-	for _, dispatch := range dispatches {
-		mcpSummary = append(mcpSummary, dispatch.MCP...)
+	dispatchSummary := make([]bridgeTurnLine, 0, len(turns))
+	for _, entry := range turns {
+		mcpSummary = append(mcpSummary, entry.Dispatch.MCP...)
+		dispatchSummary = append(dispatchSummary, entry.Dispatch)
 	}
 	summary := map[string]any{
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
@@ -1125,15 +1402,16 @@ func (h *acpWireHarness) writeSummary(records []acpWireCase, dispatches []turnDi
 		"artifact":     h.cfg.ArtifactDigest,
 		"wire_matrix":  records,
 		"turns": map[string]any{
-			"count":       len(dispatches),
-			"dispatches":  dispatches,
+			"count":       len(turns),
+			"dispatches":  dispatchSummary,
 			"mcp_servers": mcpSummary,
+			"cap_proven":  h.cfg.CapProven,
 		},
 		"mcp_nonce":  nonce,
 		"bridge_log": map[string]string{"path": h.cfg.BridgeLog, "sha256": digest},
 		"limitations": []string{
-			"Consumer-side SSE and collected bodies are asserted exactly; per-request turn correlation uses the bridge's structured dispatch log (count, public model, stream mode, pinned coordinates, model option).",
-			"The MCP nonce gate requires an HTTP MCP fixture that serves a fresh nonce and an invocation log; SSE transports and consumer function callbacks are out of scope for this profile.",
+			"Consumer-side SSE and collected bodies are asserted exactly; per-request turn correlation joins the bridge's dispatch, runner-acknowledgement and terminal-outcome log lines on a caller-supplied request id (public model, stream mode, pinned coordinates, applied model option).",
+			"The MCP nonce gate needs the runnable HTTP MCP fixture (internal/e2e/acpqualification/mcpfixture): it generates a secret nonce at tool-call time and records it against a fresh invocation id. SSE transports and consumer function callbacks are out of scope for this profile.",
 			"Images, client tools, tool history, system roles, sampling and token caps are refused for ACP members by design (fail closed).",
 			"ACP Messages is only verified as truncating when a validated cap-proof artifact is supplied; otherwise the gate verifies the native 400 and the mixed-wrapper HTTP fallback.",
 		},
@@ -1203,21 +1481,50 @@ func redactToken(body, token string) string {
 
 // TestWireGateAssertions self-tests the wire assertions on canonical frames, so a
 // broken parser or an impossible assertion fails here instead of making the live
-// gate unusable. It needs no deployment and runs in a plain `-tags=e2e` sweep.
+// gate unusable, and a weakened assertion fails a negative case. It needs no
+// deployment and runs in a plain `-tags=e2e` sweep.
 func TestWireGateAssertions(t *testing.T) {
 	h := &acpWireHarness{t: t, cfg: wiresEnv{ModelOption: "opencode-go/glm-5"}}
 
-	responsesBody := strings.Join([]string{
+	frames := []string{
 		"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"qualified\"}}\n\n",
 		"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"qualified\"}}\n\n",
 		"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
 		"event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
-		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"OK\"}\n\n",
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"O\"}\n\n",
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"K\"}\n\n",
 		"event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"OK\"}\n\n",
-		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}}\n\n",
+		"event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"OK\"}}\n\n",
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}}\n\n",
 		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"qualified\",\"output_text\":\"OK\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\n\n",
-	}, "")
+	}
+	responsesBody := strings.Join(frames, "")
 	h.requireResponsesStream(acpWireCase{Name: "responses/wrapper", Body: responsesBody}, "qualified")
+
+	// The content_part.done text assertion is load-bearing: an empty part must
+	// fail, not pass as "some part arrived".
+	emptyPart := strings.Replace(responsesBody,
+		`"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"OK"}`,
+		`"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}`, 1)
+	if emptyPart == responsesBody {
+		t.Fatal("self-test fixture no longer contains the content_part.done text to mutate")
+	}
+	h.expectFailure("content_part.done without the full text", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/empty-part", Body: emptyPart}, "qualified")
+	})
+
+	// A missing content_part.done is a lifecycle violation.
+	missingPart := strings.Join(append(append([]string{}, frames[:7]...), frames[8:]...), "")
+	h.expectFailure("stream without content_part.done", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/no-part-done", Body: missingPart}, "qualified")
+	})
+
+	// A frame whose type disagrees with its event name is not a typed event.
+	missTyped := strings.Replace(responsesBody, `"type":"response.completed"`, `"type":"response.created"`, 1)
+	h.expectFailure("frame with a mismatched type", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/mistyped", Body: missTyped}, "qualified")
+	})
+
 	collected := `{"object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`
 	h.requireCompletedResponse(acpWireCase{Name: "responses/collected", Body: collected}, "qualified")
 
@@ -1229,16 +1536,152 @@ func TestWireGateAssertions(t *testing.T) {
 		"data: [DONE]\n\n",
 	}, "")
 	h.requireChatStream(acpWireCase{Name: "chat/wrapper", Body: chatStream}, "qualified")
+	h.expectFailure("chat usage chunk without counts", func(n *acpWireHarness) {
+		n.requireChatStream(acpWireCase{Name: "chat/no-counts", Body: strings.Replace(chatStream,
+			`"usage":{"prompt_tokens":11,"completion_tokens":2,"total_tokens":13}`, `"usage":{}`, 1)}, "qualified")
+	})
+	h.expectFailure("chat stream without its usage chunk", func(n *acpWireHarness) {
+		n.requireChatStream(acpWireCase{Name: "chat/no-usage", Body: strings.Replace(chatStream,
+			"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\n", "", 1)}, "qualified")
+	})
 
 	chatCollected := `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"qualified","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`
 	h.requireChatCompletion(acpWireCase{Name: "chat/collected", Body: chatCollected}, "qualified")
 
-	frames := parseSSE(t, chatStream)
-	if len(frames) != 5 || frames[4].Data != "[DONE]" {
-		t.Fatalf("parseSSE frames = %d (last=%q), want 5 ending with [DONE]", len(frames), frames[len(frames)-1].Data)
+	parsed := parseSSE(t, chatStream)
+	if len(parsed) != 5 || parsed[4].Data != "[DONE]" {
+		t.Fatalf("parseSSE frames = %d (last=%q), want 5 ending with [DONE]", len(parsed), parsed[len(parsed)-1].Data)
 	}
-	payload := decodeFrame(t, frames[0])
+	payload := decodeFrame(t, parsed[0])
 	if payload["object"] != "chat.completion.chunk" {
 		t.Fatalf("decodeFrame object = %v", payload["object"])
 	}
 }
+
+// TestWireGateTurnCorrelation self-tests the per-request turn assertions: a
+// rejection must prove zero turns, a served request must prove exactly one
+// correlated dispatch → acknowledgement → terminal chain, and a context-window
+// usage report must fail the gate.
+func TestWireGateTurnCorrelation(t *testing.T) {
+	cfg := wiresEnv{
+		Wrapper:  "qualified",
+		Slug:     "acp/acp-direct",
+		Mixed:    "mixed",
+		ModelOption: "opencode-go/glm-5",
+		RunnerID: "runner-1",
+		Profile:  "opencode",
+		Instance: "inst-1",
+		Credential: 3,
+		MCPServer: "nonce-tool",
+	}
+	dispatch := func() bridgeTurnLine {
+		return bridgeTurnLine{
+			Msg: "acp turn dispatch", RequestModel: "qualified", RequestID: "qual-1",
+			TurnID: "turn-1", RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+			CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+			MCP: []string{"nonce-tool"}, Stream: false,
+		}
+	}
+	started := func() bridgeTurnLine {
+		line := dispatch()
+		line.Msg = "acp turn started"
+		line.RunnerGeneration = 7
+		line.AppliedModelOption = "opencode-go/glm-5"
+		return line
+	}
+	result := func() bridgeTurnLine {
+		line := dispatch()
+		line.Msg = "acp turn result"
+		line.Outcome = "success"
+		line.UsageReported = true
+		line.UsageSource = "agent-reported"
+		return line
+	}
+
+	h := &acpWireHarness{t: t, cfg: cfg}
+	turns := joinTurnEvidence(t, []bridgeTurnLine{dispatch(), started(), result()})
+	if len(turns) != 1 {
+		t.Fatalf("joined turns = %d, want 1", len(turns))
+	}
+	h.requireTurnCoordinates(cfg, turns["turn-1"])
+
+	// A rejection expectation: zero turns for the request id it was sent with.
+	record := acpWireCase{Name: "messages/wrapper", Endpoint: "/v1/messages", Model: "qualified", RequestID: "qual-rejected"}
+	if expected, _ := h.expectedTurns(cfg, record); expected != 0 {
+		t.Fatalf("a Messages rejection was expected to start %d turn(s), want 0", expected)
+	}
+	// The same request becomes eligible only on the cap-proof branch.
+	proven := cfg
+	proven.CapProven = true
+	hProven := &acpWireHarness{t: t, cfg: proven}
+	if expected, stream := hProven.expectedTurns(proven, record); expected != 1 || stream != record.Streaming {
+		t.Fatalf("cap-proof branch expectation = %d turns (stream=%v), want 1", expected, stream)
+	}
+
+	// A context-window diagnostic must never be accepted as turn usage.
+	bad := result()
+	bad.UsageSource = "agent-context"
+	h.expectFailure("context-window usage as turn usage", func(n *acpWireHarness) {
+		badTurns := joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), started(), bad})
+		n.requireTurnCoordinates(cfg, badTurns["turn-1"])
+	})
+
+	// A turn that never reached a terminal must fail the join.
+	h.expectFailure("turn without a terminal outcome", func(n *acpWireHarness) {
+		joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), started()})
+	})
+	// A turn whose acknowledgement carries other coordinates must fail.
+	wrong := started()
+	wrong.CredentialVersion = 4
+	h.expectFailure("acknowledgement with other coordinates", func(n *acpWireHarness) {
+		n.requireTurnCoordinates(cfg, joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), wrong, result()})["turn-1"])
+	})
+}
+
+// expectFailure asserts the given assertion fails. It exists so the self-tests
+// above cannot silently weaken into no-ops.
+func (h *acpWireHarness) expectFailure(name string, assert func(*acpWireHarness)) {
+	h.t.Helper()
+	recorder := &failureRecorder{}
+	nested := &acpWireHarness{t: recorder, cfg: h.cfg, client: h.client}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if _, ok := recovered.(fatalfSentinel); !ok {
+					panic(recovered)
+				}
+			}
+		}()
+		assert(nested)
+	}()
+	if !recorder.failed {
+		h.t.Fatalf("the assertion accepted %s; it must fail", name)
+	}
+	h.t.Logf("self-test: %s correctly fails with: %s", name, recorder.message)
+}
+
+// failureRecorder records the first Fatalf of a self-test assertion.
+type failureRecorder struct {
+	failed  bool
+	message string
+}
+
+// Helper implements gateT.
+func (r *failureRecorder) Helper() {}
+
+// Fatalf implements gateT: the assertion "failed" as required by the self-test.
+func (r *failureRecorder) Fatalf(format string, args ...any) {
+	if !r.failed {
+		r.failed = true
+		r.message = fmt.Sprintf(format, args...)
+	}
+	panic(fatalfSentinel{})
+}
+
+// Logf implements gateT.
+func (r *failureRecorder) Logf(string, ...any) {}
+
+// fatalfSentinel unwinds an assertion the self-test expects to fail.
+type fatalfSentinel struct{}
+
+
