@@ -491,6 +491,7 @@ func TestCommitACPPinsExactRevisionAndPublishes(t *testing.T) {
 	res, err := svc.CommitACP(context.Background(), "900", 905, func(cfg *config.Config) error {
 		def := cfg.ProviderDefs["anthropic"]
 		def.Protocol = config.ProtocolACP
+		def.Managed = true
 		def.ACP = &config.ACPProviderConfig{
 			RunnerID:           "runner-1",
 			Address:            "127.0.0.1:9",
@@ -554,6 +555,7 @@ func TestCommitACPMutatesFreshGraphNotStaleSnapshot(t *testing.T) {
 	_, err := svc.CommitACP(context.Background(), "900", 905, func(cfg *config.Config) error {
 		def := cfg.ProviderDefs["anthropic"]
 		def.Protocol = config.ProtocolACP
+		def.Managed = true
 		def.ACP = &config.ACPProviderConfig{
 			RunnerID:           "runner-1",
 			Address:            "127.0.0.1:9",

@@ -262,6 +262,9 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 	// catalog resolution once an ACP executor is registered.
 	for key, cfg := range providerCfgs {
 		if cfg.Protocol == config.ProtocolACP {
+			if !cfg.Managed {
+				return nil, fmt.Errorf("provider %q: ACP requires managed offers", key)
+			}
 			continue
 		}
 		if cfg.BaseURL == "" {
@@ -432,7 +435,8 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 	// Direct provider/model reference.
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-	if provider, upstream := ParseModelRef(modelAlias); provider != "" {
+	provider, upstream := ParseModelRef(modelAlias)
+	if provider != "" {
 		if client, ok := pm.clients[provider]; ok {
 			if err := pm.checkDirectRefAvailability(provider, upstream, modelAlias); err != nil {
 				return "", nil, err
@@ -443,13 +447,21 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 
 	route, ok := pm.routes[modelAlias]
 	if !ok {
+		// A direct ACP reference cannot fall through to the default HTTP
+		// provider while the ACP provider has no client in this manager.
+		if pm.providers[provider].Protocol == config.ProtocolACP {
+			if err := pm.checkDirectRefAvailability(provider, upstream, modelAlias); err != nil {
+				return "", nil, err
+			}
+			return "", nil, fmt.Errorf("ACP provider %q has no HTTP client", provider)
+		}
 		// No explicit route: use default provider with the model name as-is.
+		if err := pm.checkDirectRefAvailability(pm.defaultK, modelAlias, modelAlias); err != nil {
+			return "", nil, err
+		}
 		client, ok := pm.clients[pm.defaultK]
 		if !ok {
 			return "", nil, fmt.Errorf("no route for model %q and no default provider", modelAlias)
-		}
-		if err := pm.checkDirectRefAvailability(pm.defaultK, modelAlias, modelAlias); err != nil {
-			return "", nil, err
 		}
 		return pm.directUpstream(pm.defaultK, modelAlias), client, nil
 	}
@@ -467,12 +479,12 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 	if providerKey == "" {
 		providerKey = pm.defaultK
 	}
+	if err := pm.checkLegacyAliasAvailability(providerKey, route.Name, modelAlias); err != nil {
+		return "", nil, err
+	}
 	client, ok := pm.clients[providerKey]
 	if !ok {
 		return "", nil, fmt.Errorf("provider %q (referenced by model %q) not configured", providerKey, modelAlias)
-	}
-	if err := pm.checkLegacyAliasAvailability(providerKey, route.Name, modelAlias); err != nil {
-		return "", nil, err
 	}
 	return pm.directUpstream(providerKey, route.Name), client, nil
 }
@@ -501,12 +513,12 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 		if providerKey == "" {
 			providerKey = pm.defaultK
 		}
+		if err := pm.checkLegacyAliasAvailability(providerKey, route.Name, modelName); err != nil {
+			return nil, err
+		}
 		client := pm.clients[providerKey]
 		if client == nil {
 			return nil, fmt.Errorf("provider %q (referenced by route %q) not configured", providerKey, modelName)
-		}
-		if err := pm.checkLegacyAliasAvailability(providerKey, route.Name, modelName); err != nil {
-			return nil, err
 		}
 		return &ResolvedRoute{
 			Candidates: []ProviderCandidate{{
@@ -521,12 +533,12 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 
 	// 2. Direct ref: provider/model or model(provider)
 	if providerKey, upstreamModel := ParseModelRef(modelName); providerKey != "" {
+		if err := pm.checkDirectRefAvailability(providerKey, upstreamModel, modelName); err != nil {
+			return nil, err
+		}
 		client, ok := pm.clients[providerKey]
 		if !ok {
 			return nil, fmt.Errorf("provider %q not found for model reference %q", providerKey, modelName)
-		}
-		if err := pm.checkDirectRefAvailability(providerKey, upstreamModel, modelName); err != nil {
-			return nil, err
 		}
 		return &ResolvedRoute{
 			Candidates: []ProviderCandidate{{

@@ -328,8 +328,12 @@ func (s *Service) acceptCandidate(ctx context.Context, before config.Config, fc 
 
 	if s.candidateGuard != nil {
 		if err := s.candidateGuard(&before, &candidate); err != nil {
+			code := "model_selection_not_verified"
+			if errors.Is(err, storepkg.ErrACPCredentialVerification) {
+				code = "credential_not_verified"
+			}
 			return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: []FieldError{
-				runtimeFieldError(ops, "model_selection_not_verified", err),
+				runtimeFieldError(ops, code, err),
 			}}, nil
 		}
 	}

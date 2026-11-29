@@ -89,6 +89,10 @@ both `serverAuth` and `clientAuth` extended key usages.
 - Mutual TLS 1.3 only. The runner requires and verifies a client certificate
   from `clientCAFile`; the gateway verifies the runner certificate against the
   CA and against the expected runner ID (certificate common name or DNS name).
+  The authenticated handshake must confirm the same runner ID. Provision a
+  distinct runner ID for each credential store and reserve that ID across
+  restarts and address changes. Multiple addresses for one runner ID must
+  lead to the same credential store and use the same configured CA file.
 - Peer identity is then checked against the configured `bridgeIdentity`. Only
   that identity may use the RPC surface. The runner's own identity is accepted
   for `runner/health` only (readiness), and its `initialize` response carries no
@@ -262,14 +266,18 @@ staged credential with one real generation (rejected before commit) → commit t
 graph → bind with the returned stage ID, version and the same revision. A losing stage is reclaimed by
 `Reconcile`; a failed bind keeps the previous version serving. The graph
 revision and the credential generation are recorded so a restart cannot confuse
-an old stage with the committed one. A revocation that committed in the graph
-but failed at the runner is persisted as a durable pending revocation: the
-intent (and the recoverable runner transport, including after the last
-provider of a runner was deleted) is recorded **inside the same SQLite
-transaction as the graph change** by the store's graph-commit hook, so no
-crash window can lose it. Reconcile retries each intent at its original
-transport. A `not_found` response completes the intent. Dial and RPC failures
-count toward the per-intent automatic retry budget. `GET /api/v1/acp/revocations`
+an old stage with the committed one. Enrollment and rotation reject a
+credential instance referenced by another provider. Binding a new generation
+retires the previous one for that instance and lets its active leases drain.
+Generic graph edits and imports can retain or remove committed references.
+New credentials and replacements require the staged lifecycle.
+
+The store records each revocation intent and its runner transport in the
+same SQLite transaction as the graph change. Reconcile sends one complete
+reference set per runner identity and uses the recorded transport for each
+revocation, including after deletion of the runner's last provider.
+A `not_found` response completes the intent. Dial and RPC failures count
+toward the per-intent automatic retry budget. `GET /api/v1/acp/revocations`
 lists exhausted intents and identifies legacy intents that lack transport.
 Use `POST /api/v1/acp/revocations/retry` for a single manual attempt or
 `POST /api/v1/acp/revocations/cancel` to abandon an intent. Both accept the

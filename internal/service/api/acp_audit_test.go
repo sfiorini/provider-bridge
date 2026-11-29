@@ -392,33 +392,20 @@ func TestACPPendingRevocationSurvivesRouterRestart(t *testing.T) {
 
 func TestACPPendingRevocationCancelledWhenReferenceReturns(t *testing.T) {
 	fake := newFakeACPRunner()
-	f := enrollACPFixture(t, fake)
-
-	fake.mu.Lock()
-	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "runner down"}
-	fake.mu.Unlock()
-	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader); resp.Code != http.StatusBadGateway {
-		t.Fatalf("revoke with runner down = %d: %s", resp.Code, resp.Body.String())
+	f := newFixtureWithOptions(t, fixtureOptions{
+		mutateConfig: func(cfg *config.Config) {
+			cfg.AuthToken = acpTestToken
+			cfg.ProviderDefs["acp"] = acpSeedReference("127.0.0.1:10", "acp", 1, 7)
+		},
+		routerOptions: []RouterOption{acpFactory(fake)},
+	})
+	// Simulate an intent recovered alongside a reference through an alias
+	// of the same runner identity, such as after restoring a backup.
+	original := acpRunnerTransport{RunnerID: "runner-1", Address: "127.0.0.1:9"}
+	row := acpRevocationRow(original, "acp", 1, "8")
+	if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
+		t.Fatal(err)
 	}
-
-	// The graph references the same credential version again (an import
-	// restored it): reconcile must cancel the obsolete row without ever
-	// asking the runner to revoke a live reference.
-	cfg, err := f.store.LoadAll()
-	if err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
-	def := cfg.ProviderDefs["acp"]
-	def.ACP.CredentialInstance = "acp"
-	def.ACP.CredentialVersion = 1
-	def.ACP.CredentialRevision = 7
-	cfg.ProviderDefs["acp"] = def
-	if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
-	}
-	fake.mu.Lock()
-	fake.revokeErr = nil
-	fake.mu.Unlock()
 	if resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader); resp.Code != http.StatusOK {
 		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
 	}
@@ -497,6 +484,9 @@ func TestACPGraphEditsFailClosedWithoutToken(t *testing.T) {
 providers:
   imported-agent:
     protocol: acp
+    offers:
+      - model: imported-model
+        enabled: false
     acp:
       runner_id: runner-1
       address: 127.0.0.1:9

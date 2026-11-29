@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
-	"providerbridge/internal/modelref"
+	"slices"
 	"strings"
+
+	"providerbridge/internal/modelref"
 )
 
 const (
@@ -389,6 +391,7 @@ func (cfg Config) validateTransform() error {
 		return errors.New("providers are required in transform mode")
 	}
 	hasProviderModel := false
+	runnerCAs := make(map[string]string)
 	for key, def := range cfg.ProviderDefs {
 		if key == "" {
 			return errors.New("providers cannot contain empty provider keys")
@@ -408,6 +411,11 @@ func (cfg Config) validateTransform() error {
 			if err := validateACPProviderDef(key, def); err != nil {
 				return err
 			}
+			acp := def.ACP
+			if ca, known := runnerCAs[acp.RunnerID]; known && ca != acp.CAFile {
+				return fmt.Errorf("providers.%s.acp.ca_file: transports at runner %q must use the same CA configuration", key, acp.RunnerID)
+			}
+			runnerCAs[acp.RunnerID] = acp.CAFile
 		default:
 			return fmt.Errorf("providers.%s.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", \"openai-chat\", or \"acp\"", key)
 		}
@@ -443,8 +451,16 @@ func (cfg Config) validateTransform() error {
 		if route.Model == "" {
 			return errors.New("routes cannot contain empty aliases or models")
 		}
-		if _, ok := cfg.ProviderDefs[route.Provider]; !ok {
+		def, ok := cfg.ProviderDefs[route.Provider]
+		if !ok {
 			return fmt.Errorf("routes.%s references unknown provider %q", alias, route.Provider)
+		}
+		if def.Protocol == ProtocolACP {
+			if !slices.ContainsFunc(def.Offers, func(offer OfferEntry) bool {
+				return offer.Model == route.Model || offer.UpstreamName == route.Model
+			}) {
+				return fmt.Errorf("routes.%s references unknown ACP offer %q", alias, route.Model)
+			}
 		}
 	}
 	return cfg.validateWrapperNamespace()
@@ -453,6 +469,9 @@ func (cfg Config) validateTransform() error {
 // validateACPProviderDef checks the bridge-side ACP reference. ACP providers do
 // not need HTTP credentials, but they must identify a runner and its address.
 func validateACPProviderDef(key string, def ProviderDef) error {
+	if !def.Managed {
+		return fmt.Errorf("providers.%s.managed must be true for protocol \"acp\"", key)
+	}
 	acp := def.ACP
 	if acp == nil {
 		return fmt.Errorf("providers.%s.acp is required when protocol is \"acp\"", key)

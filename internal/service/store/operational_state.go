@@ -11,6 +11,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"providerbridge/internal/config"
@@ -53,6 +54,10 @@ type OperationalStateStore interface {
 	DeleteOperationalState(ctx context.Context, scopeKey string) error
 }
 
+// ErrACPCredentialVerification rejects a credential reference that lacks
+// authorization from the staged ACP lifecycle.
+var ErrACPCredentialVerification = errors.New("ACP credentials must be staged and verified through the ACP enrollment or rotation endpoint")
+
 // GraphCommitHook computes operational-state rows that must persist atomically
 // with one graph write: it runs inside the same SQLite transaction as the
 // config replacement, so the recorded intent can never be lost to a crash
@@ -61,7 +66,7 @@ type OperationalStateStore interface {
 // being written. It must be cheap, side-effect free and never block: a hook
 // error aborts the graph write.
 type GraphCommitHook interface {
-	GraphCommitRows(old, new config.FileConfig, revision string) ([]OperationalStateRow, error)
+	GraphCommitRows(ctx context.Context, old, new config.FileConfig, revision string) ([]OperationalStateRow, error)
 }
 
 // Compile-time interface checks.
@@ -200,7 +205,7 @@ func (s *SQLiteConfigStore) applyGraphCommitHook(ctx context.Context, tx db.Tx, 
 	if err != nil {
 		return fmt.Errorf("read pre-commit config for the graph commit hook: %w", err)
 	}
-	rows, err := hook.GraphCommitRows(old, new, revision)
+	rows, err := hook.GraphCommitRows(ctx, old, new, revision)
 	if err != nil {
 		return fmt.Errorf("graph commit hook: %w", err)
 	}

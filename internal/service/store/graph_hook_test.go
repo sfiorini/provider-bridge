@@ -41,7 +41,7 @@ type countingHook struct {
 	err   error
 }
 
-func (h *countingHook) GraphCommitRows(old, new config.FileConfig, revision string) ([]OperationalStateRow, error) {
+func (h *countingHook) GraphCommitRows(_ context.Context, old, new config.FileConfig, revision string) ([]OperationalStateRow, error) {
 	h.calls++
 	return h.rows, nil
 }
@@ -149,7 +149,7 @@ func TestGraphCommitHookErrorAbortsGraphWrite(t *testing.T) {
 
 type errHook struct{}
 
-func (errHook) GraphCommitRows(old, new config.FileConfig, revision string) ([]OperationalStateRow, error) {
+func (errHook) GraphCommitRows(_ context.Context, old, new config.FileConfig, revision string) ([]OperationalStateRow, error) {
 	return nil, errors.New("hook refused the graph write")
 }
 

@@ -787,9 +787,10 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 			AllowedOffers:    trimNonEmpty(def.AllowedOffers),
 			ACP:              fromACPProviderFileConfig(def.ACP),
 		}
-		if pd.Managed && def.Managed == nil {
-			// Unreachable: Managed is only true when the pointer is set. Kept
-			// explicit so a future change cannot silently drop the allowlist.
+		if pd.Protocol == ProtocolACP {
+			if def.Managed != nil && !*def.Managed {
+				return nil, fmt.Errorf("providers.%s.managed must be true for protocol \"acp\"", trimmedKey)
+			}
 			pd.Managed = true
 		}
 		defs[trimmedKey] = pd

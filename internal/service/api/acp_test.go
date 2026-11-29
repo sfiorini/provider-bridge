@@ -1318,91 +1318,78 @@ func TestACPOfferRejectsUnverifiedSelection(t *testing.T) {
 	}
 }
 
-func TestConfigImportCarriesACPReference(t *testing.T) {
+func TestConfigImportCannotReplaceACPReference(t *testing.T) {
 	fake := newFakeACPRunner()
-	f := newACPFakeFixture(t, fake)
-
-	// The revision exceeds float64's exact integer range: the import must
-	// carry it through staging, apply and reload without losing precision.
-	preciseRevision := uint64(1)<<53 + 1
+	f := enrollACPFixture(t, fake)
+	before, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
 	importYAML := `mode: Transform
 providers:
-  imported-agent:
+  acp:
     protocol: acp
     acp:
       runner_id: runner-1
       address: 127.0.0.1:9
       profile_id: profile-1
-      credential_instance: imported-agent
+      credential_instance: acp
       credential_version: 4
-      credential_revision: ` + strconv.FormatUint(preciseRevision, 10) + `
-models:
-  imported-model:
-    display_name: Imported Model
+      credential_revision: 9007199254740993
+  fallback:
+    base_url: https://example.com
+    api_key: fixture
 routes:
-  imported-model:
-    provider: imported-agent
-    model: imported-model
+  fallback-model:
+    provider: fallback
+    model: fallback-model
 `
 	resp := f.authRequest(http.MethodPost, "/config/import", map[string]string{"yaml": importYAML}, acpAuthHeader)
 	if resp.Code != http.StatusOK {
-		t.Fatalf("import = %d: %s", resp.Code, resp.Body.String())
+		t.Fatalf("import staging = %d: %s", resp.Code, resp.Body.String())
 	}
 	resp = f.authRequest(http.MethodPost, "/changes/apply", nil, acpAuthHeader)
-	if resp.Code != http.StatusOK {
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "credential_not_verified") {
 		t.Fatalf("apply = %d: %s", resp.Code, resp.Body.String())
 	}
+	assertUnchanged := func() {
+		t.Helper()
+		cfg, err := f.store.LoadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := f.store.CurrentRevision()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ProviderDefs["acp"].ACP.CredentialVersion != 1 || after != before ||
+			len(pendingRevocationRows(t, f)) != 0 || len(fake.bindRequests()) != 1 {
+			t.Fatalf("unverified change had side effects: revision %s, ACP %+v", after, cfg.ProviderDefs["acp"].ACP)
+		}
+	}
+	assertUnchanged()
 
-	cfg, err := f.store.LoadAll()
-	if err != nil {
-		t.Fatalf("LoadAll: %v", err)
+	resp = f.authRequest(http.MethodPatch, "/config/graph", map[string]any{
+		"baseRevision": before,
+		"changes": []map[string]any{{"kind": "provider", "id": "acp", "field": "acp", "value": map[string]any{
+			"runner_id": "runner-1", "address": "127.0.0.1:9", "profile_id": "profile-1",
+			"credential_instance": "acp", "credential_version": 4, "credential_revision": "9007199254740993",
+		}}},
+	}, acpAuthHeader)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "credential_not_verified") {
+		t.Fatalf("graph patch = %d: %s", resp.Code, resp.Body.String())
 	}
-	def, ok := cfg.ProviderDefs["imported-agent"]
-	if !ok {
-		t.Fatal("imported ACP provider missing after apply")
-	}
-	if def.Protocol != config.ProtocolACP || def.ACP == nil {
-		t.Fatalf("imported provider is not a complete ACP provider: %+v", def)
-	}
-	if def.ACP.CredentialInstance != "imported-agent" || def.ACP.CredentialVersion != 4 {
-		t.Fatalf("imported credential reference = %+v", def.ACP)
-	}
-	if def.ACP.CredentialRevision != preciseRevision {
-		t.Fatalf("import lost revision precision: %d, want %d", def.ACP.CredentialRevision, preciseRevision)
-	}
-	rtDef, ok := f.rt.Current().Config.ProviderDefs["imported-agent"]
-	if !ok || rtDef.ACP == nil || rtDef.ACP.CredentialRevision != preciseRevision {
-		t.Fatalf("runtime lost the imported ACP reference: %+v", rtDef.ACP)
-	}
+	assertUnchanged()
 }
 
 func TestConfigGraphReportsACPRevisionAsString(t *testing.T) {
-	fake := newFakeACPRunner()
-	f := newACPFakeFixture(t, fake)
-
 	preciseRevision := uint64(1)<<53 + 1
-	resp := f.authRequest(http.MethodPost, "/acp/providers/agent-a/enroll", map[string]any{
-		"runner_id":   "runner-1",
-		"address":     "127.0.0.1:9",
-		"profile_id":  "profile-1",
-		"auth_method": "api-key",
-		"secret":      "sk-secret",
-	}, acpAuthHeader)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("enroll = %d: %s", resp.Code, resp.Body.String())
-	}
-	// Pin the committed revision to a value that loses precision as a
-	// float64 and reload the graph from the store.
-	cfg, err := f.store.LoadAll()
-	if err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
-	def := cfg.ProviderDefs["agent-a"]
-	def.ACP.CredentialRevision = preciseRevision
-	cfg.ProviderDefs["agent-a"] = def
-	if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
-	}
+	f := newFixtureWithOptions(t, fixtureOptions{
+		mutateConfig: func(cfg *config.Config) {
+			cfg.AuthToken = acpTestToken
+			cfg.ProviderDefs["agent-a"] = acpSeedReference("127.0.0.1:9", "agent-a", 1, preciseRevision)
+		},
+	})
 
 	graphResp := f.authRequest(http.MethodGet, "/config/graph", nil, acpAuthHeader)
 	if graphResp.Code != http.StatusOK {

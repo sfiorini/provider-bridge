@@ -12,7 +12,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,6 +20,7 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,24 +100,26 @@ func decodeACPTransport(metadata string) (acpRunnerTransport, error) {
 	return t, nil
 }
 
-// acpCredentialLocation identifies the runner namespace of a credential.
-// TLS files and profile changes do not move a credential to a new endpoint.
+// RunnerID identifies one credential store. The dialer verifies it against
+// both the TLS certificate and the runner handshake before any lifecycle RPC.
 type acpCredentialLocation struct {
-	address  string
+	runnerID string
 	instance string
 	version  uint64
 }
 
-func acpLocation(acp *config.ACPProviderFileConfig) acpCredentialLocation {
-	return acpCredentialLocation{acp.Address, acp.CredentialInstance, acp.CredentialVersion}
+func acpLocation(acp *config.ACPProviderConfig) acpCredentialLocation {
+	if acp == nil {
+		return acpCredentialLocation{}
+	}
+	return acpCredentialLocation{acp.RunnerID, acp.CredentialInstance, acp.CredentialVersion}
 }
 
 func acpRevocationRow(transport acpRunnerTransport, instance string, version uint64, revision string) store.OperationalStateRow {
 	id := base64.RawURLEncoding.EncodeToString
-	endpoint := sha256.Sum256([]byte(transport.Address))
 	return store.OperationalStateRow{
-		ScopeKey: fmt.Sprintf("%s:v2:%s:%s:%d:%x", acpPendingRevocationKind,
-			id([]byte(transport.RunnerID)), id([]byte(instance)), version, endpoint),
+		ScopeKey: fmt.Sprintf("%s:v3:%s:%s:%d", acpPendingRevocationKind,
+			id([]byte(transport.RunnerID)), id([]byte(instance)), version),
 		Kind:       acpPendingRevocationKind,
 		Reason:     acpPendingRevocationReason,
 		Generation: revision,
@@ -125,41 +127,82 @@ func acpRevocationRow(transport acpRunnerTransport, instance string, version uin
 	}
 }
 
-// acpGraphCommitHook writes removed references in the graph transaction.
+// acpBindCommit is a per-transaction authorization created only after the
+// dedicated lifecycle has staged and probed this exact reference.
+type acpBindCommitKey struct{}
+
+type acpBindCommit struct {
+	provider string
+	target   config.ACPProviderConfig
+}
+
+func requiresACPBind(old, next *config.ACPProviderConfig) bool {
+	if next == nil || next.CredentialInstance == "" {
+		return false
+	}
+	return old == nil || acpLocation(old) != acpLocation(next) ||
+		old.CredentialRevision != next.CredentialRevision ||
+		old.ProfileID != next.ProfileID || old.CAFile != next.CAFile
+}
+
+// acpGraphCommitHook authorizes new references and writes removed references
+// in the graph transaction.
 type acpGraphCommitHook struct{}
 
-func (acpGraphCommitHook) GraphCommitRows(old, new config.FileConfig, revision string) ([]store.OperationalStateRow, error) {
+func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.FileConfig, revision string) ([]store.OperationalStateRow, error) {
+	bind, _ := ctx.Value(acpBindCommitKey{}).(acpBindCommit)
+	var retiring acpCredentialLocation
 	live := make(map[acpCredentialLocation]bool)
-	for _, def := range new.Providers {
-		if def.Protocol == config.ProtocolACP && def.ACP != nil {
-			live[acpLocation(def.ACP)] = true
+	for key, def := range new.Providers {
+		if def.Protocol != config.ProtocolACP || def.ACP == nil {
+			continue
+		}
+		next := config.ACPProviderConfig(*def.ACP)
+		previousDef := old.Providers[key]
+		var previous *config.ACPProviderConfig
+		if previousDef.Protocol == config.ProtocolACP && previousDef.ACP != nil {
+			value := config.ACPProviderConfig(*previousDef.ACP)
+			previous = &value
+		}
+		loc := acpLocation(&next)
+		live[loc] = true
+		if !requiresACPBind(previous, &next) {
+			continue
+		}
+		if key != bind.provider || next != bind.target || strconv.FormatUint(next.CredentialRevision, 10) != revision {
+			return nil, fmt.Errorf("%w: %s", store.ErrACPCredentialVerification, key)
+		}
+		if prev := acpLocation(previous); prev.runnerID == loc.runnerID && prev.instance == loc.instance {
+			if loc.version <= prev.version {
+				return nil, fmt.Errorf("%w: credential version must advance", store.ErrACPCredentialVerification)
+			}
+			retiring = prev
+		}
+	}
+	if bind.provider != "" {
+		target := acpLocation(&bind.target)
+		for key, def := range new.Providers {
+			if key == bind.provider || def.Protocol != config.ProtocolACP || def.ACP == nil {
+				continue
+			}
+			if def.ACP.RunnerID == target.runnerID && def.ACP.CredentialInstance == target.instance {
+				return nil, errACPCredentialShared
+			}
 		}
 	}
 	rows := make([]store.OperationalStateRow, 0)
-	seen := make(map[string]bool)
 	for _, key := range sortedProviderKeys(old.Providers) {
 		def := old.Providers[key]
 		if def.Protocol != config.ProtocolACP || def.ACP == nil {
 			continue
 		}
-		loc := acpLocation(def.ACP)
-		if loc.instance == "" || loc.version == 0 || live[loc] {
+		acp := config.ACPProviderConfig(*def.ACP)
+		loc := acpLocation(&acp)
+		if loc.instance == "" || loc.version == 0 || live[loc] || loc == retiring {
 			continue
 		}
-		next := new.Providers[key]
-		if next.Protocol == config.ProtocolACP && next.ACP != nil {
-			replacement := acpLocation(next.ACP)
-			if replacement.address == loc.address && replacement.instance == loc.instance && replacement.version != 0 {
-				// A rotation retires the old version. Runner reconciliation
-				// collects it after its leases drain.
-				continue
-			}
-		}
-		row := acpRevocationRow(acpTransportOf(config.ACPProviderConfig(*def.ACP)), loc.instance, loc.version, revision)
-		if !seen[row.ScopeKey] {
-			rows = append(rows, row)
-			seen[row.ScopeKey] = true
-		}
+		rows = append(rows, acpRevocationRow(acpTransportOf(acp), loc.instance, loc.version, revision))
+		live[loc] = true
 	}
 	return rows, nil
 }
@@ -299,14 +342,19 @@ func (r *Router) guardACPGraphCandidate(before, after *config.Config) error {
 			return errACPAuthRequired
 		}
 
+		if requiresACPBind(old.ACP, next.ACP) {
+			return fmt.Errorf("%w: %s", store.ErrACPCredentialVerification, key)
+		}
+
+		selectionContextChanged := old.ACP != nil &&
+			(old.ACP.RunnerID != next.ACP.RunnerID || old.ACP.CAFile != next.ACP.CAFile || old.ACP.ProfileID != next.ACP.ProfileID)
 		for _, offer := range next.Offers {
 			previous, existed := old.Offer(offer.Model)
 			// Removal and deactivation are safe generic operations. Any
 			// creation, option edit or reactivation needs a fresh probe.
 			enabled := next.OfferAvailability(offer.Model) == config.OfferAvailable
 			activated := previous.Disabled && !offer.Disabled || enabled &&
-				(old.OfferAvailability(offer.Model) != config.OfferAvailable ||
-					(next.ACP.CredentialInstance != "" && !reflect.DeepEqual(old.ACP, next.ACP)))
+				(old.OfferAvailability(offer.Model) != config.OfferAvailable || selectionContextChanged)
 			previous.Disabled = offer.Disabled
 			if !isACPProviderDef(old) || !existed || !reflect.DeepEqual(previous, offer) || activated {
 				return fmt.Errorf("%w: %s/%s", errACPOfferVerification, key, offer.Model)

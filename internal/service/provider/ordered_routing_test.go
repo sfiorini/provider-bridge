@@ -380,3 +380,52 @@ func TestArbitraryReferencesAndEmptyManagedCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestACPReferenceResolutionRequiresKnownManagedOffer(t *testing.T) {
+	agent := ProviderConfig{
+		Protocol:   config.ProtocolACP,
+		Managed:    true,
+		ModelNames: []string{"unknown"},
+		Offers:     []config.OfferEntry{{Model: "not-enabled", UpstreamName: "vendor/option"}},
+	}
+	configs := map[string]ProviderConfig{
+		"agent":   agent,
+		"default": {BaseURL: "https://default.example.test", APIKey: "fixture"},
+	}
+	routes := map[string]ModelRoute{
+		"unknown-alias":   {Provider: "agent", Name: "unknown"},
+		"unknown-wrapper": {Members: []config.RouteMember{{Provider: "agent", Model: "unknown"}}},
+	}
+	manager, err := NewProviderManager(configs, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"agent/unknown", "unknown(agent)", "unknown-alias", "unknown-wrapper", "vendor/option(agent)"} {
+		if _, err := manager.ResolveModel(name); err == nil {
+			t.Errorf("ResolveModel(%q) accepted an unavailable ACP offer", name)
+		}
+		if _, _, err := manager.ClientFor(name); err == nil {
+			t.Errorf("ClientFor(%q) accepted or fell back for an unavailable ACP offer", name)
+		}
+	}
+	for _, name := range []string{"unknown", "not-enabled"} {
+		if _, err := manager.ResolveModel(name); err == nil {
+			t.Errorf("reverse lookup accepted %q", name)
+		}
+	}
+
+	delete(configs, "default")
+	manager, err = NewProviderManager(configs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unavailable *UnavailableOfferError
+	if _, _, err := manager.ClientFor("unknown"); !errors.As(err, &unavailable) || unavailable.Reason != config.OfferUnknown {
+		t.Fatalf("ACP default accepted or misclassified an unknown offer: %v", err)
+	}
+	agent.Managed = false
+	configs["agent"] = agent
+	if _, err := NewProviderManager(configs, nil); err == nil {
+		t.Fatal("provider manager accepted an unmanaged ACP provider")
+	}
+}

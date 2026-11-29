@@ -512,6 +512,9 @@ func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request
 	case errors.Is(err, errACPAuthRequired):
 		r.requireACPManagementAuth(w)
 		return
+	case errors.Is(err, store.ErrACPCredentialVerification):
+		respondError(w, http.StatusBadRequest, "credential_not_verified", err.Error())
+		return
 	case errors.Is(err, errACPOfferVerification):
 		respondError(w, http.StatusBadRequest, "model_selection_not_verified", err.Error())
 		return
