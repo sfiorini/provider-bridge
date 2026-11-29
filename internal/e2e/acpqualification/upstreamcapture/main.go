@@ -99,6 +99,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -143,8 +144,7 @@ type captureLine struct {
 	// lines. A start line with no outcome is an attempt whose result is unknown
 	// (still in flight, or killed): the gate must never read it as a generation.
 	AttemptID string `json:"attempt_id"`
-	// Phase is "start" or "outcome". An empty phase marks a line from a producer
-	// that predates the two-line format (it recorded only finished attempts).
+	// Phase is "start" or "outcome".
 	Phase     string `json:"phase,omitempty"`
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id,omitempty"`
@@ -335,11 +335,10 @@ func withAttempt(ctx context.Context, record *attemptRecord) context.Context {
 	return context.WithValue(ctx, attemptRecordKey{}, record)
 }
 
-// isEventStream reports whether a response is an SSE stream, which is the only
-// 2xx body whose content can still prove that no generation happened (the
-// upstream error envelope).
+// isEventStream selects the stream classifier from the response's media type.
 func isEventStream(response *http.Response) bool {
-	return strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream")
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	return err == nil && mediaType == "text/event-stream"
 }
 
 // proxyHandler builds the capture proxy handler.
@@ -380,6 +379,7 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 			attempt: attempt,
 			status:  status,
 			sse:     isEventStream(response),
+			sniffer: sseOutcomeSniffer{path: attempt.line.Path},
 		}
 		return nil
 	}
@@ -471,18 +471,17 @@ func recordUnattributed(writer *captureWriter, r *http.Request, provider string,
 	if r == nil || !isGenerationPath(r.URL.Path) {
 		return
 	}
-	line := captureLine{
+	record := &attemptRecord{writer: writer, line: captureLine{
 		AttemptID: newAttemptID(),
-		Phase:     phaseOutcome,
 		Provider:  provider,
 		Path:      r.URL.Path,
-		Status:    status,
-		Error:     strings.TrimSpace(reason),
 		At:        writer.now().UTC().Format(time.RFC3339Nano),
+	}}
+	if err := record.start(); err != nil {
+		log.Printf("upstream capture: %v", err)
+		return
 	}
-	if err := writer.append(line); err != nil {
-		log.Printf("upstream capture: write capture line: %v", err)
-	}
+	record.settle(status, false, strings.TrimSpace(reason))
 }
 
 // joinReason appends one reason to another without losing either.
@@ -531,15 +530,14 @@ type outcomeBody struct {
 	status  int
 	sse     bool
 	sniffer sseOutcomeSniffer
-	// json holds a bounded prefix of a non-SSE body, so a JSON error object can be
-	// recognized without buffering a large answer.
+	// jsonPrefix holds a bounded collected body for protocol validation.
 	jsonPrefix []byte
 	seen       int64
 	settled    bool
 }
 
 // maxJSONInspected bounds how much of a non-SSE body the JSON error check holds.
-// An error envelope is small; an answer larger than this is served regardless.
+// A larger body cannot be classified and is recorded as unverified.
 const maxJSONInspected = 256 << 10
 
 // Read implements io.Reader.
@@ -577,6 +575,10 @@ func (b *outcomeBody) settleAtEOF() {
 	case b.seen == 0:
 		b.settle(false, "upstream returned an empty 2xx body: no answer was produced")
 	case b.sse:
+		if b.sniffer.frameBytes != 0 {
+			b.settle(false, "upstream returned an incomplete SSE event")
+			return
+		}
 		if !b.sniffer.sawData {
 			b.settle(false, "upstream returned an SSE body with no answer events")
 			return
@@ -599,8 +601,8 @@ func (b *outcomeBody) settleAtEOF() {
 				maxJSONInspected))
 			return
 		}
-		if message, found := jsonErrorEnvelope(b.jsonPrefix); found {
-			b.settle(false, "upstream sent an error instead of an answer: "+message)
+		if message := collectedEvidence(b.sniffer.path, b.jsonPrefix); message != "" {
+			b.settle(false, message)
 			return
 		}
 		b.settle(true, "")
@@ -624,300 +626,6 @@ func (b *outcomeBody) Close() error {
 		b.settle(false, "upstream stream was closed before it ended")
 	}
 	return b.body.Close()
-}
-
-// jsonErrorEnvelope reports the upstream error a collected JSON body carries, if
-// any. A body that does not parse (a large prefix, a non-JSON payload) is not an
-// error envelope: it was an answer the proxy cannot fully inspect.
-func jsonErrorEnvelope(body []byte) (string, bool) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", false
-	}
-	var probe struct {
-		Error json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(trimmed, &probe); err != nil {
-		return "", false
-	}
-	errorText := strings.TrimSpace(string(probe.Error))
-	if errorText == "" || errorText == "null" {
-		return "", false
-	}
-	var object struct {
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(probe.Error, &object); err == nil && strings.TrimSpace(object.Message) != "" {
-		return strings.TrimSpace(object.Message), true
-	}
-	return "upstream reported an error", true
-}
-
-// maxSniffedLine bounds the memory the error scan needs: only a single SSE LINE is
-// ever held, never the stream.
-const maxSniffedLine = 64 << 10
-
-// sseOutcomeSniffer decides whether a 200 SSE body was a real generation: it scans
-// `data:` payloads line by line for an upstream ERROR, and records whether the
-// stream carried actual answer CONTENT and the wire's own SUCCESS TERMINAL.
-//
-// `sawData` alone is not enough. A stream that carried only `message_start` (or an
-// `in_progress` snapshot) has data, produced no answer, and used to be certified as
-// a served generation — the gate then accepted a turn the upstream never answered.
-type sseOutcomeSniffer struct {
-	line []byte
-	// sawData records that at least one `data:` payload arrived: an SSE body that
-	// never carried one produced no answer, whatever its status was.
-	sawData bool
-	// sawSemantic records that at least one payload carried answer CONTENT (text,
-	// reasoning, a tool call or its arguments) rather than lifecycle bookkeeping.
-	sawSemantic bool
-	// sawTerminal records the wire's own success terminal: a Responses
-	// completed/incomplete event, an Anthropic message_stop, or a Chat finish or
-	// `[DONE]` marker.
-	sawTerminal bool
-}
-
-// feed consumes bytes and reports the first upstream error it sees.
-func (s *sseOutcomeSniffer) feed(p []byte) (string, bool) {
-	s.line = append(s.line, p...)
-	for {
-		idx := bytes.IndexByte(s.line, '\n')
-		if idx < 0 {
-			if len(s.line) > maxSniffedLine {
-				// One absurdly long line: drop it rather than buffering the body.
-				s.line = s.line[:0]
-			}
-			return "", false
-		}
-		line := string(s.line[:idx])
-		s.line = s.line[idx+1:]
-		if message, found := sseLineError(line); found {
-			return message, true
-		}
-		s.observe(line)
-	}
-}
-
-// observe records what one SSE line contributes to the served verdict.
-func (s *sseOutcomeSniffer) observe(line string) {
-	if isSSEDoneLine(line) {
-		// The Chat end-of-stream marker is a terminal in its own right.
-		s.sawData = true
-		s.sawTerminal = true
-		return
-	}
-	payload, ok := sseDataPayload(line)
-	if !ok {
-		return
-	}
-	s.sawData = true
-	probe, ok := decodeSSEPayload(payload)
-	if !ok {
-		// An unparseable payload is still an answer event: the upstream sent
-		// something for the turn, and refusing it would hide a real generation.
-		s.sawSemantic = true
-		return
-	}
-	if probe.semantic() {
-		s.sawSemantic = true
-	}
-	if probe.terminal() {
-		s.sawTerminal = true
-	}
-}
-
-// sseDataPayload returns the payload of one `data:` line (never `[DONE]`).
-func sseDataPayload(line string) (string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "data:") {
-		return "", false
-	}
-	payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-	if payload == "" || payload == "[DONE]" {
-		return "", false
-	}
-	return payload, true
-}
-
-// isSSEDoneLine reports whether one SSE line is the Chat end-of-stream marker.
-func isSSEDoneLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "data:") {
-		return false
-	}
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")) == "[DONE]"
-}
-
-// ssePayloadProbe is the union shape one SSE payload is classified with.
-//
-// It is deliberately protocol-agnostic: the capture sees whatever wire the agent's
-// vendor SDK speaks, and must decide "answer" versus "bookkeeping" for all of them.
-type ssePayloadProbe struct {
-	Type string `json:"type"`
-	// Done marks the Chat end-of-stream marker (decoded separately).
-	Done bool
-	// Delta is a plain string (Chat content) or an object (Anthropic/Responses
-	// deltas carrying text, thinking or partial tool arguments).
-	Delta json.RawMessage `json:"delta"`
-	// Choice deltas and finish reasons (Chat).
-	Choices []struct {
-		Delta struct {
-			Content          string            `json:"content"`
-			ReasoningContent string            `json:"reasoning_content"`
-			ToolCalls        []json.RawMessage `json:"tool_calls"`
-		} `json:"delta"`
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-	// ContentBlock is the Anthropic block a start event opens.
-	ContentBlock *struct {
-		Type  string          `json:"type"`
-		Text  string          `json:"text"`
-		Input json.RawMessage `json:"input"`
-	} `json:"content_block"`
-	// StopReason is the Anthropic message/message_delta stop reason carrier.
-	StopReason string `json:"stop_reason"`
-	// Response is the Responses lifecycle snapshot.
-	Response *struct {
-		Status string `json:"status"`
-	} `json:"response"`
-}
-
-// decodeSSEPayload decodes one SSE data payload.
-func decodeSSEPayload(payload string) (ssePayloadProbe, bool) {
-	probe := ssePayloadProbe{Done: payload == "[DONE]"}
-	if probe.Done {
-		return probe, true
-	}
-	if err := json.Unmarshal([]byte(payload), &probe); err != nil {
-		return ssePayloadProbe{}, false
-	}
-	return probe, true
-}
-
-// semantic reports whether the payload carried answer CONTENT.
-func (p ssePayloadProbe) semantic() bool {
-	for _, choice := range p.Choices {
-		if choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0 {
-			return true
-		}
-		if choice.Message.Content != "" {
-			return true
-		}
-	}
-	if deltaCarriesContent(p.Delta) {
-		return true
-	}
-	if p.ContentBlock != nil {
-		if p.ContentBlock.Text != "" {
-			return true
-		}
-		input := strings.TrimSpace(string(p.ContentBlock.Input))
-		if input != "" && input != "null" && input != "{}" {
-			return true
-		}
-	}
-	// A Responses item/content DONE frame carries the finished content.
-	switch p.Type {
-	case "response.output_item.done", "response.content_part.done", "response.output_text.done",
-		"response.function_call_arguments.done", "response.reasoning_summary_text.done":
-		return true
-	}
-	return false
-}
-
-// terminal reports whether the payload is the wire's own success terminal.
-func (p ssePayloadProbe) terminal() bool {
-	switch p.Type {
-	case "response.completed", "response.incomplete":
-		// A Responses terminal must carry a completed/incomplete snapshot; a
-		// `response.failed` is handled as an error before this point.
-		return p.Response == nil || p.Response.Status == "completed" || p.Response.Status == "incomplete"
-	case "message_stop":
-		return true
-	}
-	if p.Done {
-		return true
-	}
-	for _, choice := range p.Choices {
-		if choice.FinishReason != nil && *choice.FinishReason != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// deltaCarriesContent reports whether a delta payload (a plain string or an object
-// carrying text, thinking or partial tool JSON) holds non-empty content.
-func deltaCarriesContent(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return false
-	}
-	var text string
-	if err := json.Unmarshal(trimmed, &text); err == nil {
-		return text != ""
-	}
-	var object struct {
-		Text        string `json:"text"`
-		Thinking    string `json:"thinking"`
-		PartialJSON string `json:"partial_json"`
-		Content     string `json:"content"`
-	}
-	if err := json.Unmarshal(trimmed, &object); err != nil {
-		return false
-	}
-	return object.Text != "" || object.Thinking != "" || object.PartialJSON != "" || object.Content != ""
-}
-
-// sseLineError reports the upstream error a single SSE line carries, if any.
-//
-// Three shapes carry an error instead of an answer: the OpenAI/Chat error object
-// ({"error":{…}}), the Anthropic error event ({"type":"error",…}) and the
-// Responses failure terminal ({"type":"response.failed","response":{"status":
-// "failed",…}}). Each one means the 2xx produced no generation.
-func sseLineError(line string) (string, bool) {
-	payload, ok := sseDataPayload(line)
-	if !ok {
-		return "", false
-	}
-	var probe struct {
-		Type  string `json:"type"`
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-		Response *struct {
-			Status string `json:"status"`
-			Error  *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		} `json:"response"`
-	}
-	if err := json.Unmarshal([]byte(payload), &probe); err != nil {
-		return "", false
-	}
-	if probe.Error != nil {
-		message := strings.TrimSpace(probe.Error.Message)
-		if message == "" {
-			message = "upstream reported an error inside the stream"
-		}
-		return message, true
-	}
-	if probe.Type == "error" {
-		return "upstream reported an error inside the stream", true
-	}
-	if probe.Type == "response.failed" || (probe.Response != nil && probe.Response.Status == "failed") {
-		message := "upstream reported a failed response inside the stream"
-		if probe.Response != nil && probe.Response.Error != nil && strings.TrimSpace(probe.Response.Error.Message) != "" {
-			message = strings.TrimSpace(probe.Response.Error.Message)
-		}
-		return message, true
-	}
-	return "", false
 }
 
 // main runs the capture proxy.

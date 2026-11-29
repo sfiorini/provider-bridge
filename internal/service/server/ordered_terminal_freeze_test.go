@@ -262,7 +262,9 @@ func TestStagedWriterFreezesTheDeliveredUsage(t *testing.T) {
 		t.Fatalf("Write delta: %v", err)
 	}
 	// The terminal's report is the one that describes the delivered answer.
-	if _, err := writer.Write([]byte(stagedFrame("response.completed", stagedUsageTerminal("resp_1", "offer-model", 5, 2)))); err != nil {
+	terminal := stagedFrame("response.completed", stagedUsageTerminal("resp_1", "offer-model", 5, 2))
+	trailer := "data: " + strings.Repeat("x", postCommitFrameLimit) + "\n\n"
+	if _, err := writer.Write([]byte(terminal + trailer)); err != nil {
 		t.Fatalf("Write terminal: %v", err)
 	}
 	// A suppressed frame's usage must never reach the freeze.

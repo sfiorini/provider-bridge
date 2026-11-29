@@ -25,6 +25,18 @@ import (
 	"time"
 )
 
+const messagesAnswer = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}`
+const chatAnswer = `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`
+const chatChunk = `{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"}}]}`
+const chatFinish = `{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+const messagesStart = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant"}}`
+const messagesTextStart = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+const messagesBlockStop = `{"type":"content_block_stop","index":0}`
+const messagesDelta = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}`
+const messagesEnd = `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`
+
+func sseData(payload string) string { return "data: " + payload + "\n\n" }
+
 // testProxy starts the capture proxy in front of a fake upstream and returns the
 // proxy URL, the capture path, and a recorder of what the upstream received.
 func testProxy(t *testing.T, header string) (string, string, *upstreamRecorder) {
@@ -37,7 +49,14 @@ func testProxy(t *testing.T, header string) (string, string, *upstreamRecorder) 
 		recorder.bodies = append(recorder.bodies, string(body))
 		recorder.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true}`)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			fmt.Fprint(w, messagesAnswer)
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			fmt.Fprint(w, chatAnswer)
+		default:
+			fmt.Fprint(w, `{"ok":true}`)
+		}
 	}))
 	t.Cleanup(upstream.Close)
 	parsed, err := url.Parse(upstream.URL)
@@ -550,7 +569,7 @@ func TestCaptureWritesTheStartLineBeforeForwarding(t *testing.T) {
 		mu.Unlock()
 		<-release
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true}`)
+		fmt.Fprint(w, messagesAnswer)
 	}))
 	t.Cleanup(upstream.Close)
 	proxyURL, path := startCaptureProxy(t, upstream.URL)
@@ -673,7 +692,7 @@ func TestCaptureRecordsA200SSEErrorAsNotServed(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+				fmt.Fprint(w, sseData(messagesStart))
 				fmt.Fprint(w, "data: "+tc.payload+"\n\n")
 			}))
 			t.Cleanup(upstream.Close)
@@ -722,8 +741,7 @@ func TestCaptureRecordsA200StreamAsServed(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		fmt.Fprint(w, sseData(chatChunk)+sseData(chatFinish)+sseData("[DONE]"))
 	}))
 	t.Cleanup(upstream.Close)
 	proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
@@ -750,15 +768,15 @@ func TestCaptureRecordsA200StreamAsServed(t *testing.T) {
 // a multi-megabyte body of ordinary deltas is scanned with bounded memory and left
 // served.
 func TestCaptureSSESnifferIsBounded(t *testing.T) {
-	var sniffer sseOutcomeSniffer
-	chunk := []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", 512) + "\"}}]}\n\n")
+	sniffer := sseOutcomeSniffer{path: "/chat/completions"}
+	chunk := []byte(sseData(strings.Replace(chatChunk, "hi", strings.Repeat("x", 512), 1)))
 	for i := 0; i < 4096; i++ {
 		if message, found := sniffer.feed(chunk); found {
 			t.Fatalf("a clean delta was read as an error: %q", message)
 		}
 	}
-	if len(sniffer.line) > maxSniffedLine {
-		t.Fatalf("the sniffer retained %d bytes, want at most %d", len(sniffer.line), maxSniffedLine)
+	if len(sniffer.line) > maxSniffedFrame {
+		t.Fatalf("the sniffer retained %d bytes, want at most %d", len(sniffer.line), maxSniffedFrame)
 	}
 	if !sniffer.sawSemantic {
 		t.Fatal("the sniffer lost the answer content it scanned")
@@ -827,6 +845,7 @@ func TestCaptureFailsClosedWhenTheStartLineCannotBeWritten(t *testing.T) {
 func TestCaptureClassifiesA200WithoutAnAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		path        string
 		contentType string
 		body        string
 		wantServed  bool
@@ -842,14 +861,14 @@ func TestCaptureClassifiesA200WithoutAnAnswer(t *testing.T) {
 			contentType: "text/event-stream",
 			body:        "data: {\"error\":{\"message\":\"overloaded\"}}\n\n",
 			wantReason:  "overloaded"},
-		{name: "SSE responses failure terminal",
+		{name: "SSE responses failure terminal", path: "/v1/responses",
 			contentType: "text/event-stream",
 			body: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
 				"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"status\":\"failed\",\"error\":{\"message\":\"model unavailable\"}}}\n\n",
 			wantReason: "model unavailable"},
 		{name: "SSE answer",
 			contentType: "text/event-stream",
-			body:        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+			body:        sseData(chatChunk) + sseData(chatFinish) + sseData("[DONE]"),
 			wantServed:  true},
 		{name: "JSON error object",
 			contentType: "application/json",
@@ -857,7 +876,7 @@ func TestCaptureClassifiesA200WithoutAnAnswer(t *testing.T) {
 			wantReason:  "no capacity"},
 		{name: "JSON answer",
 			contentType: "application/json",
-			body:        `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}`,
+			body:        chatAnswer,
 			wantServed:  true},
 	} {
 		tc := tc
@@ -870,7 +889,11 @@ func TestCaptureClassifiesA200WithoutAnAnswer(t *testing.T) {
 			t.Cleanup(upstream.Close)
 			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
 
-			request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+			path := tc.path
+			if path == "" {
+				path = "/v1/chat/completions"
+			}
+			request, err := http.NewRequest(http.MethodPost, proxyURL+path,
 				strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
 			if err != nil {
 				t.Fatalf("build request: %v", err)
@@ -920,7 +943,7 @@ func TestCaptureForwardsAnOversizedRequestUnchanged(t *testing.T) {
 		recorder.bodies = append(recorder.bodies, string(received))
 		recorder.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"id":"c1","choices":[]}`)
+		fmt.Fprint(w, messagesAnswer)
 	}))
 	t.Cleanup(upstream.Close)
 	proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
@@ -1041,89 +1064,33 @@ func TestCaptureDoesNotCertifyAnUnclassifiableJSONBody(t *testing.T) {
 // without an end) is never certified.
 func TestSSEOutcomeSnifferRequiresContentAndTerminal(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		frames       []string
-		wantSemantic bool
-		wantTerminal bool
+		name, path, body                        string
+		wantSemantic, wantTerminal, wantFailure bool
 	}{
-		{
-			name:   "message_start only",
-			frames: []string{`{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":3}}}`},
-		},
-		{
-			name:   "a Responses in_progress snapshot only",
-			frames: []string{`{"type":"response.in_progress","response":{"id":"r1","status":"in_progress"}}`},
-		},
-		{
-			name: "content without a terminal",
-			frames: []string{
-				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}`,
-			},
-			wantSemantic: true,
-		},
-		{
-			name:         "a terminal without content",
-			frames:       []string{`{"type":"message_stop"}`},
-			wantTerminal: true,
-		},
-		{
-			name: "content and the Anthropic terminal",
-			frames: []string{
-				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}`,
-				`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
-				`{"type":"message_stop"}`,
-			},
-			wantSemantic: true,
-			wantTerminal: true,
-		},
-		{
-			name: "a tool call is content",
-			frames: []string{
-				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\""}}`,
-				`{"type":"message_stop"}`,
-			},
-			wantSemantic: true,
-			wantTerminal: true,
-		},
-		{
-			name:         "chat content and finish",
-			frames:       []string{`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`},
-			wantSemantic: true,
-			wantTerminal: true,
-		},
-		{
-			name:         "chat [DONE] alone",
-			frames:       []string{`[DONE]`},
-			wantTerminal: true,
-		},
-		{
-			name: "responses content and completed snapshot",
-			frames: []string{
-				`{"type":"response.output_text.delta","delta":"OK"}`,
-				`{"type":"response.completed","response":{"id":"r1","status":"completed"}}`,
-			},
-			wantSemantic: true,
-			wantTerminal: true,
-		},
+		{"Messages start only", "/messages", sseData(messagesStart), false, false, false},
+		{"Messages content without terminal", "/messages", sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop), true, false, false},
+		{"Messages stop without terminal delta", "/messages", sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop) + sseData(`{"type":"message_stop"}`), true, false, true},
+		{"Messages tool use", "/messages", sseData(messagesStart) + sseData(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}`) + sseData(messagesBlockStop) + sseData(strings.Replace(messagesEnd, "end_turn", "tool_use", 1)) + sseData(`{"type":"message_stop"}`), true, true, false},
+		{"Chat content and finish", "/chat/completions", sseData(chatChunk) + sseData(chatFinish) + sseData("[DONE]"), true, true, false},
+		{"Chat done without finish", "/chat/completions", sseData(chatChunk) + sseData("[DONE]"), true, false, true},
+		{"Chat finish without done", "/chat/completions", sseData(chatChunk) + sseData(chatFinish), true, false, false},
+		{"Chat empty tool call", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{}]`, 1)) + sseData(chatFinish) + sseData("[DONE]"), false, true, false},
+		{"Chat function invocation", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]`, 1)) + sseData(strings.Replace(chatFinish, "stop", "tool_calls", 1)) + sseData("[DONE]"), true, true, false},
+		{"Foreign terminal", "/messages", sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop) + sseData(chatFinish), true, false, true},
 	} {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			var sniffer sseOutcomeSniffer
-			for _, frame := range tc.frames {
-				if message, found := sniffer.feed([]byte("data: " + frame + "\n\n")); found {
-					t.Fatalf("a clean frame was read as an error: %q", message)
+			sniffer := sseOutcomeSniffer{path: tc.path}
+			// Exercise frame assembly when every field is split across reads.
+			var reason string
+			var failed bool
+			for i := range len(tc.body) {
+				reason, failed = sniffer.feed([]byte(tc.body[i : i+1]))
+				if failed {
+					break
 				}
 			}
-			if !sniffer.sawData {
-				t.Fatal("the sniffer lost the data payloads it scanned")
-			}
-			if sniffer.sawSemantic != tc.wantSemantic {
-				t.Fatalf("sawSemantic = %v, want %v (%s)", sniffer.sawSemantic, tc.wantSemantic, tc.name)
-			}
-			if sniffer.sawTerminal != tc.wantTerminal {
-				t.Fatalf("sawTerminal = %v, want %v (%s)", sniffer.sawTerminal, tc.wantTerminal, tc.name)
+			if failed != tc.wantFailure || sniffer.sawSemantic != tc.wantSemantic || sniffer.sawTerminal != tc.wantTerminal {
+				t.Fatalf("failure=%v (%s), semantic=%v terminal=%v", failed, reason, sniffer.sawSemantic, sniffer.sawTerminal)
 			}
 		})
 	}
@@ -1142,18 +1109,17 @@ func TestCaptureDoesNotCertifyALifecycleOnlyOrTruncatedStream(t *testing.T) {
 	}{
 		{
 			name:     "message_start only",
-			body:     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n",
+			body:     sseData(messagesStart),
 			reasonIn: "no answer content",
 		},
 		{
 			name:     "content without a terminal",
-			body:     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+			body:     sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop),
 			reasonIn: "without a validated success terminal",
 		},
 		{
-			name: "content and the terminal",
-			body: "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n" +
-				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			name:   "content and the terminal",
+			body:   sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop) + sseData(messagesEnd) + sseData(`{"type":"message_stop"}`),
 			served: true,
 		},
 	} {
@@ -1186,6 +1152,51 @@ func TestCaptureDoesNotCertifyALifecycleOnlyOrTruncatedStream(t *testing.T) {
 			}
 			if tc.reasonIn != "" && !strings.Contains(attempts[0].Error, tc.reasonIn) {
 				t.Fatalf("error = %q, want it to mention %q", attempts[0].Error, tc.reasonIn)
+			}
+		})
+	}
+}
+
+func TestCaptureRejectsInvalidGenerationEvidence(t *testing.T) {
+	const responsesDelta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n"
+	const responsesEnd = `{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}}`
+	for _, tc := range []struct {
+		name, path, contentType, body string
+		served                        bool
+	}{
+		{"invalid JSON", "/responses", "application/json", "{", false},
+		{"empty object", "/responses", "application/json", "{}", false},
+		{"failed response", "/responses", "application/json", `{"id":"resp_1","object":"response","status":"failed","output":[]}`, false},
+		{"malformed SSE payload", "/responses", "text/event-stream", "data: junk\n\ndata: " + responsesEnd + "\n\n", false},
+		{"no response snapshot", "/responses", "text/event-stream", responsesDelta + "data: {\"type\":\"response.completed\"}\n\n", false},
+		{"empty response snapshot", "/responses", "text/event-stream", responsesDelta + "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n", false},
+		{"conflicting terminal status", "/responses", "text/event-stream", "data: " + strings.Replace(responsesEnd, `"status":"completed"`, `"status":"incomplete"`, 1) + "\n\n", false},
+		{"unterminated SSE frame", "/responses", "text/event-stream", responsesDelta + "data: " + responsesEnd + "\n", false},
+		{"empty done frame", "/responses", "text/event-stream", "data: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\"}\n\n", false},
+		{"same frame has contradictory data", "/responses", "text/event-stream", "data: " + responsesEnd + "\ndata: {}\n\n", false},
+		{"complete response snapshot", "/responses", "text/event-stream", "event: response.completed\r\ndata: " + responsesEnd + "\r\n\r\n", true},
+		{"complete collected response", "/responses", "application/json", strings.TrimSuffix(strings.TrimPrefix(responsesEnd, `{"type":"response.completed","response":`), "}"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(upstream.Close)
+			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+			response, err := http.Post(proxyURL+"/v1"+tc.path, "application/json",
+				strings.NewReader(`{"model":"glm-5","input":"qual-0123456789abcdef"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			forwarded, err := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if err != nil || string(forwarded) != tc.body {
+				t.Fatalf("forwarded %q, error %v", forwarded, err)
+			}
+			attempts := resolvedAttempts(readCapture(t, capturePath))
+			if len(attempts) != 1 || attempts[0].Served != tc.served {
+				t.Fatalf("attempts = %+v, want one outcome with served=%v", attempts, tc.served)
 			}
 		})
 	}

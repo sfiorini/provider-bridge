@@ -1310,6 +1310,9 @@ func TestOrderedACPTerminalMapping(t *testing.T) {
 		if response["status"] != "completed" {
 			t.Fatalf("status field = %v, want completed", response["status"])
 		}
+		if output, ok := response["output"].([]any); !ok || len(output) != 0 {
+			t.Fatalf("empty turn output = %#v, want []", response["output"])
+		}
 		if text, _ := response["output_text"].(string); text != "" {
 			t.Fatalf("empty turn produced output_text %q", text)
 		}

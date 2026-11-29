@@ -87,13 +87,6 @@ const (
 // qualificationCapTokens is the Messages max_tokens of the documented fixture.
 const qualificationCapTokens = 8
 
-// qualificationOutputCap bounds the output tokens a SERVED Responses or Chat
-// answer may report. An ACP profile has no verified per-turn ceiling (the reason
-// Messages is gated), so the gate proves the delivered answer was small instead of
-// trusting it: a fixture prompt asks for "Reply OK", and an answer above this bound
-// means the gate cannot claim a bounded turn.
-const qualificationOutputCap = qualificationCapTokens
-
 // wiresEnv is the validated deployment and correlation configuration.
 type wiresEnv struct {
 	BaseURL          string
@@ -155,9 +148,7 @@ func TestRealAgentWires(t *testing.T) {
 			} else {
 				harness.requireCompletedResponse(record, target.model)
 			}
-			// The profile has no verified per-turn ceiling, so the gate proves the
-			// ANSWER the consumer received stayed inside the qualification bound.
-			harness.requireMeasuredOutputCap(record, measuredResponsesUsage(record))
+
 		}
 	}
 
@@ -188,9 +179,7 @@ func TestRealAgentWires(t *testing.T) {
 			} else {
 				harness.requireChatCompletion(record, target.model)
 			}
-			// Same rule on the Chat wire: the delivered completion tokens are
-			// measured and inside the qualification bound.
-			harness.requireMeasuredOutputCap(record, measuredChatUsage(record))
+
 		}
 	}
 
@@ -319,19 +308,19 @@ func TestRealAgentWires(t *testing.T) {
 			// it would answer a different request than the caller sent.
 			name: "responses-max-output-tokens", endpoint: "/v1/responses", want: "max_output_tokens",
 			body: map[string]any{"model": cfg.Wrapper, "store": false, "input": "Reply OK",
-				"max_output_tokens": qualificationOutputCap},
+				"max_output_tokens": qualificationCapTokens},
 		},
 		{
 			name: "chat-max-completion-tokens", endpoint: "/v1/chat/completions", want: "max_completion_tokens",
 			body: map[string]any{"model": cfg.Wrapper,
 				"messages":              []any{map[string]any{"role": "user", "content": "Reply OK"}},
-				"max_completion_tokens": qualificationOutputCap},
+				"max_completion_tokens": qualificationCapTokens},
 		},
 		{
 			name: "chat-max-tokens", endpoint: "/v1/chat/completions", want: "max_tokens",
 			body: map[string]any{"model": cfg.Wrapper,
 				"messages":   []any{map[string]any{"role": "user", "content": "Reply OK"}},
-				"max_tokens": qualificationOutputCap},
+				"max_tokens": qualificationCapTokens},
 		},
 	}
 	for _, rejection := range rejections {
@@ -677,11 +666,12 @@ func (h *acpWireHarness) requireNoOfferLeak(record acpWireCase) {
 func (h *acpWireHarness) requireCompletedResponse(record acpWireCase, model string) {
 	h.t.Helper()
 	var response struct {
-		ID         string `json:"id"`
-		Object     string `json:"object"`
-		Status     string `json:"status"`
-		Model      string `json:"model"`
-		OutputText string `json:"output_text"`
+		ID         string          `json:"id"`
+		Object     string          `json:"object"`
+		Status     string          `json:"status"`
+		Model      string          `json:"model"`
+		OutputText string          `json:"output_text"`
+		Usage      json.RawMessage `json:"usage"`
 		Output     []struct {
 			ID      string `json:"id"`
 			Type    string `json:"type"`
@@ -734,10 +724,7 @@ func (h *acpWireHarness) requireCompletedResponse(record acpWireCase, model stri
 	if response.OutputText != text {
 		h.t.Fatalf("%s output_text = %q, want the concatenated parts %q", record.Name, response.OutputText, text)
 	}
-	// A usage object the wire actually carried must stay inside the qualification
-	// bound; an ABSENT one is reported by requireMeasuredOutputCap, which the live
-	// gate calls for the cases whose answer must be bounded.
-	h.requireOutputWithinCap(record, "collected usage.output_tokens", measuredResponsesUsage(record))
+	h.requireCollectedUsage(record.Name, response.Usage)
 }
 
 // sseFrame is one parsed SSE frame.
@@ -784,7 +771,7 @@ func decodeFrame(t gateT, frame sseFrame) map[string]any {
 		return nil
 	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(frame.Data), &payload); err != nil {
+	if err := decodeWireJSON([]byte(frame.Data), &payload); err != nil {
 		t.Fatalf("decode SSE frame %q data %q: %v", frame.Event, frame.Data, err)
 	}
 	return payload
@@ -814,9 +801,9 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	var itemDone *outputItemFrame
 	var itemAddedID, itemDoneID string
 	var eventItemID string
-	var eventOutputIndex = -1
-	var eventContentIndex = -1
-	sequences := make([]int, 0, len(frames))
+	var eventOutputIndex int64 = -1
+	var eventContentIndex int64 = -1
+	sequences := make([]int64, 0, len(frames))
 	sequenceMissing := false
 	for index, frame := range frames {
 		payload := decodeFrame(h.t, frame)
@@ -846,28 +833,28 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 						record.Name, eventItemID, itemID, order)
 				}
 			}
-			if outputIndex, ok := payload["output_index"].(float64); ok {
+			if outputIndex, ok := nonnegativeWireInteger(payload["output_index"]); ok {
 				if eventOutputIndex == -1 {
-					eventOutputIndex = int(outputIndex)
-				} else if eventOutputIndex != int(outputIndex) {
+					eventOutputIndex = outputIndex
+				} else if eventOutputIndex != outputIndex {
 					h.t.Fatalf("%s changed output_index from %d to %d (%v)",
-						record.Name, eventOutputIndex, int(outputIndex), order)
+						record.Name, eventOutputIndex, outputIndex, order)
 				}
 			}
-			if contentIndex, ok := payload["content_index"].(float64); ok {
+			if contentIndex, ok := nonnegativeWireInteger(payload["content_index"]); ok {
 				if eventContentIndex == -1 {
-					eventContentIndex = int(contentIndex)
-				} else if eventContentIndex != int(contentIndex) {
+					eventContentIndex = contentIndex
+				} else if eventContentIndex != contentIndex {
 					h.t.Fatalf("%s changed content_index from %d to %d (%v)",
-						record.Name, eventContentIndex, int(contentIndex), order)
+						record.Name, eventContentIndex, contentIndex, order)
 				}
 			}
 			if rawSequence, ok := payload["sequence_number"]; ok {
-				sequence, isNumber := rawSequence.(float64)
+				sequence, isNumber := nonnegativeWireInteger(rawSequence)
 				if !isNumber {
 					h.t.Fatalf("%s sequence_number = %v, want a number", record.Name, rawSequence)
 				}
-				sequences = append(sequences, int(sequence))
+				sequences = append(sequences, sequence)
 			} else {
 				sequenceMissing = true
 			}
@@ -1055,7 +1042,7 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	if terminalIndex != len(frames)-1 {
 		h.t.Fatalf("%s emitted frames after the terminal: %v", record.Name, order[terminalIndex+1:])
 	}
-	h.requireOutputWithinCap(record, "terminal response.usage.output_tokens", measuredResponsesUsage(record))
+	h.requireOptionalWireUsage(record.Name, response["usage"])
 }
 
 // contentPartFrame is the part carried by a content_part event.
@@ -1076,9 +1063,10 @@ type outputItemFrame struct {
 func (h *acpWireHarness) requireChatCompletion(record acpWireCase, model string) {
 	h.t.Helper()
 	var response struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		Model   string `json:"model"`
+		ID      string          `json:"id"`
+		Object  string          `json:"object"`
+		Model   string          `json:"model"`
+		Usage   json.RawMessage `json:"usage"`
 		Choices []struct {
 			Message struct {
 				Role      string          `json:"role"`
@@ -1116,7 +1104,7 @@ func (h *acpWireHarness) requireChatCompletion(record acpWireCase, model string)
 	if len(choice.Message.ToolCalls) > 0 {
 		h.t.Fatalf("%s leaked agent tool calls as consumer tool_calls", record.Name)
 	}
-	h.requireOutputWithinCap(record, "collected usage.completion_tokens", measuredChatUsage(record))
+	h.requireCollectedUsage(record.Name, response.Usage)
 }
 
 // requireChatStream asserts the exact Chat chunk sequence: one role chunk, stable
@@ -1158,7 +1146,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 		if payload["object"] != "chat.completion.chunk" {
 			h.t.Fatalf("%s chunk object = %v, want chat.completion.chunk (data=%s)", record.Name, payload["object"], frame.Data)
 		}
-		if created, _ := payload["created"].(float64); created <= 0 {
+		if created, ok := nonnegativeWireInteger(payload["created"]); !ok || created <= 0 {
 			h.t.Fatalf("%s chunk has no created timestamp (data=%s)", record.Name, frame.Data)
 		}
 		if payload["model"] != model {
@@ -1179,13 +1167,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 			if !hasUsage {
 				h.t.Fatalf("%s emitted an empty-choices chunk without usage", record.Name)
 			}
-			// The usage-only chunk reports the verified wire counts as numbers.
-			for _, field := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
-				if _, ok := usage[field].(float64); !ok {
-					h.t.Fatalf("%s usage-only chunk has no numeric %s (usage=%v)", record.Name, field, usage)
-				}
-			}
-			h.requireOutputWithinCap(record, "usage-only chunk completion_tokens", measuredChatUsage(record))
+			h.requireWireUsageObject(record.Name, usage, "usage-only chunk", "prompt_tokens", "completion_tokens", "total_tokens")
 			usageChunks++
 			usageAt = index
 			continue
@@ -1194,7 +1176,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 			h.t.Fatalf("%s chunk choices = %d, want 1", record.Name, len(choices))
 		}
 		choice, _ := choices[0].(map[string]any)
-		if choiceIndex, _ := choice["index"].(float64); choiceIndex != 0 {
+		if choiceIndex, ok := nonnegativeWireInteger(choice["index"]); !ok || choiceIndex != 0 {
 			h.t.Fatalf("%s choice index = %v, want 0", record.Name, choiceIndex)
 		}
 		delta, _ := choice["delta"].(map[string]any)
@@ -1246,151 +1228,6 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 	}
 	if doneAt != len(frames)-1 {
 		h.t.Fatalf("%s [DONE] is not the last frame (index %d of %d)", record.Name, doneAt, len(frames)-1)
-	}
-}
-
-// measuredUsage is the output-token count one recorded wire reported, and whether
-// it reported one at all. "0 measured" and "not measured" are different facts: an
-// absent report is never read as a zero, and a zero is a real measurement.
-//
-// Inspected says the recorded body could be read as the wire the case claims at
-// all; it separates "the wire reported nothing" from "the evidence is not the wire
-// this case names".
-type measuredUsage struct {
-	Tokens    int
-	Measured  bool
-	Inspected bool
-}
-
-// measuredResponsesUsage extracts the output tokens a Responses wire reported: the
-// top-level usage of a collected Response, or the usage the terminal event's
-// snapshot carries on a stream.
-func measuredResponsesUsage(record acpWireCase) measuredUsage {
-	if !record.Streaming {
-		var body struct {
-			Usage *struct {
-				OutputTokens *float64 `json:"output_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(record.Body), &body); err != nil {
-			return measuredUsage{}
-		}
-		if body.Usage == nil || body.Usage.OutputTokens == nil {
-			return measuredUsage{Inspected: true}
-		}
-		return measuredUsage{Tokens: int(*body.Usage.OutputTokens), Measured: true, Inspected: true}
-	}
-	frames := parseSSE(&silentGateT{}, record.Body)
-	for index := len(frames) - 1; index >= 0; index-- {
-		payload := decodeFrameQuiet(frames[index])
-		if payload == nil {
-			continue
-		}
-		event, _ := payload["type"].(string)
-		if event != "response.completed" && event != "response.incomplete" {
-			continue
-		}
-		response, _ := payload["response"].(map[string]any)
-		usage, _ := response["usage"].(map[string]any)
-		tokens, ok := usage["output_tokens"].(float64)
-		if !ok {
-			return measuredUsage{Inspected: true}
-		}
-		return measuredUsage{Tokens: int(tokens), Measured: true, Inspected: true}
-	}
-	// No terminal snapshot at all: the stream assertions own that verdict, so the
-	// cap cannot be read from this evidence.
-	return measuredUsage{}
-}
-
-// measuredChatUsage extracts the completion tokens a Chat wire reported: the
-// top-level usage of a chat.completion, or the usage-only chunk of a stream.
-func measuredChatUsage(record acpWireCase) measuredUsage {
-	if !record.Streaming {
-		var body struct {
-			Usage *struct {
-				CompletionTokens *float64 `json:"completion_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(record.Body), &body); err != nil {
-			return measuredUsage{}
-		}
-		if body.Usage == nil || body.Usage.CompletionTokens == nil {
-			return measuredUsage{Inspected: true}
-		}
-		return measuredUsage{Tokens: int(*body.Usage.CompletionTokens), Measured: true, Inspected: true}
-	}
-	for _, frame := range parseSSE(&silentGateT{}, record.Body) {
-		payload := decodeFrameQuiet(frame)
-		if payload == nil {
-			continue
-		}
-		if choices, _ := payload["choices"].([]any); len(choices) != 0 {
-			continue
-		}
-		usage, _ := payload["usage"].(map[string]any)
-		tokens, ok := usage["completion_tokens"].(float64)
-		if !ok {
-			continue
-		}
-		return measuredUsage{Tokens: int(tokens), Measured: true, Inspected: true}
-	}
-	return measuredUsage{}
-}
-
-// silentGateT is a gateT that records nothing: the extraction helpers read a
-// recorded wire they must never fail on, so a malformed frame is simply not a
-// measurement.
-type silentGateT struct{}
-
-func (*silentGateT) Helper()                        {}
-func (*silentGateT) Fatalf(format string, a ...any) {}
-func (*silentGateT) Logf(format string, a ...any)   {}
-
-// decodeFrameQuiet decodes one frame's JSON payload, reporting nil when it is not
-// JSON (or is the [DONE] marker).
-func decodeFrameQuiet(frame sseFrame) map[string]any {
-	if frame.Data == "" || frame.Data == "[DONE]" {
-		return nil
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(frame.Data), &payload); err != nil {
-		return nil
-	}
-	return payload
-}
-
-// requireOutputWithinCap asserts a measured output count stays inside the
-// qualification bound. It is a no-op when the wire reported nothing: whether an
-// absent report is acceptable depends on the case, and requireMeasuredOutputCap
-// makes that call.
-func (h *acpWireHarness) requireOutputWithinCap(record acpWireCase, where string, usage measuredUsage) {
-	h.t.Helper()
-	if !usage.Measured {
-		return
-	}
-	if usage.Tokens > qualificationOutputCap {
-		h.t.Fatalf("%s reported %d output tokens in %s, want at most %d: the qualification cannot claim a bounded answer",
-			record.Name, usage.Tokens, where, qualificationOutputCap)
-	}
-}
-
-// requireMeasuredOutputCap asserts the SERVED answer was bounded AND measured: the
-// gate proves the ≤8 bound from the consumer wire, so a wire that reports no output
-// count cannot satisfy it. Failing closed here is deliberate — certifying an
-// unmeasured turn would let an unbounded answer pass as a bounded one.
-func (h *acpWireHarness) requireMeasuredOutputCap(record acpWireCase, usage measuredUsage) {
-	h.t.Helper()
-	if !usage.Inspected {
-		h.t.Fatalf("%s is not a %s wire the gate can inspect for its output count (body=%s)",
-			record.Name, record.Endpoint, record.Body)
-	}
-	if !usage.Measured {
-		h.t.Fatalf("%s reported NO measured output tokens: the gate cannot prove the ≤%d bound for a served answer "+
-			"and must not certify an unmeasured one (body=%s)", record.Name, qualificationOutputCap, record.Body)
-	}
-	if usage.Tokens > qualificationOutputCap {
-		h.t.Fatalf("%s reported %d output tokens, want at most %d", record.Name, usage.Tokens, qualificationOutputCap)
 	}
 }
 
@@ -1511,7 +1348,7 @@ func (h *acpWireHarness) requireMessagesNative(record acpWireCase, model string)
 		h.t.Fatalf("%s carries no usage field at all: the strict SDK schema requires one (body=%s)", record.Name, record.Body)
 	}
 	var usageObject map[string]any
-	if err := json.Unmarshal(response.Usage, &usageObject); err != nil {
+	if err := decodeWireJSON(response.Usage, &usageObject); err != nil {
 		h.t.Fatalf("%s usage is not an object: %v (body=%s)", record.Name, err, record.Body)
 	}
 	h.requireWireUsageObject(record.Name, usageObject, "usage", "input_tokens", "output_tokens")
@@ -1626,12 +1463,66 @@ func (h *acpWireHarness) requireWireUsageObject(recordName string, raw any, wher
 			recordName, where, raw)
 	}
 	for _, field := range required {
-		count, ok := usage[field].(float64)
-		if !ok {
-			h.t.Fatalf("%s %s has no numeric %q (usage=%v)", recordName, where, field, usage)
+		if _, ok := nonnegativeWireInteger(usage[field]); !ok {
+			h.t.Fatalf("%s %s.%s = %v, want a representable non-negative integer", recordName, where, field, usage[field])
 		}
-		if count < 0 || count != float64(int64(count)) {
-			h.t.Fatalf("%s %s.%s = %v, want a non-negative integer", recordName, where, field, count)
+	}
+	h.requireOptionalWireUsage(recordName, usage)
+}
+
+// decodeWireJSON preserves integer spelling and precision for evidence checks.
+func decodeWireJSON(data []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("unexpected data after JSON value")
+	}
+	return nil
+}
+
+func nonnegativeWireInteger(raw any) (int64, bool) {
+	number, ok := raw.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	count, err := number.Int64()
+	return count, err == nil && count >= 0
+}
+
+func (h *acpWireHarness) requireCollectedUsage(recordName string, raw json.RawMessage) {
+	h.t.Helper()
+	if len(raw) == 0 {
+		return
+	}
+	var usage any
+	if err := decodeWireJSON(raw, &usage); err != nil {
+		h.t.Fatalf("%s invalid usage: %v", recordName, err)
+	}
+	h.requireOptionalWireUsage(recordName, usage)
+}
+
+func (h *acpWireHarness) requireOptionalWireUsage(recordName string, raw any) {
+	h.t.Helper()
+	if raw == nil {
+		return
+	}
+	usage, ok := raw.(map[string]any)
+	if !ok {
+		h.t.Fatalf("%s usage = %v, want a usage object", recordName, raw)
+	}
+	for field, value := range usage {
+		switch {
+		case strings.HasSuffix(field, "_tokens"):
+			if _, ok := nonnegativeWireInteger(value); !ok {
+				h.t.Fatalf("%s usage.%s = %v, want a representable non-negative integer", recordName, field, value)
+			}
+		case strings.HasSuffix(field, "_tokens_details"):
+			if value != nil {
+				h.requireOptionalWireUsage(recordName, value)
+			}
 		}
 	}
 }
@@ -1664,6 +1555,9 @@ func (h *acpWireHarness) requireMessagesTruncation(record acpWireCase, model str
 				h.t.Fatalf("messages model=%s stream=true stopped with %q, want the native max_tokens truncation at the fixture cap of %d (body=%s)",
 					model, reason, qualificationCapTokens, record.Body)
 			}
+			usage, _ := payload["usage"].(map[string]any)
+			count, _ := nonnegativeWireInteger(usage["output_tokens"])
+			h.requireMessagesOutputCap(record, count)
 			return
 		}
 		h.t.Fatalf("messages model=%s stream=true streamed no message_delta stop_reason (body=%s)", model, record.Body)
@@ -1671,7 +1565,7 @@ func (h *acpWireHarness) requireMessagesTruncation(record acpWireCase, model str
 	var response struct {
 		StopReason string `json:"stop_reason"`
 		Usage      struct {
-			OutputTokens int `json:"output_tokens"`
+			OutputTokens int64 `json:"output_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(record.Body), &response); err != nil {
@@ -1681,11 +1575,14 @@ func (h *acpWireHarness) requireMessagesTruncation(record acpWireCase, model str
 		h.t.Fatalf("messages model=%s stream=false stopped with %q, want the native max_tokens truncation at the fixture cap of %d (body=%s)",
 			model, response.StopReason, qualificationCapTokens, record.Body)
 	}
-	// The caller's cap must be honored: a truncation that reports MORE output
-	// tokens than the caller allowed is not the cap being enforced.
-	if response.Usage.OutputTokens > qualificationCapTokens {
-		h.t.Fatalf("messages model=%s stream=false reported %d output tokens under a %d-token cap (body=%s)",
-			model, response.Usage.OutputTokens, qualificationCapTokens, record.Body)
+	h.requireMessagesOutputCap(record, response.Usage.OutputTokens)
+}
+
+func (h *acpWireHarness) requireMessagesOutputCap(record acpWireCase, count int64) {
+	h.t.Helper()
+	if count < 1 || count > qualificationCapTokens {
+		h.t.Fatalf("messages model=%s stream=%v reported %d output tokens under a %d-token cap (body=%s)",
+			record.Model, record.Streaming, count, qualificationCapTokens, record.Body)
 	}
 }
 
@@ -2055,8 +1952,10 @@ type upstreamCapture struct {
 	// request (no correlation marker, no parseable model). A producer that
 	// predates the field still records attributed attempts, so an absent flag is
 	// inferred from a complete request_id/model pair.
-	Attributed *bool  `json:"attributed"`
-	Error      string `json:"error"`
+	Attributed  *bool  `json:"attributed"`
+	At          string `json:"at"`
+	Attribution string `json:"attribution"`
+	Error       string `json:"error"`
 }
 
 // attributedAttempt reports whether this attempt can evidence a gate request.
@@ -2098,6 +1997,9 @@ func (c upstreamCapture) servedGeneration() bool {
 	if c.InFlight {
 		return false
 	}
+	if c.Phase == capturePhaseOutcome {
+		return c.Served && c.Status >= 200 && c.Status < 300 && strings.TrimSpace(c.Error) == ""
+	}
 	if c.Status == 0 {
 		return c.Error == ""
 	}
@@ -2123,7 +2025,6 @@ const (
 //
 //   - start + outcome  → a settled attempt (its outcome is the evidence);
 //   - start only       → InFlight: the result is unknown, never a generation;
-//   - outcome only     → settled (a producer may write one line);
 //   - no attempt id    → a whole line from a producer that predates the two-line
 //     format.
 func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
@@ -2145,6 +2046,9 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		var entry upstreamCapture
 		if err := json.Unmarshal(line, &entry); err != nil {
 			t.Fatalf("decode upstream capture line %q: %v", line, err)
+		}
+		if (entry.Phase == "") != (strings.TrimSpace(entry.AttemptID) == "") {
+			t.Fatalf("upstream capture line %q must pair phase with an attempt_id", line)
 		}
 		switch entry.Phase {
 		case "":
@@ -2186,6 +2090,9 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		// response). Without this the gate would silently reinterpret `served:false`
 		// (or ignore a self-contradicting line) instead of refusing the evidence.
 		if entry.Phase == capturePhaseOutcome {
+			if entry.Status < 200 || entry.Status > 599 || (entry.Served && entry.Status >= 300) {
+				t.Fatalf("upstream capture line %q has an invalid outcome status %d for served=%v", line, entry.Status, entry.Served)
+			}
 			if entry.Served && strings.TrimSpace(entry.Error) != "" {
 				t.Fatalf("upstream capture line %q claims a served generation while carrying the error %q", line, entry.Error)
 			}
@@ -2213,6 +2120,9 @@ func joinCaptureAttempts(t gateT, raw []upstreamCapture, rawLines [][]byte) []up
 		}
 		pos, seen := index[entry.AttemptID]
 		if !seen {
+			if entry.Phase != capturePhaseStart {
+				t.Fatalf("upstream capture line %q is an orphan outcome for attempt %q", rawLines[i], entry.AttemptID)
+			}
 			index[entry.AttemptID] = len(out)
 			out = append(out, entry)
 			continue
@@ -2228,6 +2138,15 @@ func joinCaptureAttempts(t gateT, raw []upstreamCapture, rawLines [][]byte) []up
 			t.Fatalf("upstream capture line %q is a second outcome for attempt %q: one attempt has one outcome",
 				rawLines[i], entry.AttemptID)
 		}
+		start := out[pos]
+		if start.RequestID != entry.RequestID || start.TurnID != entry.TurnID ||
+			start.Provider != entry.Provider || start.Model != entry.Model || start.Path != entry.Path ||
+			start.At != entry.At || start.Attribution != entry.Attribution ||
+			(start.Attributed == nil) != (entry.Attributed == nil) ||
+			(start.Attributed != nil && *start.Attributed != *entry.Attributed) {
+			t.Fatalf("upstream capture line %q changes the start identity for attempt %q", rawLines[i], entry.AttemptID)
+		}
+
 		out[pos].Phase = entry.Phase
 		out[pos].Status = entry.Status
 		out[pos].Served = entry.Served
@@ -2256,10 +2175,8 @@ func validateWireFixture(record acpWireCase) string {
 	// Decode with json.Number so a field's JSON TYPE is checked exactly: a cap
 	// sent as 8.0, "8" or 8e0 is not the integer the Messages contract names, and
 	// a `store` sent as a string is not the boolean the Responses contract names.
-	decoder := json.NewDecoder(bytes.NewReader(record.Request))
-	decoder.UseNumber()
 	var body map[string]any
-	if err := decoder.Decode(&body); err != nil {
+	if err := decodeWireJSON(record.Request, &body); err != nil {
 		return "the recorded request is not JSON: " + err.Error()
 	}
 	model, _ := body["model"].(string)
@@ -2282,7 +2199,7 @@ func validateWireFixture(record acpWireCase) string {
 			return fmt.Sprintf("the recorded request carries a non-boolean store %v", raw)
 		}
 	}
-	maxTokens := 0
+	var maxTokens int64
 	if raw, present := body["max_tokens"]; present {
 		number, ok := raw.(json.Number)
 		if !ok {
@@ -2295,16 +2212,30 @@ func validateWireFixture(record acpWireCase) string {
 		if value <= 0 {
 			return "the recorded request declares a non-positive max_tokens"
 		}
-		if value > qualificationCapTokens {
+		if record.Endpoint == "/v1/messages" && value > qualificationCapTokens {
 			return fmt.Sprintf("the recorded request declares max_tokens %d above the fixture cap %d", value, qualificationCapTokens)
 		}
-		if value != qualificationCapTokens {
+		if record.Endpoint == "/v1/messages" && value != qualificationCapTokens {
 			return fmt.Sprintf("the recorded request declares max_tokens %d, want the documented fixture cap %d: a different cap is a different request", value, qualificationCapTokens)
 		}
-		maxTokens = int(value)
+		maxTokens = value
 	}
 	if record.Endpoint == "/v1/messages" && maxTokens == 0 {
 		return "a Messages fixture carries no max_tokens: the Messages contract has no valid request without it"
+	}
+	if !record.ExpectNoTurn {
+		var caps []string
+		switch record.Endpoint {
+		case "/v1/responses":
+			caps = []string{"max_output_tokens"}
+		case "/v1/chat/completions":
+			caps = []string{"max_tokens", "max_completion_tokens"}
+		}
+		for _, field := range caps {
+			if _, present := body[field]; present {
+				return fmt.Sprintf("the served two-wire fixture includes unapproved %s", field)
+			}
+		}
 	}
 	if record.Endpoint == "/v1/responses" {
 		// The API default for an omitted `store` is true, and an ACP turn has no
@@ -2843,6 +2774,7 @@ func (h *acpWireHarness) writeSummary(records []acpWireCase, turns []turnEvidenc
 			"Consumer-side SSE and collected bodies are asserted exactly; per-request turn correlation joins the bridge's dispatch, runner-acknowledgement and terminal-outcome log lines on a caller-supplied request id (public model, stream mode, pinned coordinates, applied model option).",
 			"The MCP nonce gate needs the runnable HTTP MCP fixture (internal/e2e/acpqualification/mcpfixture): it generates a secret nonce at tool-call time and records it against a fresh invocation id. SSE transports and consumer function callbacks are out of scope for this profile.",
 			"Images, client tools, tool history, system roles, sampling and token caps are refused for ACP members by design (fail closed).",
+			"Uncapped Responses and Chat fixtures, including the MCP nonce turn, may omit usage. Any supplied token counts are validated without imposing an output ceiling.",
 			"ACP Messages is only verified as truncating when a validated cap-proof artifact is supplied; otherwise the gate verifies the native 400 and the mixed-wrapper HTTP fallback.",
 		},
 	}
@@ -3005,6 +2937,12 @@ func TestWireGateAssertions(t *testing.T) {
 	noUsage := strings.Replace(chatStream,
 		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\n", "", 1)
 	h.requireChatStream(acpWireCase{Name: "chat/no-usage", Body: noUsage}, "qualified")
+	h.requireChatStream(acpWireCase{Name: "chat/uncapped-usage", Body: strings.Replace(chatStream,
+		`"completion_tokens":2,"total_tokens":13`, `"completion_tokens":19,"total_tokens":30`, 1)}, "qualified")
+	h.expectFailureContaining("fractional Chat stream usage", "representable non-negative integer", func(n *acpWireHarness) {
+		n.requireChatStream(acpWireCase{Name: "chat/fractional-usage", Body: strings.Replace(chatStream,
+			`"prompt_tokens":11`, `"prompt_tokens":11.5`, 1)}, "qualified")
+	})
 	// More than one usage-only chunk is still a protocol violation.
 	doubled := strings.Replace(chatStream, "data: [DONE]\n\n",
 		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\ndata: [DONE]\n\n", 1)

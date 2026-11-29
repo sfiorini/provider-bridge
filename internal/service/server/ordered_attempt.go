@@ -902,6 +902,7 @@ type ineligibleMember struct {
 // through its provider manager. A reload that lands anywhere between resolution
 // and completion therefore cannot mix two graph revisions inside one request.
 type attemptPlan struct {
+	Stream     bool
 	Model      string
 	Inbound    inboundWire
 	Members    []attemptMember
@@ -983,7 +984,7 @@ func (s *Server) planOrderedAttempt(snap *runtime.ConfigSnapshot, inbound inboun
 		// snapshot must close.
 		s.planObserver()
 	}
-	plan := &attemptPlan{Model: model, Inbound: inbound, Skipped: route.Skipped, Snapshot: snap}
+	plan := &attemptPlan{Model: model, Inbound: inbound, Stream: opts.Stream, Skipped: route.Skipped, Snapshot: snap}
 	if plan.Model == "" {
 		plan.Model = "route"
 	}
@@ -1835,6 +1836,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		}
 
 		if committed {
+			if !plan.Stream && !state.healthDeferred && ctx.Err() != nil {
+				failure = &attemptFailure{Kind: failureCanceled, ClientGone: true, Message: ctx.Err().Error()}
+			}
 			if failure != nil {
 				// A committed attempt that failed afterwards is a FAILED request.
 				// Bytes already reached the consumer (and at most one

@@ -104,9 +104,10 @@ const (
 // committed at its first text delta would report "no terminal" at Finish and
 // append response.failed after response.completed.
 type stagedAttemptWriter struct {
-	mu     sync.Mutex
-	dst    http.ResponseWriter
-	header http.Header
+	requestContext context.Context // original consumer context for collected delivery
+	mu             sync.Mutex
+	dst            http.ResponseWriter
+	header         http.Header
 
 	status    int
 	committed bool
@@ -428,6 +429,9 @@ func (w *stagedAttemptWriter) commitLocked() error {
 	if w.committed {
 		return nil
 	}
+	if err := w.collectedContextErr(); err != nil {
+		return err
+	}
 	status := w.status
 	if status == 0 {
 		status = http.StatusOK
@@ -494,12 +498,13 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 						return err
 					}
 				}
+				if w.verdictFrozen() {
+					// Ignore the rest of this write as soon as the verdict freezes.
+					w.post = nil
+					return nil
+				}
 			}
-			if w.verdictFrozen() {
-				// A terminal inside this write froze the verdict: whatever else the
-				// same write carried is dropped unparsed.
-				w.post = nil
-			} else if len(w.post) > postCommitFrameLimit {
+			if len(w.post) > postCommitFrameLimit {
 				// One frame that never ends cannot be classified within bounded
 				// memory. The stream is sealed as a failure, so Finish closes it with
 				// ONE native failure terminal instead of buffering the frame forever.
@@ -638,12 +643,27 @@ func (w *stagedAttemptWriter) writeRawLocked(p []byte) error {
 	if len(p) == 0 {
 		return nil
 	}
-	if _, err := w.dst.Write(p); err != nil {
+	if err := w.collectedContextErr(); err != nil {
+		w.writeErr = err
+		return err
+	}
+	if err := writeWholeBody(w.dst, p); err != nil {
+		w.writeErr = err
+		return err
+	}
+	if err := w.collectedContextErr(); err != nil {
 		w.writeErr = err
 		return err
 	}
 	w.noteDeliveredUsage(p)
 	w.flush()
+	return nil
+}
+
+func (w *stagedAttemptWriter) collectedContextErr() error {
+	if w.protocol == stageJSONBody && w.requestContext != nil {
+		return w.requestContext.Err()
+	}
 	return nil
 }
 
@@ -671,12 +691,9 @@ func (w *stagedAttemptWriter) rememberUsageLocked(p []byte) {
 	w.deliveredUsage = stagedDeliveredUsage{Present: true, Usage: usage, Raw: raw, Source: source}
 }
 
-// DeferCompletion registers the completion record of a managed raw passthrough.
-// It is invoked exactly once when the attempt closes, with the bounded billing
-// evidence of what reached the consumer: whether a validated success terminal was
-// among the delivered frames, and the usage that terminal carried. The raw
-// passthrough must never bill or record the completion itself: the frames it
-// "wrote" may have been suppressed by the terminal gate.
+// DeferCompletion registers accounting for a managed attempt. Finish invokes it
+// once with the delivery verdict and bounded usage evidence. Before Finish, the
+// staged bytes can still be refused or fail to reach the consumer.
 func (w *stagedAttemptWriter) DeferCompletion(fn func(delivered stagedDeliveredUsage)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -731,6 +748,11 @@ func (w *stagedAttemptWriter) Finish() stageOutcome {
 	}
 	w.finished = true
 	outcome := w.finishLocked()
+	if outcome.Committed {
+		if err := w.collectedContextErr(); err != nil {
+			outcome = w.clientGoneOutcome(err)
+		}
+	}
 	terminalDelivered := w.terminalDeliveredLocked(outcome)
 	completion := w.completion
 	w.completion = nil
@@ -892,7 +914,8 @@ func validateCollectedResponsesBody(body []byte) string {
 		}
 		return fmt.Sprintf("status %q instead of a successful terminal", probe.Status)
 	}
-	if id := bytes.TrimSpace(probe.ID); len(id) == 0 || string(id) == "null" || string(id) == `""` {
+	var id string
+	if json.Unmarshal(probe.ID, &id) != nil || strings.TrimSpace(id) == "" {
 		return "a Response object with no id"
 	}
 	if output := bytes.TrimSpace(probe.Output); len(output) == 0 || output[0] != '[' {

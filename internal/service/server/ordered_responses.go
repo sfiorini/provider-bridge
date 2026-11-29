@@ -132,6 +132,7 @@ func (s *Server) serveOrderedResponses(
 		header, protocol := stagedWriterProtocol(req.Stream, req.Model)
 		stage := newStagedAttemptWriter(w, protocol, header, stageLimitFor(protocol, rt.stageLimit),
 			rt.firstContentBudget, rt.now)
+		stage.requestContext = r.Context()
 
 		switch member.Mechanism {
 		case mechanismRawResponses:
@@ -394,7 +395,11 @@ func (s *Server) renderACPResponsesCollection(
 	}
 	record.OpenAIResponse = rendered
 	s.writeTrace(record)
-	if writeErr := writeCollectedJSON(w, http.StatusOK, rendered); writeErr != nil {
+	writeErr := writeCollectedJSON(ctx, w, http.StatusOK, rendered)
+	if writeErr == nil {
+		writeErr = ctx.Err()
+	}
+	if writeErr != nil {
 		// The consumer never received the body: a downstream write failure is not
 		// evidence about the upstream, so the probe is abandoned and nothing is
 		// billed.

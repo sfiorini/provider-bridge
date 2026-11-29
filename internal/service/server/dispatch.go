@@ -307,20 +307,38 @@ var errCollectedEncode = errors.New("collected response body could not be encode
 // marshaled never leaves the consumer with a 200 and no body. A managed collected
 // attempt needs the write error: the commit is not the outcome, and a write that
 // fails is a downstream disconnect — never evidence about the upstream.
-func writeCollectedJSON(writer http.ResponseWriter, status int, payload any) error {
+func writeCollectedJSON(ctx context.Context, writer http.ResponseWriter, status int, payload any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		// Nothing was written, so this is a bridge-side rendering failure rather
 		// than a disconnect; the caller distinguishes it (errCollectedEncode).
 		return fmt.Errorf("%w: %v", errCollectedEncode, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	writer.Header().Set("Content-Type", "application/json")
 	writer.WriteHeader(status)
-	if _, err := writer.Write(encoded); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := writeWholeBody(writer, encoded); err != nil {
 		return fmt.Errorf("write response body: %w", err)
 	}
-	return nil
+	return ctx.Err()
 }
+
+func writeWholeBody(writer io.Writer, body []byte) error {
+	n, err := writer.Write(body)
+	if err == nil && n != len(body) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 func writeOpenAIError(writer http.ResponseWriter, status int, payload openai.ErrorResponse) {
 	writeJSON(writer, status, payload)
 }

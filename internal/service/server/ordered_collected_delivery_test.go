@@ -34,6 +34,7 @@ import (
 	"providerbridge/internal/config"
 	"providerbridge/internal/format"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/stats"
 )
 
 // ============================================================================
@@ -203,7 +204,7 @@ func TestSettleInboundCollectionSettlesOnlyADeliveredBody(t *testing.T) {
 
 	t.Run("write failure abandons without a verdict", func(t *testing.T) {
 		env, scope, settlement := newSettlement(t)
-		env.srv.settleInboundCollection("coding", nil, settlement, format.CoreUsage{}, false,
+		env.srv.settleInboundCollection(context.Background(), "coding", nil, settlement, format.CoreUsage{}, false,
 			time.Now(), errors.New("write response body: broken pipe"))
 		if entry := env.healthEntry(scope.Key); entry == nil {
 			t.Fatal("a write failure cleared the cooldown")
@@ -215,7 +216,7 @@ func TestSettleInboundCollectionSettlesOnlyADeliveredBody(t *testing.T) {
 		outcome := &coreUpstreamOutcome{Preferred: provider.ProviderCandidate{
 			ProviderKey: "anth", UpstreamModel: "m-anth", Protocol: config.ProtocolAnthropic,
 		}}
-		env.srv.settleInboundCollection("coding", outcome, settlement, format.CoreUsage{}, false, time.Now(), nil)
+		env.srv.settleInboundCollection(context.Background(), "coding", outcome, settlement, format.CoreUsage{}, false, time.Now(), nil)
 		if entry := env.healthEntry(scope.Key); entry != nil {
 			t.Fatalf("a delivered body did not clear the cooldown: %+v", entry)
 		}
@@ -449,7 +450,7 @@ func TestStagedStreamDoesNotPromoteAnUndelimitedTailAfterACut(t *testing.T) {
 // distinguishes from a disconnect.
 func TestWriteCollectedJSONEncodesBeforeItWrites(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	err := writeCollectedJSON(recorder, http.StatusOK, map[string]any{"bad": func() {}})
+	err := writeCollectedJSON(context.Background(), recorder, http.StatusOK, map[string]any{"bad": func() {}})
 	if err == nil {
 		t.Fatal("an unencodable payload was reported as delivered")
 	}
@@ -465,10 +466,88 @@ func TestWriteCollectedJSONEncodesBeforeItWrites(t *testing.T) {
 
 	// The readable half: a normal payload is written whole.
 	recorder = httptest.NewRecorder()
-	if err := writeCollectedJSON(recorder, http.StatusOK, map[string]any{"ok": true}); err != nil {
+	if err := writeCollectedJSON(context.Background(), recorder, http.StatusOK, map[string]any{"ok": true}); err != nil {
 		t.Fatalf("writeCollectedJSON: %v", err)
 	}
 	if recorder.Code != http.StatusOK || recorder.Body.String() != `{"ok":true}` {
 		t.Fatalf("status/body = %d/%q, want 200 and the encoded payload", recorder.Code, recorder.Body.String())
+	}
+}
+
+type interruptedCollectedWriter struct {
+	*httptest.ResponseRecorder
+	onWrite func()
+	short   bool
+	writes  int
+}
+
+func (w *interruptedCollectedWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	if w.short {
+		p = p[:len(p)/2]
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestOrderedCollectedDeliveryRequiresLiveConsumerAndWholeWrite(t *testing.T) {
+	for _, wire := range []struct {
+		path, body, provider, model, protocol string
+	}{
+		{"/v1/responses", `{"model":"coding","input":"hi","store":false}`, "raw", "m-raw", config.ProtocolOpenAIResponse},
+		{"/v1/responses", `{"model":"coding","input":"hi","store":false}`, "adapted", "m-adapted", config.ProtocolOpenAIChat},
+		{"/v1/chat/completions", `{"model":"coding","messages":[{"role":"user","content":"hi"}]}`, "chat", "m-chat", config.ProtocolOpenAIChat},
+		{"/v1/messages", `{"model":"coding","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "anth", "m-anth", config.ProtocolAnthropic},
+	} {
+		for _, short := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/short_write_%v", wire.provider, short), func(t *testing.T) {
+				env := newOrderedEnv(t, orderedEnvConfig{
+					Providers: []orderedProviderSpec{{Key: wire.provider, Protocol: wire.protocol, Models: []string{wire.model}}},
+					Routes:    orderedWrapperRoutes("coding", []config.RouteMember{{Provider: wire.provider, Model: wire.model}}),
+				})
+				capture, registry := captureCompletion()
+				env.srv.pluginRegistry = registry
+				env.srv.stats = stats.NewSessionStats()
+				scope, _ := halfOpenScope(t, env, wire.provider, wire.model)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				writer := &interruptedCollectedWriter{ResponseRecorder: httptest.NewRecorder(), short: short}
+				if !short {
+					writer.onWrite = cancel
+				}
+				req := httptest.NewRequest(http.MethodPost, wire.path, strings.NewReader(wire.body)).WithContext(ctx)
+				env.srv.ServeHTTP(writer, req)
+				if writer.writes != 1 {
+					t.Fatalf("body writes = %d, want one", writer.writes)
+				}
+				if entry := env.healthEntry(scope.Key); entry == nil {
+					t.Fatal("a failed delivery cleared the cooldown")
+				}
+				if _, held := leaseExpiry(env.srv.orderedRuntimeFor(), scope); held {
+					t.Fatal("a failed delivery left the probe lease behind")
+				}
+				if !capture.called || capture.result.Status != "error" {
+					t.Fatalf("completion = %+v, want a delivery error", capture.result)
+				}
+				if capture.result.InputTokens != 0 || capture.result.OutputTokens != 0 || capture.result.Cost != 0 {
+					t.Fatalf("failed delivery was billed: %+v", capture.result)
+				}
+				if summary := env.srv.stats.Summary(); summary.Requests != 0 {
+					t.Fatalf("failed delivery recorded usage statistics: %+v", summary)
+				}
+			})
+		}
+	}
+}
+
+func TestWriteCollectedJSONWithCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	writer := &interruptedCollectedWriter{ResponseRecorder: httptest.NewRecorder()}
+	err := writeCollectedJSON(ctx, writer, http.StatusOK, map[string]bool{"ok": true})
+	if !errors.Is(err, context.Canceled) || writer.writes != 0 || writer.Header().Get("Content-Type") != "" {
+		t.Fatalf("error=%v writes=%d headers=%v, want cancellation before headers or body", err, writer.writes, writer.Header())
 	}
 }

@@ -1132,6 +1132,21 @@ func TestWireGateCaptureLoaderRejectsContradictoryAttemptLines(t *testing.T) {
 			want: "unknown phase",
 		},
 		{
+			name: "orphan outcome",
+			lines: []string{
+				`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+			},
+			want: "orphan outcome",
+		},
+		{
+			name: "changed identity",
+			lines: []string{
+				`{"attempt_id":"1-1","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
+				`{"attempt_id":"1-1","phase":"outcome","request_id":"qual-2","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+			},
+			want: "changes the start identity",
+		},
+		{
 			name: "second outcome",
 			lines: []string{
 				`{"attempt_id":"1-1","phase":"start","request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages"}`,
@@ -1236,51 +1251,54 @@ func TestWireGateTruncationRequiresANativeTerminal(t *testing.T) {
 	overCap.Body = fmt.Sprintf(`{"id":"msg_1","type":"message","role":"assistant","model":"qualified","content":[{"type":"text","text":"count"}],"stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":%d}}`, qualificationCapTokens+1)
 	h.expectFailureContaining("a truncation above the caller's cap", "under a",
 		func(n *acpWireHarness) { n.requireMessagesTruncation(overCap, "qualified", false) })
+
+	stream := acpWireCase{Name: "messages/cap-stream", Endpoint: "/v1/messages", Model: "qualified", Status: http.StatusOK, Streaming: true}
+	stream.Body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qualified\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	h.requireMessagesTruncation(stream, "qualified", true)
+	for _, tc := range []struct{ count, reason string }{
+		{"9", "under a"}, {"8.9", "representable non-negative integer"}, {"9223372036854775808", "representable non-negative integer"},
+	} {
+		mutated := stream
+		mutated.Body = strings.Replace(stream.Body, `"output_tokens":8`, `"output_tokens":`+tc.count, 1)
+		h.expectFailureContaining("stream output count "+tc.count, tc.reason,
+			func(n *acpWireHarness) { n.requireMessagesTruncation(mutated, "qualified", true) })
+	}
 }
 
-// TestWireGateOutputCapIsEnforced proves the served-answer bound FAILS in both
-// directions: an answer above the bound is rejected, and an answer whose output
-// count the wire never reported is rejected instead of being trusted.
-func TestWireGateOutputCapIsEnforced(t *testing.T) {
+// TestWireGateUncappedUsage checks the two-wire release cases, including the
+// collected Chat MCP response which is validated with the same gate.
+func TestWireGateUncappedUsage(t *testing.T) {
 	h := &acpWireHarness{t: t}
-
-	within := `{"id":"resp_1","object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":9,"output_tokens":2}}`
-	record := acpWireCase{Name: "responses/within", Endpoint: "/v1/responses", Model: "qualified", Body: within}
-	h.requireMeasuredOutputCap(record, measuredResponsesUsage(record))
-
-	over := strings.Replace(within, `"output_tokens":2`, fmt.Sprintf(`"output_tokens":%d`, qualificationOutputCap+1), 1)
-	overRecord := acpWireCase{Name: "responses/over", Endpoint: "/v1/responses", Model: "qualified", Body: over}
-	h.expectFailureContaining("a served answer above the bound", "want at most",
-		func(n *acpWireHarness) { n.requireMeasuredOutputCap(overRecord, measuredResponsesUsage(overRecord)) })
-	// The shared wire assertion refuses it as well, so no served case can skip it.
-	h.expectFailureContaining("a shared assertion that ignores the bound", "want at most",
-		func(n *acpWireHarness) { n.requireCompletedResponse(overRecord, "qualified") })
-
-	unmeasured := strings.Replace(within, `,"usage":{"input_tokens":9,"output_tokens":2}`, "", 1)
-	unmeasuredRecord := acpWireCase{Name: "responses/unmeasured", Endpoint: "/v1/responses", Model: "qualified", Body: unmeasured}
-	h.expectFailureContaining("an unmeasured served answer", "reported NO measured output tokens",
-		func(n *acpWireHarness) {
-			n.requireMeasuredOutputCap(unmeasuredRecord, measuredResponsesUsage(unmeasuredRecord))
-		})
-	// ... but the shared assertion tolerates it: absence is not a lie, it is an
-	// absent measurement, and only the cap-proof call decides it is insufficient.
-	h.requireCompletedResponse(unmeasuredRecord, "qualified")
-
-	// The Chat wire is measured from the chunk the consumer reads.
-	chatStream := strings.Join([]string{
-		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
-		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-		fmt.Sprintf("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":%d,\"total_tokens\":13}}\n\n", qualificationOutputCap+3),
-		"data: [DONE]\n\n",
-	}, "")
-	chatRecord := acpWireCase{Name: "chat/over", Endpoint: "/v1/chat/completions", Streaming: true, Model: "qualified", Body: chatStream}
-	h.expectFailureContaining("a Chat stream above the bound", "want at most",
-		func(n *acpWireHarness) { n.requireChatStream(chatRecord, "qualified") })
+	responses := acpWireCase{Name: "responses/collected", Endpoint: "/v1/responses", Model: "qualified",
+		Body: `{"id":"resp_1","object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`}
+	chat := acpWireCase{Name: "chat/mcp-nonce", Endpoint: "/v1/chat/completions", Model: "qualified",
+		Body: `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"qualified","choices":[{"index":0,"message":{"role":"assistant","content":"the nonce is abc123"},"finish_reason":"stop"}]}`}
+	for _, tc := range []struct {
+		record acpWireCase
+		field  string
+		check  func(*acpWireHarness, acpWireCase, string)
+	}{
+		{responses, "output_tokens", (*acpWireHarness).requireCompletedResponse},
+		{chat, "completion_tokens", (*acpWireHarness).requireChatCompletion},
+	} {
+		tc.check(h, tc.record, "qualified")
+		withCount := func(count string) acpWireCase {
+			record := tc.record
+			record.Body = strings.TrimSuffix(record.Body, "}") + fmt.Sprintf(`,"usage":{"%s":%s}}`, tc.field, count)
+			return record
+		}
+		tc.check(h, withCount("0"), "qualified")
+		tc.check(h, withCount("19"), "qualified")
+		tc.check(h, withCount("9007199254740993"), "qualified")
+		for _, bad := range []string{"8.5", "8.0", "8e0", "-1", "9223372036854775808", "9007199254740993.1", "true", `"8"`, "null"} {
+			h.expectFailureContaining(tc.field+" "+bad, "representable non-negative integer",
+				func(n *acpWireHarness) { tc.check(n, withCount(bad), "qualified") })
+		}
+	}
 }
 
-// TestWireGateNativeErrorEnvelope proves a rejection must BE the protocol's error
-// envelope: the same sentence in an arbitrary body is not a rejection a client can
-// parse.
 func TestWireGateNativeErrorEnvelope(t *testing.T) {
 	h := &acpWireHarness{t: t}
 	for _, body := range []string{

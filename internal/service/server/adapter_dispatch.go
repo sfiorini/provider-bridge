@@ -787,8 +787,10 @@ func (s *Server) handleWithAdapters(
 	// Record trace with upstream details and final output.
 	record.OpenAIResponse = out
 
-	// Record completion via plugin hooks (placeholder).
-	if s.pluginRegistry != nil {
+	if s.pluginRegistry == nil {
+		return
+	}
+	recordCompletion := func() {
 		usage := zeroUsage(string(config.ProtocolAnthropic), "anthropic_response")
 		if coreResp.Usage.InputTokens > 0 || coreResp.Usage.OutputTokens > 0 {
 			usage = usageFromAnthropic(string(config.ProtocolAnthropic), "core_response", format.CoreUsage{
@@ -849,6 +851,18 @@ func (s *Server) handleWithAdapters(
 			})
 		}
 	}
+	if stage, ok := w.(*stagedAttemptWriter); ok {
+		stage.DeferCompletion(func(delivered stagedDeliveredUsage) {
+			if delivered.Delivered {
+				recordCompletion()
+				return
+			}
+			s.onRequestCompletedFor(ctx, openAIReq.Model, preferred.UpstreamModel, preferred.ProviderKey,
+				requestStart, zeroUsage(preferred.Protocol, "none"), 0, "error", "the collected body was not delivered")
+		})
+		return
+	}
+	recordCompletion()
 }
 
 func rememberAdapterResponseContent(registry *plugin.Registry, sess *session.Session, model string, coreResp *format.CoreResponse) {

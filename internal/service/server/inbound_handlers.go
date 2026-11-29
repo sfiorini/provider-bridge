@@ -7,6 +7,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -207,6 +208,7 @@ func (s *Server) settleInboundStream(
 // that went away is not evidence about the upstream. Only a body the consumer
 // received whole settles success and bills its measured usage.
 func (s *Server) settleInboundCollection(
+	ctx context.Context,
 	modelAlias string,
 	outcome *coreUpstreamOutcome,
 	settlement *healthSettlement,
@@ -215,6 +217,9 @@ func (s *Server) settleInboundCollection(
 	requestStart time.Time,
 	writeErr error,
 ) {
+	if writeErr == nil {
+		writeErr = ctx.Err()
+	}
 	if writeErr != nil {
 		if errors.Is(writeErr, errCollectedEncode) {
 			// Nothing reached the wire: the body could not be rendered. Health is
@@ -408,7 +413,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	record.UpstreamRequest = msgResp
-	writeErr := writeCollectedJSON(w, http.StatusOK, msgResp)
+	writeErr := writeCollectedJSON(r.Context(), w, http.StatusOK, msgResp)
 	// Usage presence comes from the Core response the adapter produced from the
 	// upstream wire: an upstream that omitted usage reported nothing, and that
 	// absence is never recorded as a measured zero.
@@ -421,7 +426,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	// A buffered (non-streaming) attempt settles health and accounting only once
 	// the whole body reached the consumer. A failed write is a disconnect: the
 	// probe is abandoned and nothing is billed.
-	s.settleInboundCollection(modelAlias, outcome, settlement, usage, reported && !outcome.OmitUsage, requestStart, writeErr)
+	s.settleInboundCollection(r.Context(), modelAlias, outcome, settlement, usage, reported && !outcome.OmitUsage, requestStart, writeErr)
 }
 
 // handleAnthropicCountTokens serves POST /v1/messages/count_tokens with a
@@ -768,7 +773,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	record.ChatResponse = chatResp
-	writeErr := writeCollectedJSON(w, http.StatusOK, chatResp)
+	writeErr := writeCollectedJSON(r.Context(), w, http.StatusOK, chatResp)
 
 	// Presence, not magnitude: an included usage object is a measurement even
 	// when every count is zero, and an omitted one is absent.
@@ -779,7 +784,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// A buffered (non-streaming) attempt settles health and accounting only once
 	// the whole body reached the consumer: a failed write is a downstream
 	// disconnect, so the probe is abandoned and nothing is billed.
-	s.settleInboundCollection(modelAlias, outcome, settlement, usage, chatResp.Usage != nil, requestStart, writeErr)
+	s.settleInboundCollection(r.Context(), modelAlias, outcome, settlement, usage, chatResp.Usage != nil, requestStart, writeErr)
 }
 
 // chatUsageToCore maps the Chat wire usage shape onto Core usage. The counts are
