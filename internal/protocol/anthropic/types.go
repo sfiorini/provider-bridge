@@ -117,8 +117,14 @@ type MessageResponse struct {
 }
 
 type Usage struct {
-	InputTokens              int            `json:"input_tokens,omitempty"`
-	OutputTokens             int            `json:"output_tokens,omitempty"`
+	// InputTokens and OutputTokens are REQUIRED by the official Anthropic SDK
+	// schema (both on message_start and, for output tokens, on message_delta),
+	// so they are always emitted. A count no verified source reported is
+	// rendered as zero and marked Estimated: the wire stays decodable for a
+	// strict SDK while the bridge never turns an estimate into a billing
+	// measurement (accounting reads the Core provenance instead).
+	InputTokens              int            `json:"input_tokens"`
+	OutputTokens             int            `json:"output_tokens"`
 	CacheCreationInputTokens int            `json:"cache_creation_input_tokens,omitempty"`
 	CacheReadInputTokens     int            `json:"cache_read_input_tokens,omitempty"`
 	CacheCreation            *CacheCreation `json:"cache_creation,omitempty"`
@@ -128,20 +134,10 @@ type Usage struct {
 	// all-zero report, and the bridge would bill an absent report as zero
 	// tokens. It is never serialized: it is not part of the Anthropic wire.
 	Reported bool `json:"-"`
-	// Absent marks a usage the BRIDGE renders as absent because no verified
-	// source reported counts. It serializes as JSON null, never as a
-	// fabricated all-zero measurement, and is not part of the count fields.
-	Absent bool `json:"-"`
-}
-
-// MarshalJSON renders an absent usage as null. A usage with counts keeps the
-// exact Anthropic wire shape.
-func (u Usage) MarshalJSON() ([]byte, error) {
-	if u.Absent {
-		return []byte("null"), nil
-	}
-	type usageAlias Usage
-	return json.Marshal(usageAlias(u))
+	// Estimated marks the required wire counts the bridge had to render without
+	// a verified report. An estimated usage is a schema placeholder, never a
+	// measurement: it is never billed and never counted as billed usage.
+	Estimated bool `json:"-"`
 }
 
 // UnmarshalJSON decodes a usage object and marks it as reported. A missing

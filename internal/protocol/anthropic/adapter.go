@@ -594,10 +594,30 @@ func (s *streamConverterState) convertEvent(events chan<- format.CoreStreamEvent
 			s.msgID = ev.Message.ID
 			s.model = ev.Message.Model
 
+			// The upstream reports its prompt count when the message OPENS. It
+			// must not be dropped: a consumer that renders it on message_start
+			// would otherwise show no input tokens until the turn ended. Only a
+			// REPORTED usage is carried — an absent one stays absent instead of
+			// becoming a measured zero.
+			var startUsage *format.CoreUsage
+			if ev.Message.Usage.Reported {
+				startUsage = &format.CoreUsage{
+					// Core InputTokens = total input (fresh + cache), matching the
+					// message_delta mapping below (Anthropic input_tokens is
+					// fresh-only).
+					InputTokens:       ev.Message.Usage.InputTokens + ev.Message.Usage.CacheReadInputTokens,
+					OutputTokens:      ev.Message.Usage.OutputTokens,
+					CachedInputTokens: ev.Message.Usage.CacheReadInputTokens,
+					Reported:          true,
+					Source:            format.UsageProvenanceUpstream,
+				}
+			}
+
 			s.emit(events, format.CoreStreamEvent{
 				Type:   format.CoreEventCreated,
 				Status: "in_progress",
 				Model:  s.model,
+				Usage:  startUsage,
 			})
 			s.emit(events, format.CoreStreamEvent{
 				Type:   format.CoreItemAdded,

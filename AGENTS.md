@@ -146,6 +146,15 @@ These are the invariant rules the inbound adapters must respect:
    stream loops must handle both.
 5. **Two synthesizers exist** (`coreResponseToStreamEvents` and
    `coreResponseToCoreStream`) — a fix to tool streaming must cover both.
+6. **The Anthropic wire requires usage objects** — `message_start.message.usage`
+   needs `input_tokens` AND `output_tokens`, `message_delta.usage` needs
+   `output_tokens`; a strict SDK cannot parse `null` or an omitted field. A turn
+   no verified source measured therefore renders the required integers as `0` and
+   is reported as an ESTIMATE, while accounting reads the Core usage provenance
+   (`Reported`/`Source`) — never the rendered wire object — to distinguish an
+   absent report from a measured zero (`Usage.Estimated` is not billable). The
+   upstream adapter carries the upstream's own `message_start` input count onto
+   `core.created` so the consumer sees the prompt count when the upstream knew it.
 
 ---
 

@@ -21,7 +21,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -1088,6 +1090,22 @@ func TestOrderedACPPostDispatchFailureIsTerminal(t *testing.T) {
 		t.Fatalf("a post-dispatch failure fell back to another member (calls=%d)", env.upstreams["raw"].Calls())
 	}
 
+	// The committed streaming failure above cooled the ACP offer (a turn that died
+	// mid-stream is the upstream's fault), so collected mode runs in a fresh
+	// environment: the dispatch boundary — not a cooldown — is what this assertion
+	// is about.
+	env = newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{
+			acpProviderSpec("acp"),
+			{Key: "raw", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-raw"}},
+		},
+		Routes: map[string]provider.ModelRoute{
+			"coding": {Members: []config.RouteMember{
+				{Provider: "acp", Model: "glm-5"},
+				{Provider: "raw", Model: "m-raw"},
+			}},
+		},
+	}, runner)
 	// Collected mode: the attempt never commits, but the dispatch boundary is
 	// already crossed, so the request terminates instead of replaying.
 	runner.setScript(func(stream *orderedFakeTurnStream) {
@@ -1386,7 +1404,10 @@ func TestOrderedACPLaterMemberServesAfterHTTPFailure(t *testing.T) {
 
 // TestOrderedACPFailureClassification pins where the replay window closes: a
 // failure to start the turn is replay-safe and fails over, while a rejected
-// request or an ambiguous post-dispatch failure is terminal.
+// request or an ambiguous post-dispatch failure is terminal. It also pins WHOSE
+// state a failure describes: a timeout or a failed handshake at the runner is a
+// RUNNER-wide outage (every profile it hosts cools), while a rejected credential
+// stays scoped to the credential generation.
 func TestOrderedACPFailureClassification(t *testing.T) {
 	dialCases := []struct {
 		name string
@@ -1395,8 +1416,11 @@ func TestOrderedACPFailureClassification(t *testing.T) {
 	}{
 		{"runner down", &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "down"}, failureRunner},
 		{"runner unauthorized", &acprunner.Error{Code: acprunner.CodeUnauthorized, Message: "no"}, failureCredential},
-		{"credential store mismatch", errACPRunnerProof, failureCredential},
-		{"dial timeout", context.DeadlineExceeded, failureTransient},
+		// A handshake that proves the WRONG runner (credential store or trust
+		// anchor mismatch) disqualifies the runner, not one credential.
+		{"credential store mismatch", errACPRunnerProof, failureRunner},
+		// A dial timeout is the runner being unreachable/slow, not this offer.
+		{"dial timeout", context.DeadlineExceeded, failureRunner},
 		{"dial canceled", context.Canceled, failureCanceled},
 	}
 	for _, testCase := range dialCases {
@@ -1415,6 +1439,10 @@ func TestOrderedACPFailureClassification(t *testing.T) {
 	}{
 		{"unknown profile", &acprunner.Error{Code: acprunner.CodeNotFound, Message: "no profile"}, failureModelMissing},
 		{"revoked credential", &acprunner.Error{Code: acprunner.CodeRevoked, Message: "revoked"}, failureCredential},
+		// The runner's own availability is runner-wide.
+		{"runner unavailable", &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "restarting", Retryable: true}, failureRunner},
+		{"transport failure", &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "closed", Retryable: true, Transport: true}, failureRunner},
+		{"untyped transport error", &net.OpError{Op: "write", Err: errors.New("broken pipe")}, failureRunner},
 		{"concurrency limit", &acprunner.Error{Code: acprunner.CodeLimitExceeded, Message: "busy", Retryable: true}, failureTransient},
 		{"unpinned model", &acprunner.Error{Code: acprunner.CodeInvalidParams, Message: "not advertised"}, failureDeterministic},
 		{"unsupported capability", &acprunner.Error{Code: acprunner.CodeUnsupportedCapability, Message: "token cap"}, failureDeterministic},

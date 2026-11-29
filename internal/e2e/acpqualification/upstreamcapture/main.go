@@ -3,12 +3,18 @@
 //
 // The gate needs to prove which provider/model actually generated each answer.
 // The bridge's own log cannot prove that: it records what the bridge INTENDED.
-// This reverse proxy sits on the agent's egress and records every generated
-// request it forwards, from the request the AGENT sent:
+// This reverse proxy sits on the agent's egress and records EVERY attributable
+// generation attempt it forwards, from the request the AGENT sent:
 //
 //	POST /v1/messages, /v1/chat/completions, /v1/responses
 //	  → forwards to -upstream and appends one JSONL line to -out:
-//	    {"request_id","turn_id","provider","model","path","at"}
+//	    {"request_id","turn_id","provider","model","path","status","served","at"}
+//
+// A line is written for every attempt, including one the upstream REJECTED
+// (HTTP 4xx/5xx) or that never reached it (forward error, recorded with the
+// proxy's own 502). `served` is true only for a 2xx answer, so the gate can tell
+// a generation that produced an answer from an egress attempt that failed
+// instead of the failure silently vanishing from the evidence.
 //
 // Correlation is end to end and independent of the bridge: the gate embeds a
 // unique marker (`qual-<16 hex>`) in the prompt of each request it sends, the
@@ -18,11 +24,32 @@
 // -header is set, a correlation header takes precedence (a deployment that
 // propagates request ids itself can use it).
 //
-// A single gate request may legitimately produce MORE THAN ONE generation: an
-// agent that calls a tool (for example the read-only MCP nonce tool) makes a
-// second model request with the tool result. Each one is a separate line with
-// the same request_id, which is exactly what the gate's multi-generation
-// assertion expects.
+// A single gate request may produce MORE THAN ONE generation: an agent that calls
+// a tool makes a second model request carrying the tool result. Each is a
+// separate line with the same request_id. That is corroboration of a model round
+// trip — it is NOT proof that an MCP tool was invoked; only the fixture's
+// per-call nonce, found in the decoded assistant content, proves that.
+//
+// # Routing: exactly one hop, exactly one path prefix
+//
+// The proxy forwards each request to
+//
+//	target.scheme + "://" + target.host + joinPath(target.path, request.path)
+//
+// where joinPath never duplicates a slash. The upstream HOST header is set to
+// target.host (never the proxy's own listen address), so virtual-host routing at
+// the upstream keeps working.
+//
+// The vendor path prefix must therefore live in EXACTLY ONE of the two places:
+//
+//  1. in -upstream, leaving the agent's base URL at the proxy root:
+//     -upstream https://opencode.ai/zen/go  +  base URL http://127.0.0.1:8940
+//     → agent sends /v1/messages → upstream receives /zen/go/v1/messages
+//  2. in the agent's base URL, leaving -upstream at the origin:
+//     -upstream https://opencode.ai  +  base URL http://127.0.0.1:8940/zen/go
+//     → agent sends /zen/go/v1/messages → upstream receives /zen/go/v1/messages
+//
+// Putting the prefix in BOTH produces /zen/go/zen/go/v1/messages and fails.
 //
 // The proxy never reads the bridge's log, never imports bridge code, and never
 // writes anything except the capture file.
@@ -79,15 +106,27 @@ var generationPaths = []string{
 	"/completions",
 }
 
-// captureLine is one recorded upstream generation.
+// captureLine is one recorded upstream generation ATTEMPT. `served` distinguishes
+// an attempt that produced an answer (2xx) from one the upstream rejected or that
+// never arrived: both are recorded so a failure cannot masquerade as silence.
 type captureLine struct {
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id,omitempty"`
 	Provider  string `json:"provider"`
 	Model     string `json:"model"`
 	Path      string `json:"path"`
-	At        string `json:"at"`
+	// Status is the HTTP status the upstream answered with, or the proxy's own
+	// status when the forward failed.
+	Status int `json:"status"`
+	// Served is true only for a 2xx upstream answer (a real generation).
+	Served bool `json:"served"`
+	// Error records why a non-served attempt failed.
+	Error string `json:"error,omitempty"`
+	At    string `json:"at"`
 }
+
+// servedStatus reports whether a status produced an answer.
+func servedStatus(status int) bool { return status >= 200 && status < 300 }
 
 // captureWriter appends lines to the capture file under one mutex.
 type captureWriter struct {
@@ -173,12 +212,19 @@ type pendingLineKey struct{}
 // proxyHandler builds the capture proxy handler.
 func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regexp.Regexp, writer *captureWriter) http.Handler {
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	// The reverse proxy rewrites URL.Scheme/URL.Host but leaves req.Host at the
+	// PROXY's own address. Forwarding that would send Host: 127.0.0.1:8940 to a
+	// virtual-hosted upstream and break routing/TLS-name checks, so the handler
+	// pins the upstream host before the proxy clones the request.
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		log.Printf("upstream capture: forward failed: %v", err)
+		// Record the attempt even though nothing was served: a dial/TLS failure is
+		// evidence of egress that produced no answer, and it must not look like the
+		// agent never tried.
+		recordAttempt(writer, r, http.StatusBadGateway, false, err.Error())
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}
-	// Record only a generation the upstream actually served: a rejected or
-	// unreachable request must never appear as evidence of one.
+	// Record EVERY attributable attempt the upstream answered, served or not.
 	proxy.ModifyResponse = func(response *http.Response) error {
 		if response == nil || response.Request == nil {
 			return nil
@@ -187,8 +233,10 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 		if !ok {
 			return nil
 		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil
+		line.Status = response.StatusCode
+		line.Served = servedStatus(response.StatusCode)
+		if !line.Served {
+			line.Error = strings.TrimSpace(response.Status)
 		}
 		if err := writer.append(line); err != nil {
 			log.Printf("upstream capture: write capture line: %v", err)
@@ -206,6 +254,8 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
+		// Preserve the upstream's Host (see proxyHandler).
+		r.Host = upstream.Host
 
 		if isGenerationPath(r.URL.Path) {
 			requestID := ""
@@ -234,6 +284,24 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 // withPendingLine attaches the line to record once the upstream answers.
 func withPendingLine(ctx context.Context, line captureLine) context.Context {
 	return context.WithValue(ctx, pendingLineKey{}, line)
+}
+
+// recordAttempt writes the pending line of one attempt as a NON-served result.
+// Used when the forward failed before any response existed.
+func recordAttempt(writer *captureWriter, r *http.Request, status int, served bool, reason string) {
+	if r == nil {
+		return
+	}
+	line, ok := r.Context().Value(pendingLineKey{}).(captureLine)
+	if !ok {
+		return
+	}
+	line.Status = status
+	line.Served = served
+	line.Error = strings.TrimSpace(reason)
+	if err := writer.append(line); err != nil {
+		log.Printf("upstream capture: write capture line: %v", err)
+	}
 }
 
 // main runs the capture proxy.

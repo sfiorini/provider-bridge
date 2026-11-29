@@ -845,3 +845,619 @@ func TestOrderedRawResponsesCommittedSuccessHasOneTerminal(t *testing.T) {
 		t.Fatalf("a successful attempt left health state behind: %+v", entries)
 	}
 }
+
+// ============================================================================
+// Staged Responses writer: first valid terminal, CRLF, partial tail, payload
+// ============================================================================
+
+// TestStagedWriterSettlesCombinedFailureThenCompleted proves the FIRST deciding
+// terminal wins inside one write: a failure frame followed by a success terminal
+// in the same buffer is an upstream failure, not a success, so the attempt must
+// not commit and a sibling may still serve.
+func TestStagedWriterSettlesCombinedFailureThenCompleted(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	payload := stagedFrame("response.created", `{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`) +
+		stagedFrame("response.failed", stagedFailedPayload) +
+		stagedFrame("response.completed", stagedCompletedPayload)
+	if _, err := writer.Write([]byte(payload)); err == nil {
+		t.Fatal("a combined failure+completed buffer committed the attempt")
+	}
+	outcome := writer.Finish()
+	if outcome.Committed {
+		t.Fatalf("outcome = %+v, want the attempt to stay uncommitted", outcome)
+	}
+	if outcome.Failure == nil || outcome.Failure.Kind != failureTransient {
+		t.Fatalf("failure = %+v, want a transient failure", outcome.Failure)
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("body = %q, want nothing written before the commit", recorder.Body.String())
+	}
+}
+
+// TestStagedWriterSettlesCombinedCompletedThenFailed proves the other order: the
+// first deciding terminal (completed) settles the stream and the later failure
+// can never reach the client.
+func TestStagedWriterSettlesCombinedCompletedThenFailed(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	payload := stagedFrame("response.created", `{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`) +
+		stagedFrame("response.completed", stagedCompletedPayload) +
+		stagedFrame("response.failed", stagedFailedPayload)
+	if _, err := writer.Write([]byte(payload)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	outcome := writer.Finish()
+	if !outcome.Committed || outcome.Failure != nil {
+		t.Fatalf("outcome = %+v, want a committed success", outcome)
+	}
+	body := recorder.Body.String()
+	if got := countOccurrences(body, "event: response.completed"); got != 1 {
+		t.Fatalf("client received %d completed terminals, want exactly 1 (body=%s)", got, body)
+	}
+	if strings.Contains(body, "response.failed") {
+		t.Fatalf("the failure after the settled terminal reached the client (body=%s)", body)
+	}
+}
+
+// TestStagedWriterAcceptsCRLFFrames proves SSE frames delimited with CRLF are
+// recognised: without it every frame accumulated as one unterminated tail, the
+// attempt never committed, and a perfectly good stream failed the request.
+func TestStagedWriterAcceptsCRLFFrames(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	frame := func(eventType, payload string) string {
+		return "event: " + eventType + "\r\ndata: " + payload + "\r\n\r\n"
+	}
+	if _, err := writer.Write([]byte(frame("response.output_text.delta", stagedDeltaPayload))); err != nil {
+		t.Fatalf("Write delta: %v", err)
+	}
+	if !writer.Committed() {
+		t.Fatal("a CRLF-framed content delta did not commit the attempt")
+	}
+	if _, err := writer.Write([]byte(frame("response.completed", stagedCompletedPayload))); err != nil {
+		t.Fatalf("Write terminal: %v", err)
+	}
+	outcome := writer.Finish()
+	if !outcome.Committed || outcome.Failure != nil {
+		t.Fatalf("outcome = %+v, want a committed success", outcome)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "response.completed") {
+		t.Fatalf("the CRLF terminal never reached the client (body=%q)", body)
+	}
+	if strings.Contains(body, "response.failed") {
+		t.Fatalf("a CRLF success stream appended a failure terminal (body=%q)", body)
+	}
+}
+
+// TestStagedWriterGatesPartialTerminalTail proves a terminal that arrives without
+// its trailing blank line (the stream ended at EOF) is still the terminal: it is
+// forwarded once and no second (failure) terminal is appended.
+func TestStagedWriterGatesPartialTerminalTail(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	if _, err := writer.Write([]byte(stagedFrame("response.output_text.delta", stagedDeltaPayload))); err != nil {
+		t.Fatalf("Write delta: %v", err)
+	}
+	// No trailing blank line: the frame is complete JSON but the stream ended.
+	if _, err := writer.Write([]byte("event: response.completed\ndata: " + stagedCompletedPayload)); err != nil {
+		t.Fatalf("Write partial terminal: %v", err)
+	}
+	outcome := writer.Finish()
+	if !outcome.Committed || outcome.Rendered || outcome.Failure != nil {
+		t.Fatalf("outcome = %+v, want a committed success with no failure terminal", outcome)
+	}
+	body := recorder.Body.String()
+	if got := countOccurrences(body, "event: response.completed"); got != 1 {
+		t.Fatalf("client received %d completed terminals, want exactly 1 (body=%s)", got, body)
+	}
+	if strings.Contains(body, "response.failed") {
+		t.Fatalf("a terminal tail was followed by a failure terminal (body=%s)", body)
+	}
+}
+
+// TestStagedWriterRejectsInvalidTerminalPayload proves a terminal frame without
+// the Response object the schema requires is NOT a success terminal: before the
+// commit it aborts so a sibling can serve, and nothing false is written.
+func TestStagedWriterRejectsInvalidTerminalPayload(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	_, err := writer.Write([]byte(stagedFrame("response.completed", `{"type":"response.completed"}`)))
+	if err == nil {
+		t.Fatal("an invalid completed terminal was accepted as a success")
+	}
+	outcome := writer.Finish()
+	if outcome.Committed {
+		t.Fatalf("outcome = %+v, want an uncommitted attempt", outcome)
+	}
+	if outcome.Failure == nil || outcome.Failure.Kind != failureTransient {
+		t.Fatalf("failure = %+v, want a transient failure", outcome.Failure)
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("body = %q, want nothing written", recorder.Body.String())
+	}
+}
+
+// TestStagedWriterRejectsInvalidTerminalAfterCommit proves the same rule after
+// the commit: the invalid terminal is not forwarded as a success, and the stream
+// is closed with exactly one native failure terminal.
+func TestStagedWriterRejectsInvalidTerminalAfterCommit(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	if _, err := writer.Write([]byte(stagedFrame("response.output_text.delta", stagedDeltaPayload))); err != nil {
+		t.Fatalf("Write delta: %v", err)
+	}
+	if _, err := writer.Write([]byte(stagedFrame("response.completed", `{"type":"response.completed"}`))); err != nil {
+		t.Fatalf("Write invalid terminal: %v", err)
+	}
+	outcome := writer.Finish()
+	if !outcome.Committed || !outcome.Rendered || outcome.Failure == nil {
+		t.Fatalf("outcome = %+v, want a committed, rendered failure", outcome)
+	}
+	body := recorder.Body.String()
+	if got := countOccurrences(body, "event: response.failed"); got != 1 {
+		t.Fatalf("client received %d failure terminals, want exactly 1 (body=%s)", got, body)
+	}
+	if strings.Contains(body, "event: response.completed") {
+		t.Fatalf("an invalid completed terminal reached the client (body=%s)", body)
+	}
+}
+
+// TestStagedWriterDropsStaleContentLength proves a rewritten stream cannot carry
+// the upstream's Content-Length: the writer may drop duplicate terminals or append
+// a failure terminal, so the declared length would truncate or hang the client.
+func TestStagedWriterDropsStaleContentLength(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		protocol  stageProtocol
+		transform func([]byte) []byte
+		payload   string
+	}{
+		{name: "rewritten SSE stream", protocol: stageResponsesSSE, transform: rewriteResponsesModelFrames("coding"),
+			payload: stagedFrame("response.output_text.delta", stagedDeltaPayload) + stagedFrame("response.completed", stagedCompletedPayload)},
+		{name: "rewritten JSON body", protocol: stageJSONBody, transform: rewriteResponsesModelFrames("coding"),
+			payload: responsesNonStreamBody("offer-model", "OK")},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			writer := newStagedAttemptWriter(recorder, tc.protocol, tc.transform, 0, 0, nil)
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.Header().Set("Content-Length", "999999")
+			if _, err := writer.Write([]byte(tc.payload)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if outcome := writer.Finish(); !outcome.Committed {
+				t.Fatalf("outcome = %+v, want a committed attempt", outcome)
+			}
+			if got := recorder.Header().Get("Content-Length"); got != "" {
+				t.Fatalf("the rewritten response kept the stale Content-Length %q", got)
+			}
+		})
+	}
+}
+
+// TestStagedWriterRejectsATerminalForAnotherResponse proves terminal identity is
+// validated against the snapshot the stream OPENED: a completed event naming a
+// different response is not this request's success terminal.
+func TestStagedWriterRejectsATerminalForAnotherResponse(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writer := newStagedAttemptWriter(recorder, stageResponsesSSE, nil, 0, 0, nil)
+	opened := stagedFrame("response.created", `{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`) +
+		stagedFrame("response.output_text.delta", stagedDeltaPayload)
+	if _, err := writer.Write([]byte(opened)); err != nil {
+		t.Fatalf("Write opening frames: %v", err)
+	}
+	if _, err := writer.Write([]byte(stagedFrame("response.completed",
+		`{"type":"response.completed","response":{"id":"resp_other","status":"completed"}}`))); err != nil {
+		t.Fatalf("Write foreign terminal: %v", err)
+	}
+	outcome := writer.Finish()
+	if !outcome.Committed || !outcome.Rendered || outcome.Failure == nil {
+		t.Fatalf("outcome = %+v, want a committed failure terminal", outcome)
+	}
+	body := recorder.Body.String()
+	if strings.Contains(body, "resp_other") {
+		t.Fatalf("a terminal for another response reached the client (body=%s)", body)
+	}
+	if got := countOccurrences(body, "event: response.failed"); got != 1 {
+		t.Fatalf("client received %d failure terminals, want exactly 1 (body=%s)", got, body)
+	}
+}
+
+// ============================================================================
+// Aggregate error: mixed exhaustion is never a 429
+// ============================================================================
+
+// TestOrderedMixedQuotaAndTransportExhaustionIs503 proves the aggregate error is
+// decided by EVERY exhausted member, not just the last one: a transient failure
+// plus a quota rejection is a 503 (mixed temporary failures), never a 429 that
+// would tell the consumer to retry after a quota window that does not cover the
+// failed transport member.
+func TestOrderedMixedQuotaAndTransportExhaustionIs503(t *testing.T) {
+	env := newOrderedEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{
+			{Key: "flaky", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-flaky"},
+				Handler: failingResponsesHandler(http.StatusServiceUnavailable, nil)},
+			{Key: "rate", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-rate"},
+				Handler: failingResponsesHandler(http.StatusTooManyRequests, map[string]string{"Retry-After": "30"})},
+		},
+		Routes: orderedWrapperRoutes("coding", []config.RouteMember{
+			{Provider: "flaky", Model: "m-flaky"},
+			{Provider: "rate", Model: "m-rate"},
+		}),
+	})
+
+	recorder := env.doResponses(context.Background(), orderedResponsesBody("coding", false, map[string]any{"store": false}))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 for a mixed transport+quota exhaustion (body=%s)",
+			recorder.Code, recorder.Body.String())
+	}
+}
+
+// TestOrderedMixedQuotaAndQuarantineExhaustionIs503 proves the same rule when the
+// non-quota member is EXCLUDED before dispatch (a quarantined offer) rather than
+// attempted: an exhausted list that mixes quota with any other failure is a 503.
+func TestOrderedMixedQuotaAndQuarantineExhaustionIs503(t *testing.T) {
+	env := newOrderedEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{
+			{Key: "rate", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-rate"},
+				Handler: failingResponsesHandler(http.StatusTooManyRequests, map[string]string{"Retry-After": "30"})},
+			{Key: "broken", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-broken"},
+				Handler: failingResponsesHandler(http.StatusNotFound, nil)},
+		},
+		Routes: orderedWrapperRoutes("coding", []config.RouteMember{
+			{Provider: "rate", Model: "m-rate"},
+			{Provider: "broken", Model: "m-broken"},
+		}),
+	})
+	// First request: the quota member cools and the broken member quarantines.
+	first := env.doResponses(context.Background(), orderedResponsesBody("coding", false, map[string]any{"store": false}))
+	if first.Code != http.StatusServiceUnavailable {
+		t.Fatalf("first status = %d, want 503 (body=%s)", first.Code, first.Body.String())
+	}
+	// Second request: both members are now excluded, one for quota and one for a
+	// quarantine. That is still a mixed exhaustion, not an all-quota list.
+	second := env.doResponses(context.Background(), orderedResponsesBody("coding", false, map[string]any{"store": false}))
+	if second.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second status = %d, want 503 for a mixed quota+quarantine exhaustion (body=%s)",
+			second.Code, second.Body.String())
+	}
+}
+
+// ============================================================================
+// Half-open probe ownership
+// ============================================================================
+
+// TestOrderedHalfOpenNonOwnerSuccessKeepsEntryAndLease proves only the probe
+// OWNER settles a half-open scope: a concurrent non-owner success must neither
+// clear the recorded failure nor release the probe lease another request holds,
+// because that request's outcome is the only evidence the scope recovered.
+func TestOrderedHalfOpenNonOwnerSuccessKeepsEntryAndLease(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	health := newOrderedHealth(nil)
+	health.now = func() time.Time { return now }
+	scope := healthScope{Kind: scopeQuota, Key: "quota:p:g", Generation: "g"}
+
+	if cool := health.reportQuota(scope, 0, "upstream 429"); cool <= 0 {
+		t.Fatalf("quota cooldown = %s, want a positive cooldown", cool)
+	}
+	now = now.Add(quotaCooldownCeiling + time.Minute)
+	probe := health.admit(scope, "owner-probe")
+	if !probe.Allowed || !probe.HalfOpen {
+		t.Fatalf("expired quota scope admitted %+v, want one half-open probe", probe)
+	}
+
+	// A DIFFERENT request reports success while the probe is in flight.
+	health.reportSuccess(scope, "owner-other")
+
+	health.mu.Lock()
+	entry := health.entries[scope.Key]
+	lease := health.leases[scope.Key]
+	health.mu.Unlock()
+	if entry == nil {
+		t.Fatal("a non-owner success cleared the failure entry of a scope under probe")
+	}
+	if lease == nil || lease.Owner != "owner-probe" {
+		t.Fatalf("lease = %+v, want the half-open probe owner preserved", lease)
+	}
+
+	// The probe owner's success settles it.
+	health.reportSuccess(scope, "owner-probe")
+	health.mu.Lock()
+	_, entryPresent := health.entries[scope.Key]
+	_, leasePresent := health.leases[scope.Key]
+	health.mu.Unlock()
+	if entryPresent || leasePresent {
+		t.Fatalf("the probe owner's success left entry=%v lease=%v behind", entryPresent, leasePresent)
+	}
+}
+
+// ============================================================================
+// Durable ordering across INDEPENDENT registries
+// ============================================================================
+
+// TestOrderedHealthIndependentRegistryCannotOverwrite proves durable ordering
+// holds across registries sharing one store (two servers, or a registry rebuilt
+// at runtime): the per-scope version is process-wide monotonic and a write at or
+// below the last APPLIED version from ANY registry is dropped, so an older
+// registry can neither resurrect a cleared cooldown nor remove a newer report.
+func TestOrderedHealthIndependentRegistryCannotOverwrite(t *testing.T) {
+	durable := newOrderedDurableStore()
+	first := newOrderedHealth(durable)
+	second := newOrderedHealth(durable)
+	scope := healthScope{Kind: scopeQuota, Key: "quota:shared:g", Generation: "g"}
+
+	// The second registry records the quota. This is the write that arrives LATE
+	// in the failure scenario: its version is captured now, before the clear.
+	second.reportQuota(scope, 0, "first 429")
+	if !waitFor(t, time.Second, func() bool {
+		durable.mu.Lock()
+		defer durable.mu.Unlock()
+		row, ok := durable.rows[scope.Key]
+		return ok && row.Reason == "first 429"
+	}) {
+		t.Fatal("the second registry's report never reached the durable store")
+	}
+	second.mu.Lock()
+	stale := second.versions[scope.Key]
+	second.mu.Unlock()
+
+	// The FIRST registry clears the scope (a newer, process-wide version).
+	first.reportSuccess(scope, "owner-1")
+	if !waitFor(t, time.Second, func() bool {
+		durable.mu.Lock()
+		defer durable.mu.Unlock()
+		_, ok := durable.rows[scope.Key]
+		return !ok
+	}) {
+		t.Fatal("the first registry's success never deleted the durable row")
+	}
+
+	// The second registry's write captured before the clear must not resurrect
+	// the row: its version is below the applied version even though a DIFFERENT
+	// registry applied the clear.
+	second.persist(scope, healthEntry{
+		FailureCount: 1, Quarantined: true, Generation: "g",
+		Reason: "stale 429", CoolUntil: time.Now().Add(time.Minute),
+	}, stale)
+	time.Sleep(80 * time.Millisecond)
+	durable.mu.Lock()
+	row, resurrected := durable.rows[scope.Key]
+	durable.mu.Unlock()
+	if resurrected {
+		t.Fatalf("an independent registry's stale write resurrected a cleared scope: %+v", row)
+	}
+
+	// A write from the second registry at the CLEARED version is equally stale.
+	first.mu.Lock()
+	cleared := first.versions[scope.Key]
+	first.mu.Unlock()
+	second.persist(scope, healthEntry{
+		FailureCount: 1, Quarantined: true, Generation: "g",
+		Reason: "same-version 429", CoolUntil: time.Now().Add(time.Minute),
+	}, cleared)
+	time.Sleep(80 * time.Millisecond)
+	durable.mu.Lock()
+	row, resurrected = durable.rows[scope.Key]
+	durable.mu.Unlock()
+	if resurrected {
+		t.Fatalf("a write at the applied version resurrected a cleared scope: %+v", row)
+	}
+
+	// A NEW report from the second registry is current and persists.
+	second.reportQuota(scope, 0, "second 429")
+	if !waitFor(t, time.Second, func() bool {
+		durable.mu.Lock()
+		defer durable.mu.Unlock()
+		row, ok := durable.rows[scope.Key]
+		return ok && row.Reason == "second 429"
+	}) {
+		t.Fatal("a newer report from an independent registry was dropped")
+	}
+}
+
+// TestOrderedHealthVersionsAreProcessWideMonotonic proves the version stamped for
+// a scope is unique across registries, so two registries cannot both write
+// "version 1" for different states and let the lower one win.
+func TestOrderedHealthVersionsAreProcessWideMonotonic(t *testing.T) {
+	first := newOrderedHealth(nil)
+	second := newOrderedHealth(nil)
+	scope := healthScope{Kind: scopeQuota, Key: "quota:mono:g", Generation: "g"}
+	first.mu.Lock()
+	v1 := first.bumpVersionLocked(scope.Key)
+	first.mu.Unlock()
+	second.mu.Lock()
+	v2 := second.bumpVersionLocked(scope.Key)
+	second.mu.Unlock()
+	if v2 <= v1 {
+		t.Fatalf("independent registries reused version numbers: first=%d second=%d", v1, v2)
+	}
+}
+
+// ============================================================================
+// ACP: health settles only after the terminal
+// ============================================================================
+
+// TestOrderedACPCommittedStreamSettlesHealthAfterTheTerminal proves a committed
+// ACP stream does not report success at the COMMIT: the turn is still running, and
+// only its terminal proves the consumer saw a success. A stream that dies without
+// a terminal must cool the offer, never clear it — and the very next successful
+// turn must be able to clear that cooldown again.
+func TestOrderedACPCommittedStreamSettlesHealthAfterTheTerminal(t *testing.T) {
+	runner := &orderedFakeRunner{}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp")},
+		Routes: map[string]provider.ModelRoute{
+			"qual": {Members: []config.RouteMember{{Provider: "acp", Model: "glm-5"}}},
+		},
+	}, runner)
+	// First turn: one text update, then the runner connection dies with no
+	// terminal result.
+	runner.setScript(func(stream *orderedFakeTurnStream) {
+		if stream.update(acprunner.TurnUpdate{Kind: acprunner.UpdateText, Text: "partial"}) {
+			stream.endStream()
+		}
+	})
+
+	recorder := env.doResponses(context.Background(),
+		orderedResponsesBody("qual", true, map[string]any{"store": false}))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the committed 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	body := recorder.Body.String()
+	if got := countOccurrences(body, "event: response.failed"); got != 1 {
+		t.Fatalf("client received %d failure terminals, want exactly 1 (body=%s)", got, body)
+	}
+	if strings.Contains(body, "event: response.completed") {
+		t.Fatalf("a stream without a terminal claimed completion (body=%s)", body)
+	}
+	entries := env.healthEntriesWithPrefix("offer:acp/glm-5@")
+	if len(entries) == 0 || entries[0].FailureCount == 0 {
+		t.Fatalf("a committed ACP stream that never reached its terminal did not cool the offer: %+v", entries)
+	}
+
+	// A second, successful turn must clear that cooldown — after ITS terminal.
+	// The cooldown is moved into the past instead of sleeping, so the second turn
+	// is admitted as a half-open probe.
+	rt := env.srv.orderedRuntimeFor()
+	rt.health.now = func() time.Time { return time.Now().Add(time.Hour) }
+	runner.setScript(defaultACPTurnScript)
+	second := env.doResponses(context.Background(),
+		orderedResponsesBody("qual", true, map[string]any{"store": false}))
+	if second.Code != http.StatusOK {
+		t.Fatalf("second status = %d, want 200 (body=%s)", second.Code, second.Body.String())
+	}
+	if !strings.Contains(second.Body.String(), "event: response.completed") {
+		t.Fatalf("the successful turn produced no success terminal (body=%s)", second.Body.String())
+	}
+	if entries := env.healthEntriesWithPrefix("offer:acp/glm-5@"); len(entries) != 0 {
+		t.Fatalf("a successful ACP turn left its cooldown behind: %+v", entries)
+	}
+}
+
+// TestOrderedACPRunnerDialTimeoutCoolsTheRunner proves a runner dial TIMEOUT is a
+// runner outage, not a property of one offer: the whole runner scope cools, so a
+// second profile on the same runner is skipped without dialing again.
+func TestOrderedACPRunnerDialTimeoutCoolsTheRunner(t *testing.T) {
+	env := newOrderedEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp-a"), acpProviderSpec("acp-b")},
+		Routes: map[string]provider.ModelRoute{
+			"qualA": {Members: []config.RouteMember{{Provider: "acp-a", Model: "glm-5"}}},
+			"qualB": {Members: []config.RouteMember{{Provider: "acp-b", Model: "glm-5"}}},
+		},
+	})
+	var dials atomic.Int64
+	env.srv.acpTurnDial = func(context.Context, config.ACPProviderConfig) (acpTurnClient, error) {
+		dials.Add(1)
+		return nil, context.DeadlineExceeded
+	}
+
+	first := env.doResponses(context.Background(), orderedResponsesBody("qualA", false, map[string]any{"store": false}))
+	if first.Code != http.StatusServiceUnavailable {
+		t.Fatalf("first status = %d, want 503 (body=%s)", first.Code, first.Body.String())
+	}
+	if entry := env.healthEntry("runner:runner-1"); entry == nil {
+		t.Fatal("a runner dial timeout did not cool the runner scope")
+	}
+	second := env.doResponses(context.Background(), orderedResponsesBody("qualB", false, map[string]any{"store": false}))
+	if second.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second status = %d, want 503 (body=%s)", second.Code, second.Body.String())
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("runner dials = %d, want 1: a cooling runner must skip every profile it hosts", dials.Load())
+	}
+}
+
+// TestOrderedACPRunnerHandshakeFailureCoolsTheRunner proves a failed runner
+// handshake (the pinned credential-store / trust-anchor proof) is a RUNNER-wide
+// failure: the runner is not the instance the reference pins, so none of its
+// profiles may serve.
+func TestOrderedACPRunnerHandshakeFailureCoolsTheRunner(t *testing.T) {
+	env := newOrderedEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp-a"), acpProviderSpec("acp-b")},
+		Routes: map[string]provider.ModelRoute{
+			"qualA": {Members: []config.RouteMember{{Provider: "acp-a", Model: "glm-5"}}},
+			"qualB": {Members: []config.RouteMember{{Provider: "acp-b", Model: "glm-5"}}},
+		},
+	})
+	var dials atomic.Int64
+	env.srv.acpTurnDial = func(context.Context, config.ACPProviderConfig) (acpTurnClient, error) {
+		dials.Add(1)
+		return nil, errACPRunnerProof
+	}
+
+	first := env.doResponses(context.Background(), orderedResponsesBody("qualA", false, map[string]any{"store": false}))
+	if first.Code != http.StatusServiceUnavailable {
+		t.Fatalf("first status = %d, want 503 (body=%s)", first.Code, first.Body.String())
+	}
+	if entry := env.healthEntry("runner:runner-1"); entry == nil {
+		t.Fatal("a runner handshake proof failure did not cool the runner scope")
+	}
+	second := env.doResponses(context.Background(), orderedResponsesBody("qualB", false, map[string]any{"store": false}))
+	if second.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second status = %d, want 503 (body=%s)", second.Code, second.Body.String())
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("runner dials = %d, want 1: the runner is unusable for every profile", dials.Load())
+	}
+}
+
+// TestOrderedACPTurnStartAvailabilityFailureCoolsTheRunner proves the runner's own
+// "unavailable" rejection at turn/start is attributed to the runner as well: its
+// profiles skip together instead of each offer rediscovering the outage.
+func TestOrderedACPTurnStartAvailabilityFailureCoolsTheRunner(t *testing.T) {
+	runner := &orderedFakeRunner{startErr: &acprunner.Error{
+		Code: acprunner.CodeUnavailable, Message: "runner is restarting", Retryable: true,
+	}}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp-a"), acpProviderSpec("acp-b")},
+		Routes: map[string]provider.ModelRoute{
+			"qualA": {Members: []config.RouteMember{{Provider: "acp-a", Model: "glm-5"}}},
+			"qualB": {Members: []config.RouteMember{{Provider: "acp-b", Model: "glm-5"}}},
+		},
+	}, runner)
+
+	first := env.doResponses(context.Background(), orderedResponsesBody("qualA", false, map[string]any{"store": false}))
+	if first.Code != http.StatusServiceUnavailable {
+		t.Fatalf("first status = %d, want 503 (body=%s)", first.Code, first.Body.String())
+	}
+	if entry := env.healthEntry("runner:runner-1"); entry == nil {
+		t.Fatal("a runner-unavailable turn/start did not cool the runner scope")
+	}
+	second := env.doResponses(context.Background(), orderedResponsesBody("qualB", false, map[string]any{"store": false}))
+	if second.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second status = %d, want 503 (body=%s)", second.Code, second.Body.String())
+	}
+	if dials, _, _, starts := runner.snapshot(); dials != 1 || len(starts) != 0 {
+		t.Fatalf("second profile dialed the cooling runner (dials=%d turns=%d), want 1/0", dials, len(starts))
+	}
+}
+
+// TestOrderedHealthSettlementSettlesOnceAndHonorsClientGone proves the deferred
+// settlement's two rules: exactly one outcome counts (a late failure after a
+// success cannot cool a scope that succeeded), and a downstream disconnect cools
+// nothing at all.
+func TestOrderedHealthSettlementSettlesOnceAndHonorsClientGone(t *testing.T) {
+	scope := healthScope{Kind: scopeOffer, Key: "offer:acp/glm-5@g", Generation: "g"}
+
+	settled := &healthSettlement{rt: &orderedRuntime{health: newOrderedHealth(nil)}, scopes: []healthScope{scope}, owner: "owner-1"}
+	settled.Success()
+	settled.Fail(&attemptFailure{Kind: failureTransient, Message: "late failure"})
+	settled.rt.health.mu.Lock()
+	entry := settled.rt.health.entries[scope.Key]
+	settled.rt.health.mu.Unlock()
+	if entry != nil {
+		t.Fatalf("a failure after a settled success cooled the scope: %+v", entry)
+	}
+
+	gone := &healthSettlement{rt: &orderedRuntime{health: newOrderedHealth(nil)}, scopes: []healthScope{scope}, owner: "owner-2"}
+	gone.Fail(&attemptFailure{Kind: failureCanceled, ClientGone: true, Message: "connection reset by peer"})
+	gone.rt.health.mu.Lock()
+	entry = gone.rt.health.entries[scope.Key]
+	gone.rt.health.mu.Unlock()
+	if entry != nil {
+		t.Fatalf("a downstream disconnect cooled the scope: %+v", entry)
+	}
+}

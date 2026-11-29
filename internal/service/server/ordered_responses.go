@@ -90,7 +90,7 @@ func (s *Server) serveOrderedResponses(
 	// rendered after the coordinator returns, so the commit boundary stays the
 	// same for every member protocol.
 	var coreOutcome *coreUpstreamOutcome
-	_, orderedErr := s.coordinate(r.Context(), plan, func(ctx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
+	attemptOutcome, orderedErr := s.coordinate(r.Context(), plan, func(ctx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
 		candidate := member.Candidate
 		// Every attempt gets a fresh copy of the request and its own
 		// cancellation scope (ctx), so one member cannot mutate the next
@@ -117,7 +117,13 @@ func (s *Server) serveOrderedResponses(
 			// Completion pricing reads the pinned snapshot, so the actual offer
 			// is billed against the revision that resolved it.
 			outcome.PricingMgr = plan.snapshotManager()
-			return s.stageCoreOutcome(ctx, outcome, rt, &coreOutcome)
+			committed, failure := s.stageCoreOutcome(ctx, outcome, rt, &coreOutcome)
+			if committed && failure == nil && coreOutcome != nil && coreOutcome.CoreEvents != nil {
+				// The attempt committed a STREAM: the terminal has not been
+				// rendered yet, so health is settled by the renderer that owns it.
+				markAttemptHealthDeferred(ctx)
+			}
+			return committed, failure
 		}
 
 		header, protocol := stagedWriterProtocol(req.Stream, req.Model)
@@ -155,7 +161,11 @@ func (s *Server) serveOrderedResponses(
 		return
 	}
 	if coreOutcome != nil {
-		s.renderACPResponses(w, r, req, coreOutcome, record, requestStart)
+		settlement := (*healthSettlement)(nil)
+		if attemptOutcome != nil {
+			settlement = attemptOutcome.Settlement
+		}
+		s.renderACPResponses(w, r, req, coreOutcome, settlement, record, requestStart)
 	}
 }
 
@@ -167,6 +177,7 @@ func (s *Server) renderACPResponses(
 	r *http.Request,
 	req openai.ResponsesRequest,
 	outcome *coreUpstreamOutcome,
+	settlement *healthSettlement,
 	record mbtrace.Record,
 	requestStart time.Time,
 ) {
@@ -201,6 +212,7 @@ func (s *Server) renderACPResponses(
 	streamAny, err := clientStream.FromCoreStream(ctx, coreReq, outcome.CoreEvents)
 	if err != nil {
 		writePostCommitFailure(w, "response rendering failed")
+		settlement.Fail(&attemptFailure{Kind: failureTransient, Message: "response rendering failed"})
 		record.Error = traceError("acp_from_core_stream", err)
 		s.writeTrace(record)
 		return
@@ -208,6 +220,7 @@ func (s *Server) renderACPResponses(
 	stream, ok := streamAny.(*openai.OpenAIStreamResult)
 	if !ok {
 		writePostCommitFailure(w, "response rendering failed")
+		settlement.Fail(&attemptFailure{Kind: failureTransient, Message: "response rendering failed"})
 		record.Error = traceError("acp_stream_type", fmt.Errorf("unexpected stream result type %T", streamAny))
 		s.writeTrace(record)
 		return
@@ -218,6 +231,9 @@ func (s *Server) renderACPResponses(
 	writer := &modelRewriteWriter{dst: w, transform: rewriteResponsesModelFrames(req.Model)}
 	var finalResponse *openai.Response
 	terminal := ""
+	// clientGone records that the destination rejected a write: a downstream
+	// disconnect must never penalize member health.
+	clientGone := false
 	for event := range stream.Chan() {
 		switch event.Event {
 		case "response.completed", "response.incomplete", "response.failed":
@@ -231,6 +247,7 @@ func (s *Server) renderACPResponses(
 		}
 		if err := writeSSE(writer, event); err != nil {
 			record.Error = traceError("acp_sse_write", err)
+			clientGone = true
 			break
 		}
 	}
@@ -239,12 +256,29 @@ func (s *Server) renderACPResponses(
 		if finalResponse == nil {
 			// A terminal frame without a Response object is a protocol
 			// violation, not a success: never fabricate a completed snapshot.
+			settlement.Fail(&attemptFailure{Kind: failureTransient,
+				Message: "terminal frame carried no Response object"})
 			record.Error = map[string]string{"stage": "acp_terminal", "message": "terminal frame carried no Response object"}
 			s.writeTrace(record)
 			s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 				requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error", "terminal frame carried no response")
 			return
 		}
+		if clientGone {
+			// The rendering of the terminal failed: the consumer never received it,
+			// so this attempt is not a success. A downstream disconnect cools
+			// nothing.
+			settlement.Fail(&attemptFailure{Kind: failureCanceled, ClientGone: true,
+				Message: "client disconnected before the terminal was delivered"})
+			record.Error = map[string]string{"stage": "acp_sse_write", "message": "client disconnected before the terminal"}
+			s.writeTrace(record)
+			s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
+				requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error", "client disconnected before the terminal")
+			return
+		}
+		// The consumer received the validated success terminal: only now may the
+		// attempt's scopes clear.
+		settlement.Success()
 		record.OpenAIResponse = finalResponse
 		s.writeTrace(record)
 		usage, reported := outcome.ReportedUsage()
@@ -260,6 +294,13 @@ func (s *Server) renderACPResponses(
 		}
 		if finalResponse != nil {
 			record.OpenAIResponse = finalResponse
+		}
+		if clientGone {
+			// The consumer went away: nothing is cooled, and the completion is an
+			// error only because it could not be delivered.
+			settlement.Fail(&attemptFailure{Kind: failureCanceled, ClientGone: true, Message: message})
+		} else {
+			settlement.Fail(&attemptFailure{Kind: failureTransient, Message: message})
 		}
 		record.Error = map[string]string{"stage": "acp_terminal", "message": message}
 		s.writeTrace(record)

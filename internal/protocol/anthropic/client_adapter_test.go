@@ -436,11 +436,12 @@ func TestFromCoreStream_EmptyToolCallArgsDoneEmitsNoPartialJson(t *testing.T) {
 	}
 }
 
-// TestFromCoreResponse_AbsentUsageIsNull pins the absence rule on the Messages
-// wire: a Core response no verified source measured renders `"usage": null`
-// instead of a fabricated all-zero measurement, while a reported all-zero
-// measurement keeps the usage object.
-func TestFromCoreResponse_AbsentUsageIsNull(t *testing.T) {
+// TestFromCoreResponse_UsageObjectIsAlwaysPresent pins the required-shape rule
+// on the collected Messages wire: the strict SDK Message schema requires a usage
+// object, so a Core response no verified source measured renders the required
+// integers as zeros (an estimate) while a reported all-zero measurement stays a
+// measurement with the same shape.
+func TestFromCoreResponse_UsageObjectIsAlwaysPresent(t *testing.T) {
 	adapter := NewAnthropicClientAdapter(format.CorePluginHooks{}.WithDefaults())
 	base := &format.CoreResponse{
 		ID: "resp_1", Status: "completed", Model: "m",
@@ -448,18 +449,17 @@ func TestFromCoreResponse_AbsentUsageIsNull(t *testing.T) {
 		StopReason: "end_turn",
 	}
 	cases := []struct {
-		name      string
-		usage     format.CoreUsage
-		wantNull  bool
-		wantUsage bool
-		// wantCounts is the rendered input_tokens, empty for a measured zero.
+		name string
+		usage format.CoreUsage
+		// wantCounts is a rendered count fragment, empty for a measured zero.
 		wantCounts string
 	}{
-		{name: "absent", usage: format.CoreUsage{}, wantNull: true},
-		// A measured all-zero report stays a measurement: a usage OBJECT (the
-		// zero fields are omitempty), never null.
-		{name: "measured zero", usage: format.CoreUsage{Reported: true, Source: format.UsageProvenanceUpstream}, wantUsage: true},
-		{name: "measured", usage: format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream}, wantUsage: true, wantCounts: `"input_tokens":5`},
+		// An absent report still renders a schema-valid usage object; the
+		// required integers are the estimate the SDK schema demands.
+		{name: "absent", usage: format.CoreUsage{}},
+		// A measured all-zero report stays a measurement with the same shape.
+		{name: "measured zero", usage: format.CoreUsage{Reported: true, Source: format.UsageProvenanceUpstream}},
+		{name: "measured", usage: format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream}, wantCounts: `"input_tokens":5`},
 	}
 	for _, testCase := range cases {
 		testCase := testCase
@@ -474,82 +474,321 @@ func TestFromCoreResponse_AbsentUsageIsNull(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
 			}
-			if testCase.wantNull && !strings.Contains(string(data), `"usage":null`) {
-				t.Fatalf("absent usage did not render as null: %s", data)
+			if strings.Contains(string(data), `"usage":null`) {
+				t.Fatalf("usage rendered as null: %s", data)
 			}
-			if testCase.wantUsage {
-				if strings.Contains(string(data), `"usage":null`) {
-					t.Fatalf("a measured usage rendered as null: %s", data)
-				}
-				if !strings.Contains(string(data), `"usage":{`) {
-					t.Fatalf("a measured usage rendered no usage object: %s", data)
-				}
-				if testCase.wantCounts != "" && !strings.Contains(string(data), testCase.wantCounts) {
-					t.Fatalf("the measured counts are missing (%s): %s", testCase.wantCounts, data)
-				}
+			if !strings.Contains(string(data), `"usage":{`) {
+				t.Fatalf("no schema-valid usage object was rendered: %s", data)
+			}
+			if testCase.wantCounts != "" && !strings.Contains(string(data), testCase.wantCounts) {
+				t.Fatalf("the measured counts are missing (%s): %s", testCase.wantCounts, data)
 			}
 		})
 	}
 }
 
-// TestFromCoreStream_AbsentUsageLeavesUsageOffTheStream proves the streaming
-// half: with no verified Core usage the message_start usage is null and the
-// message_delta carries no usage object at all (never a measured zero).
-func TestFromCoreStream_AbsentUsageLeavesUsageOffTheStream(t *testing.T) {
+// renderCoreStream marshals every emitted Anthropic frame of one canned Core
+// stream to JSON, in order.
+func renderCoreStream(t *testing.T, events ...format.CoreStreamEvent) ([]string, *AnthropicStreamResult) {
+	t.Helper()
 	adapter := NewAnthropicClientAdapter(format.CorePluginHooks{}.WithDefaults())
-	render := func(usage *format.CoreUsage) []string {
-		events := make(chan format.CoreStreamEvent, 8)
-		events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
-		events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0,
-			ContentBlock: &format.CoreContentBlock{Type: "text"}}
-		events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"}
-		events <- format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0}
-		events <- format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn", Usage: usage}
-		close(events)
-		streamAny, err := adapter.FromCoreStream(context.Background(), &format.CoreRequest{Model: "m"}, events)
+	ch := make(chan format.CoreStreamEvent, len(events))
+	for _, event := range events {
+		ch <- event
+	}
+	close(ch)
+	streamAny, err := adapter.FromCoreStream(context.Background(), &format.CoreRequest{Model: "m"}, ch)
+	if err != nil {
+		t.Fatalf("FromCoreStream: %v", err)
+	}
+	result, ok := streamAny.(*AnthropicStreamResult)
+	if !ok {
+		t.Fatalf("unexpected stream result type %T", streamAny)
+	}
+	var wire []string
+	for ev := range result.Chan() {
+		data, err := json.Marshal(ev)
 		if err != nil {
-			t.Fatalf("FromCoreStream: %v", err)
+			t.Fatalf("marshal: %v", err)
 		}
-		result, ok := streamAny.(*AnthropicStreamResult)
+		wire = append(wire, string(data))
+	}
+	return wire, result
+}
+
+// frameOfType returns the last frame whose JSON type is want.
+func frameOfType(wire []string, want string) string {
+	found := ""
+	for _, frame := range wire {
+		if strings.Contains(frame, `"type":"`+want+`"`) {
+			found = frame
+		}
+	}
+	return found
+}
+
+// requireUsageObject asserts a frame carries a usage OBJECT with the integers
+// the official SDK schema requires. A missing usage, a null usage, or an object
+// without the required integer field is a strict-SDK parse failure, not a
+// cosmetic difference: message_start requires input_tokens AND output_tokens,
+// message_delta requires output_tokens. The usage of message_start lives on the
+// nested message object; every other event carries it at the top level.
+func requireUsageObject(t *testing.T, frame string, where string, required ...string) {
+	t.Helper()
+	var raw json.RawMessage
+	if where == "message_start" {
+		var probe struct {
+			Message struct {
+				Usage json.RawMessage `json:"usage"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(frame), &probe); err != nil {
+			t.Fatalf("%s frame is not JSON: %v (%s)", where, err, frame)
+		}
+		raw = probe.Message.Usage
+	} else {
+		var probe struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(frame), &probe); err != nil {
+			t.Fatalf("%s frame is not JSON: %v (%s)", where, err, frame)
+		}
+		raw = probe.Usage
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 {
+		t.Fatalf("%s carries no usage object; the strict SDK schema requires one: %s", where, frame)
+	}
+	if trimmed == "null" {
+		t.Fatalf("%s renders usage as null; the strict SDK schema requires a usage object: %s", where, frame)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("%s usage is not an object: %v (%s)", where, err, frame)
+	}
+	for _, field := range required {
+		raw, ok := fields[field]
 		if !ok {
-			t.Fatalf("unexpected stream result type %T", streamAny)
+			t.Fatalf("%s usage has no %q; the strict SDK schema requires it: %s", where, field, frame)
 		}
-		var wire []string
-		for ev := range result.Chan() {
-			data, err := json.Marshal(ev)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			wire = append(wire, string(data))
+		var count int
+		if err := json.Unmarshal(raw, &count); err != nil {
+			t.Fatalf("%s usage.%s is not an integer: %v (%s)", where, field, err, frame)
 		}
-		return wire
 	}
+}
 
-	absent := render(nil)
-	if !strings.Contains(absent[0], `"usage":null`) {
-		t.Fatalf("message_start usage was not null for absent usage: %s", absent[0])
-	}
-	var delta string
-	for _, frame := range absent {
-		if strings.Contains(frame, `"type":"message_delta"`) {
-			delta = frame
-		}
-	}
-	if delta == "" {
-		t.Fatalf("no message_delta frame: %v", absent)
-	}
-	if strings.Contains(delta, `"usage"`) {
-		t.Fatalf("absent usage produced a usage object on message_delta: %s", delta)
-	}
+// TestFromCoreStream_AbsentUsageStillCarriesSchemaValidUsageObjects pins the
+// required-shape rule: a verified source that measured nothing is still rendered
+// as a schema-valid usage OBJECT (required integers present), never as null and
+// never with the field missing. The estimate is tracked separately — it is not a
+// measurement — so billing must not read it as one.
+func TestFromCoreStream_AbsentUsageStillCarriesSchemaValidUsageObjects(t *testing.T) {
+	wire, result := renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+		format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn"},
+	)
 
-	measured := render(&format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream})
-	for _, frame := range measured {
-		if strings.Contains(frame, `"type":"message_delta"`) {
-			if !strings.Contains(frame, `"output_tokens":2`) {
-				t.Fatalf("a measured report lost its counts on message_delta: %s", frame)
+	requireUsageObject(t, frameOfType(wire, "message_start"), "message_start", "input_tokens", "output_tokens")
+	requireUsageObject(t, frameOfType(wire, "message_delta"), "message_delta", "output_tokens")
+
+	// The absent report must not become a measurement: estimates are tracked
+	// separately from billed usage.
+	if usage := result.FinalUsage(); usage.Reported {
+		t.Fatalf("an absent upstream report became a measured usage: %+v", usage)
+	}
+}
+
+// TestFromCoreStream_CarriesUpstreamStartCounts proves the upstream's own
+// message_start input count reaches the consumer's message_start instead of being
+// dropped until the end of the stream.
+func TestFromCoreStream_CarriesUpstreamStartCounts(t *testing.T) {
+	start := &format.CoreUsage{InputTokens: 42, Reported: true, Source: format.UsageProvenanceUpstream}
+	wire, _ := renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", Usage: start},
+		format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+		format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn",
+			Usage: &format.CoreUsage{InputTokens: 42, OutputTokens: 7, Reported: true, Source: format.UsageProvenanceUpstream}},
+	)
+
+	startFrame := frameOfType(wire, "message_start")
+	requireUsageObject(t, startFrame, "message_start", "input_tokens", "output_tokens")
+	if !strings.Contains(startFrame, `"input_tokens":42`) {
+		t.Fatalf("message_start lost the upstream input count: %s", startFrame)
+	}
+	deltaFrame := frameOfType(wire, "message_delta")
+	requireUsageObject(t, deltaFrame, "message_delta", "output_tokens")
+	if !strings.Contains(deltaFrame, `"output_tokens":7`) {
+		t.Fatalf("message_delta lost the measured output count: %s", deltaFrame)
+	}
+	if !strings.Contains(deltaFrame, `"input_tokens":42`) {
+		t.Fatalf("message_delta lost the upstream input count: %s", deltaFrame)
+	}
+}
+
+// TestFromCoreStream_CachedInputsAreSplitForTheWire proves a Core report that
+// folded cache reads into its total input is rendered the way Anthropic splits
+// it: input_tokens is the fresh count and cache_read_input_tokens the cache hit.
+func TestFromCoreStream_CachedInputsAreSplitForTheWire(t *testing.T) {
+	wire, _ := renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m",
+			Usage: &format.CoreUsage{InputTokens: 100, CachedInputTokens: 60, Reported: true, Source: format.UsageProvenanceUpstream}},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn",
+			Usage: &format.CoreUsage{InputTokens: 100, CachedInputTokens: 60, OutputTokens: 5, Reported: true, Source: format.UsageProvenanceUpstream}},
+	)
+	startFrame := frameOfType(wire, "message_start")
+	if !strings.Contains(startFrame, `"input_tokens":40`) || !strings.Contains(startFrame, `"cache_read_input_tokens":60`) {
+		t.Fatalf("message_start did not split cached input: %s", startFrame)
+	}
+}
+
+// TestFromCoreResponse_AbsentUsageIsASchemaValidObject pins the same rule on the
+// collected response: the strict SDK Message schema requires a usage object, so
+// an unmeasured response carries zeros rather than null while remaining an
+// estimate for accounting.
+func TestFromCoreResponse_AbsentUsageIsASchemaValidObject(t *testing.T) {
+	adapter := NewAnthropicClientAdapter(format.CorePluginHooks{}.WithDefaults())
+	out, err := adapter.FromCoreResponse(context.Background(), &format.CoreResponse{
+		ID: "resp_1", Status: "completed", Model: "m",
+		Messages:   []format.CoreMessage{{Role: "assistant", Content: []format.CoreContentBlock{{Type: "text", Text: "hi"}}}},
+		StopReason: "end_turn",
+	})
+	if err != nil {
+		t.Fatalf("FromCoreResponse: %v", err)
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	requireUsageObject(t, string(data), "collected message", "input_tokens", "output_tokens")
+}
+
+// TestStrictSDKAnthropicStreamShape validates EVERY emitted frame against the
+// official SDK event schemas: each event type's required fields are present with
+// the wire types the strict decoders demand, and no usage is null or missing.
+func TestStrictSDKAnthropicStreamShape(t *testing.T) {
+	cases := []struct {
+		name   string
+		create *format.CoreUsage
+		final  *format.CoreUsage
+	}{
+		{name: "absent usage"},
+		{name: "measured usage", final: &format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream}},
+		{name: "start counts only", create: &format.CoreUsage{InputTokens: 9, Reported: true, Source: format.UsageProvenanceUpstream}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, _ := renderCoreStream(t,
+				format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", Usage: tc.create},
+				format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+				format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+				format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+				format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn", Usage: tc.final},
+			)
+			validateStrictAnthropicFrames(t, wire)
+		})
+	}
+}
+
+// validateStrictAnthropicFrames decodes one stream against the official SDK
+// event schemas. It is deliberately stricter than the happy-path assertions: it
+// fails on a missing required field, on a null usage, and on an ordering
+// violation the SDK state machine would reject.
+func validateStrictAnthropicFrames(t *testing.T, wire []string) {
+	t.Helper()
+	if len(wire) == 0 {
+		t.Fatal("stream produced no frames")
+	}
+	deltaWithStop := 0
+	stopped := 0
+	for i, frame := range wire {
+		var envelope struct {
+			Type  string `json:"type"`
+			Index *int   `json:"index"`
+		}
+		if err := json.Unmarshal([]byte(frame), &envelope); err != nil {
+			t.Fatalf("frame %d is not JSON: %v (%s)", i, err, frame)
+		}
+		switch envelope.Type {
+		case "message_start":
+			var start struct {
+				Message map[string]json.RawMessage `json:"message"`
 			}
-			return
+			if err := json.Unmarshal([]byte(frame), &start); err != nil {
+				t.Fatalf("frame %d message_start is malformed: %v (%s)", i, err, frame)
+			}
+			for _, field := range []string{"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"} {
+				if _, ok := start.Message[field]; !ok {
+					t.Fatalf("message_start.message has no %q; the SDK Message schema requires it: %s", field, frame)
+				}
+			}
+			requireUsageObject(t, frame, "message_start", "input_tokens", "output_tokens")
+		case "content_block_start":
+			if envelope.Index == nil {
+				t.Fatalf("content_block_start has no index: %s", frame)
+			}
+			var block struct {
+				ContentBlock map[string]any `json:"content_block"`
+			}
+			if err := json.Unmarshal([]byte(frame), &block); err != nil || block.ContentBlock == nil {
+				t.Fatalf("content_block_start carries no content_block: %s", frame)
+			}
+			if kind, _ := block.ContentBlock["type"].(string); kind == "" {
+				t.Fatalf("content_block_start content_block has no type: %s", frame)
+			}
+		case "content_block_delta":
+			if envelope.Index == nil {
+				t.Fatalf("content_block_delta has no index: %s", frame)
+			}
+			var delta struct {
+				Delta map[string]any `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(frame), &delta); err != nil || delta.Delta == nil {
+				t.Fatalf("content_block_delta carries no delta: %s", frame)
+			}
+			if kind, _ := delta.Delta["type"].(string); kind == "" {
+				t.Fatalf("content_block_delta delta has no type: %s", frame)
+			}
+		case "content_block_stop":
+			if envelope.Index == nil {
+				t.Fatalf("content_block_stop has no index: %s", frame)
+			}
+		case "message_delta":
+			var delta struct {
+				Delta map[string]json.RawMessage `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(frame), &delta); err != nil {
+				t.Fatalf("message_delta is malformed: %v (%s)", i, frame)
+			}
+			for _, field := range []string{"stop_reason", "stop_sequence"} {
+				if _, ok := delta.Delta[field]; !ok {
+					t.Fatalf("message_delta.delta has no %q: %s", field, frame)
+				}
+			}
+			deltaWithStop++
+			requireUsageObject(t, frame, "message_delta", "output_tokens")
+		case "message_stop":
+			stopped++
+			if stopped > 1 {
+				t.Fatalf("stream emitted a second message_stop (frame %d): %v", i, wire)
+			}
+			if deltaWithStop == 0 {
+				t.Fatalf("message_stop arrived before any message_delta: %v", wire)
+			}
+		case "ping":
+		default:
+			t.Fatalf("frame %d has an unknown type %q: %s", i, envelope.Type, frame)
 		}
 	}
-	t.Fatalf("no message_delta frame with a measured report: %v", measured)
+	if stopped != 1 {
+		t.Fatalf("stream produced %d message_stop frames, want exactly 1: %v", stopped, wire)
+	}
+	if deltaWithStop != 1 {
+		t.Fatalf("stream produced %d message_delta frames, want exactly 1: %v", deltaWithStop, wire)
+	}
 }

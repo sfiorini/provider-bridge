@@ -245,6 +245,12 @@ Content blocks use the Anthropic vocabulary: `text`, `thinking`
 (`tool_use_id`/`content`). Usage carries `input_tokens`, `output_tokens`,
 `cache_creation_input_tokens`, `cache_read_input_tokens`.
 
+`usage` is always a schema-valid OBJECT: the official SDKs require
+`input_tokens` and `output_tokens` as integers, so a turn no verified source
+measured renders them as `0` (an estimate) rather than `null` or omitting the
+object. The estimate is never billed: accounting reads the Core usage provenance,
+which distinguishes an absent report from a measured zero.
+
 ### Streaming event lifecycle
 
 With `"stream": true` the SSE sequence is:
@@ -263,13 +269,18 @@ error                         (mid-stream upstream failure)
 
 Details from `FromCoreStream`:
 
-- `message_start` carries a `MessageResponse` with `role: "assistant"`.
+- `message_start` carries a `MessageResponse` with `role: "assistant"`, and its
+  `usage` object repeats the upstream's own start counts (`input_tokens`, plus
+  `cache_read_input_tokens` when the upstream reported cache reads).
 - `content_block_start.content_block.type` is `thinking`, `tool_use`, or `text`.
 - Reasoning deltas emit `thinking_delta`; reasoning signature is emitted as a
   `signature_delta` immediately before `content_block_stop`.
 - Tool arguments stream as `input_json_delta` (`partial_json`). The visual-path
   synthesizer may emit the complete arguments in a single `input_json_delta`.
-- `message_delta` carries `delta.stop_reason` and `usage` (input+output).
+- `message_delta` carries `delta.stop_reason`, `delta.stop_sequence` and a
+  `usage` object with `output_tokens` — always present, because the SDK schema
+  requires it; unknown counts are estimates (see above). A stream carries
+  exactly one `message_delta` and one `message_stop`.
 - Errors use the Anthropic error shape `{"type":"error","error":{"type":...,"message":...}}`.
 
 ---

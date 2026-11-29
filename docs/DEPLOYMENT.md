@@ -476,10 +476,13 @@ Agent egress to a provider is a deliberate, separate decision:
 
 That proxy is also the natural place for the **independent upstream capture** the
 qualification gate requires (`PB_ACP_QUALIFY_UPSTREAM_CAPTURE`): one JSONL line
-per generated request pairing the request id, the turn id and the provider/model
-the agent actually reached. It is independent evidence precisely because the
-bridge does not write it — the gate refuses a capture file that is the bridge
-log. A runnable producer ships with the gate:
+per generation ATTEMPT pairing the request id, the turn id, the provider/model
+the agent actually reached and whether the attempt was served (`served: true`
+only for a 2xx answer). Recording rejected attempts too is what lets the gate
+tell "the agent never tried" from "the upstream refused", and only a served line
+counts as a generation. It is independent evidence precisely because the bridge
+does not write it — the gate refuses a capture file that is the bridge log. A
+runnable producer ships with the gate:
 `internal/e2e/acpqualification/upstreamcapture` (see
 [docs/ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md#runnable-upstream-capture-producer)).
 Run it as the egress hop in front of the provider endpoint, or implement the same

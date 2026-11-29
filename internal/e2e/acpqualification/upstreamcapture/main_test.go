@@ -202,9 +202,11 @@ func TestCaptureUsesCorrelationHeaderWhenConfigured(t *testing.T) {
 	}
 }
 
-// TestCaptureForwardErrorIsNotRecorded proves a failed forward is reported, not
-// mistaken for a generation: the upstream is down, so the proxy answers 502.
-func TestCaptureForwardErrorIsNotRecorded(t *testing.T) {
+// TestCaptureForwardErrorIsRecordedAsAFailedAttempt proves a failed forward is
+// RECORDED as an attempt with served=false: the upstream is down, the proxy
+// answers 502, and the gate can see that egress happened without producing an
+// answer instead of the failure silently disappearing from the evidence.
+func TestCaptureForwardErrorIsRecordedAsAFailedAttempt(t *testing.T) {
 	parsed, err := url.Parse("http://127.0.0.1:1")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -230,8 +232,15 @@ func TestCaptureForwardErrorIsNotRecorded(t *testing.T) {
 	if response.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502 when the upstream is unreachable", response.StatusCode)
 	}
-	if lines := readCapture(t, capturePath); len(lines) != 0 {
-		t.Fatalf("capture = %+v, want nothing recorded for a request that never reached an upstream", lines)
+	lines := readCapture(t, capturePath)
+	if len(lines) != 1 {
+		t.Fatalf("capture = %+v, want one recorded ATTEMPT for the failed forward", lines)
+	}
+	if lines[0].Served {
+		t.Fatalf("a failed forward was recorded as a served generation: %+v", lines[0])
+	}
+	if lines[0].Status != http.StatusBadGateway || lines[0].Error == "" {
+		t.Fatalf("failed attempt = %+v, want 502 and a reason", lines[0])
 	}
 }
 
@@ -277,5 +286,136 @@ func TestCaptureLineCarriesTimestamp(t *testing.T) {
 	line := captureLine{RequestID: "qual-1", Provider: "p", Model: "m", At: writer.now().UTC().Format(time.RFC3339Nano)}
 	if line.At != "1970-01-01T00:00:00Z" {
 		t.Fatalf("timestamp = %q", line.At)
+	}
+}
+
+// recordingUpstream is a fake upstream that answers with a chosen status and
+// records the Host header it received.
+type recordingUpstream struct {
+	status int
+	mu     sync.Mutex
+	hosts  []string
+	paths  []string
+}
+
+func (u *recordingUpstream) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		u.hosts = append(u.hosts, r.Host)
+		u.paths = append(u.paths, r.URL.Path)
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(u.status)
+		fmt.Fprint(w, `{"ok":false}`)
+	}
+}
+
+// startCaptureProxy starts the capture proxy in front of the given upstream URL
+// and returns the proxy URL and the capture path.
+func startCaptureProxy(t *testing.T, upstreamURL string) (string, string) {
+	t.Helper()
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	capturePath := filepath.Join(t.TempDir(), "capture.jsonl")
+	writer, err := newCaptureWriter(capturePath)
+	if err != nil {
+		t.Fatalf("newCaptureWriter: %v", err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	proxy := httptest.NewServer(proxyHandler(parsed, "opencode-go", "", markerPattern(defaultMarkerPrefix), writer))
+	t.Cleanup(proxy.Close)
+	return proxy.URL, capturePath
+}
+
+// TestCaptureRecordsRejectedAttempts proves a non-2xx answer is logged with
+// served=false and its status, so the gate can distinguish "the agent never
+// reached the upstream" from "the upstream rejected the generation".
+func TestCaptureRecordsRejectedAttempts(t *testing.T) {
+	upstream := &recordingUpstream{status: http.StatusTooManyRequests}
+	server := httptest.NewServer(upstream.handler())
+	t.Cleanup(server.Close)
+	proxyURL, capturePath := startCaptureProxy(t, server.URL)
+
+	body := `{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`
+	request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("proxy status = %d, want the upstream 429", response.StatusCode)
+	}
+
+	lines := readCapture(t, capturePath)
+	if len(lines) != 1 {
+		t.Fatalf("capture lines = %d, want the rejected attempt recorded: %+v", len(lines), lines)
+	}
+	if lines[0].Served || lines[0].Status != http.StatusTooManyRequests {
+		t.Fatalf("rejected attempt = %+v, want served=false and status 429", lines[0])
+	}
+	if lines[0].RequestID != "qual-0123456789abcdef" || lines[0].Model != "glm-5" {
+		t.Fatalf("rejected attempt lost its attribution: %+v", lines[0])
+	}
+	if lines[0].Error == "" {
+		t.Fatalf("rejected attempt recorded no reason: %+v", lines[0])
+	}
+}
+
+// TestCapturePreservesUpstreamHost proves the upstream receives its OWN host, not
+// the proxy's listen address: a virtual-hosted upstream (or one that checks the
+// Host against its certificate/TLS name) would otherwise reject or misroute
+// every generation.
+func TestCapturePreservesUpstreamHost(t *testing.T) {
+	upstream := &recordingUpstream{status: http.StatusOK}
+	server := httptest.NewServer(upstream.handler())
+	t.Cleanup(server.Close)
+	proxyURL, _ := startCaptureProxy(t, server.URL)
+
+	body := `{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`
+	post(t, proxyURL, "/v1/messages", body, nil)
+
+	wantHost := strings.TrimPrefix(server.URL, "http://")
+	upstream.mu.Lock()
+	hosts := append([]string(nil), upstream.hosts...)
+	upstream.mu.Unlock()
+	if len(hosts) != 1 || hosts[0] != wantHost {
+		t.Fatalf("upstream Host = %v, want %q (the proxy's own address must never be forwarded)", hosts, wantHost)
+	}
+}
+
+// TestCaptureJoinsTheTargetPathExactlyOnce pins the documented routing: the
+// vendor prefix lives in -upstream OR in the agent's base URL, never both.
+func TestCaptureJoinsTheTargetPathExactlyOnce(t *testing.T) {
+	upstream := &recordingUpstream{status: http.StatusOK}
+	server := httptest.NewServer(upstream.handler())
+	t.Cleanup(server.Close)
+	proxyURL, _ := startCaptureProxy(t, server.URL+"/zen/go")
+
+	body := `{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`
+	post(t, proxyURL, "/v1/messages", body, nil)
+
+	upstream.mu.Lock()
+	paths := append([]string(nil), upstream.paths...)
+	upstream.mu.Unlock()
+	if len(paths) != 1 || paths[0] != "/zen/go/v1/messages" {
+		t.Fatalf("upstream paths = %v, want exactly one join: /zen/go/v1/messages", paths)
+	}
+}
+
+// TestServedStatus pins the served rule the gate relies on.
+func TestServedStatus(t *testing.T) {
+	for status, want := range map[int]bool{
+		200: true, 201: true, 204: true,
+		301: false, 400: false, 401: false, 429: false, 500: false, 502: false,
+	} {
+		if got := servedStatus(status); got != want {
+			t.Fatalf("servedStatus(%d) = %v, want %v", status, got, want)
+		}
 	}
 }

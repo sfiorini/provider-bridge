@@ -349,15 +349,30 @@ type orderedHealth struct {
 	log      *slog.Logger
 }
 
-// healthWriteMutexes serializes durable writes per scope key. It is package
-// level because health registries are rebuilt on restart and the ordering
-// guarantee must hold across instances sharing the store.
-var healthWriteMutexes sync.Map // scopeKey -> *sync.Mutex
+// healthVersionSeq stamps every in-memory scope change with a PROCESS-WIDE
+// monotonic version. A per-registry counter restarted at zero for every rebuilt
+// registry, so two registries sharing one store could both write "version 1" for
+// different states and an older registry could overwrite a newer one. The
+// sequence makes the version comparable across registries.
+var healthVersionSeq atomic.Uint64
 
-// healthWriteMutex returns the write serialization mutex for one scope.
-func healthWriteMutex(scopeKey string) *sync.Mutex {
-	mu, _ := healthWriteMutexes.LoadOrStore(scopeKey, &sync.Mutex{})
-	return mu.(*sync.Mutex)
+// healthWriteGate serializes durable writes for one scope key and records the
+// newest version actually APPLIED. It is package level because health registries
+// are rebuilt on restart (and a process may run more than one), so ordering must
+// hold across registries sharing the store: a write at or below the applied
+// version is stale no matter which registry captured it.
+type healthWriteGate struct {
+	mu      sync.Mutex
+	applied uint64
+}
+
+// healthWriteGates maps a scope key to its write gate.
+var healthWriteGates sync.Map // scopeKey -> *healthWriteGate
+
+// healthWriteGateFor returns the write gate for one scope.
+func healthWriteGateFor(scopeKey string) *healthWriteGate {
+	gate, _ := healthWriteGates.LoadOrStore(scopeKey, &healthWriteGate{})
+	return gate.(*healthWriteGate)
 }
 
 // newOrderedHealth builds an empty registry. durable may be nil (tests, or a
@@ -497,12 +512,11 @@ func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
 			return
 		}
 		if lease.Owner != owner {
-			// Someone else holds the current probe: clear the counters but keep
-			// its lease.
-			delete(h.entries, scope.Key)
-			version := h.bumpVersionLocked(scope.Key)
+			// Another request holds the half-open probe for this scope. Only that
+			// probe settles the scope: a non-owner success is not proof the scope
+			// recovered, so it must neither clear the failure entry nor release
+			// the lease the probe owner is relying on.
 			h.mu.Unlock()
-			h.persistDelete(scope.Key, version)
 			return
 		}
 	}
@@ -600,14 +614,16 @@ func (h *orderedHealth) reportBlock(scope healthScope, hint time.Duration, reaso
 	return cooldown
 }
 
-// bumpVersionLocked advances a scope's durable-write version. The caller holds
+// bumpVersionLocked stamps a scope change with the next process-wide version and
+// records it as the registry's newest change for that scope. The caller holds
 // h.mu.
 func (h *orderedHealth) bumpVersionLocked(scopeKey string) uint64 {
+	version := healthVersionSeq.Add(1)
 	if h.versions == nil {
 		h.versions = make(map[string]uint64)
 	}
-	h.versions[scopeKey]++
-	return h.versions[scopeKey]
+	h.versions[scopeKey] = version
+	return version
 }
 
 // versionCurrent reports whether version is still the newest change for a scope.
@@ -637,19 +653,23 @@ func (h *orderedHealth) persist(scope healthScope, entry healthEntry, version ui
 		row.CoolUntilMillis = entry.CoolUntil.UnixMilli()
 	}
 	go func() {
-		writeMu := healthWriteMutex(scope.Key)
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		if !h.versionCurrent(scope.Key, version) {
+		gate := healthWriteGateFor(scope.Key)
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		if !h.versionCurrent(scope.Key, version) || version <= gate.applied {
+			// Superseded locally, or already overtaken by a newer write from an
+			// independent registry sharing this store.
 			h.log.Debug("ordered attempt health: superseded durable write dropped",
-				"scope", scope.Key, "version", version)
+				"scope", scope.Key, "version", version, "applied", gate.applied)
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.durable.UpsertOperationalState(ctx, row); err != nil {
 			h.log.Warn("ordered attempt health: durable write failed", "scope", scope.Key, "error", err)
+			return
 		}
+		gate.applied = version
 	}()
 }
 
@@ -661,19 +681,21 @@ func (h *orderedHealth) persistDelete(scopeKey string, version uint64) {
 		return
 	}
 	go func() {
-		writeMu := healthWriteMutex(scopeKey)
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		if !h.versionCurrent(scopeKey, version) {
+		gate := healthWriteGateFor(scopeKey)
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		if !h.versionCurrent(scopeKey, version) || version <= gate.applied {
 			h.log.Debug("ordered attempt health: superseded durable delete dropped",
-				"scope", scopeKey, "version", version)
+				"scope", scopeKey, "version", version, "applied", gate.applied)
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.durable.DeleteOperationalState(ctx, scopeKey); err != nil {
 			h.log.Warn("ordered attempt health: durable delete failed", "scope", scopeKey, "error", err)
+			return
 		}
+		gate.applied = version
 	}()
 }
 
@@ -1071,6 +1093,19 @@ type attemptState struct {
 	// so its owner cancels when the stream ends instead.
 	cancel   context.CancelFunc
 	detached bool
+	// healthDeferred records that the attempt committed output whose TERMINAL is
+	// not known yet: the renderer that consumes the rest of the stream settles
+	// the health after it sees the terminal, because only the terminal proves
+	// what the consumer received.
+	healthDeferred bool
+}
+
+// markAttemptHealthDeferred marks the current attempt as owing its health
+// settlement to whoever renders its terminal. Safe to call with no attempt.
+func markAttemptHealthDeferred(ctx context.Context) {
+	if state := attemptFromContext(ctx); state != nil {
+		state.healthDeferred = true
+	}
 }
 
 // detachAttemptCancellation marks a committed streaming attempt as still owning
@@ -1336,6 +1371,48 @@ type orderedOutcome struct {
 	// error, never a success.
 	Failed  bool
 	Failure *attemptFailure
+	// Settlement is set when the attempt committed before its terminal was
+	// known. The renderer that owns the terminal MUST settle it exactly once:
+	// Success clears the scopes, Fail cools the implicated ones. Until then the
+	// scopes stay exactly as admission found them.
+	Settlement *healthSettlement
+}
+
+// healthSettlement settles the health of one committed attempt AFTER its
+// terminal is known. Exactly one outcome counts; later calls are ignored.
+type healthSettlement struct {
+	once   sync.Once
+	rt     *orderedRuntime
+	scopes []healthScope
+	owner  string
+	member attemptMember
+}
+
+// Success clears the scopes of the attempt that committed a validated success
+// terminal.
+func (h *healthSettlement) Success() {
+	if h == nil {
+		return
+	}
+	h.once.Do(func() {
+		for _, scope := range h.scopes {
+			h.rt.health.reportSuccess(scope, h.owner)
+		}
+	})
+}
+
+// Fail cools the scopes implicated by a committed attempt whose terminal was a
+// failure. A downstream disconnect never penalizes health.
+func (h *healthSettlement) Fail(failure *attemptFailure) {
+	if h == nil {
+		return
+	}
+	h.once.Do(func() {
+		if failure == nil || failure.ClientGone {
+			return
+		}
+		reportCommittedFailureHealth(h.rt, h.scopes, h.member, failure)
+	})
 }
 
 // reportCommittedFailureHealth records the health of a committed attempt that
@@ -1425,6 +1502,12 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		skippedOther int
 		attempts     int
 		lastFailure  *attemptFailure
+		// mixedExhaustion records that at least one thing other than quota
+		// happened: a member skipped for a non-quota scope, or an attempt that
+		// failed for a non-quota reason. The aggregate error is a 429 only when
+		// quota is the ONLY reason nothing served — a mixed exhaustion is a 503
+		// even when the LAST attempt was a quota rejection.
+		mixedExhaustion bool
 	)
 
 	if len(plan.Members) == 0 {
@@ -1468,6 +1551,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug))
 				} else {
 					skippedOther++
+					mixedExhaustion = true
 					otherWaits = append(otherWaits, decision.RetryAfter)
 					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (%s cooling)",
 						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, scope.Kind))
@@ -1533,6 +1617,18 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 					"client_gone", failure.ClientGone, "reason", failure.Message)
 				return &orderedOutcome{Member: member, Committed: true, Failed: true, Failure: failure}, nil
 			}
+			if state.healthDeferred {
+				// The attempt committed output but has not reached its terminal:
+				// the renderer settles health once it knows what the consumer
+				// actually received. Reporting success here would clear a cooldown
+				// for a turn that may still die untermintated.
+				state.flushCompletion(s)
+				slog.Default().Info("ordered attempt committed; health settles after the terminal",
+					"model", plan.Model, "provider", candidate.ProviderKey,
+					"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal)
+				return &orderedOutcome{Member: member, Committed: true,
+					Settlement: &healthSettlement{rt: rt, scopes: scopes, owner: owner, member: member}}, nil
+			}
 			for _, scope := range scopes {
 				rt.health.reportSuccess(scope, owner)
 			}
@@ -1566,6 +1662,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				Message: "attempt failed without a classified cause"}
 		}
 		lastFailure = failure
+		if failure.Kind != failureQuota {
+			mixedExhaustion = true
+		}
 
 		if failure.Kind == failureCanceled || ctx.Err() != nil {
 			return nil, deadlineOrCanceledError(ctx, plan.Model)
@@ -1687,20 +1786,26 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		return nil, deadlineOrCanceledError(ctx, plan.Model)
 	}
 	detail := strings.Join(diagnostics, "; ")
-	if skippedQuota > 0 && skippedOther == 0 && lastFailure == nil {
-		return nil, &orderedError{
-			Kind:       orderedErrQuotaBlocked,
-			Message:    fmt.Sprintf("model %q: all eligible members are rate limited", plan.Model),
-			RetryAfter: earliestUsable(quotaWaits),
-			Diagnostic: detail,
+	// Every eligible member was blocked by quota and nothing else: that alone is
+	// a 429 with the earliest usable Retry-After. A mixed exhaustion — any
+	// quarantine, transport failure or other attempt — is a 503, even when the
+	// last attempt happened to be a quota rejection.
+	if !mixedExhaustion {
+		if skippedQuota > 0 && lastFailure == nil {
+			return nil, &orderedError{
+				Kind:       orderedErrQuotaBlocked,
+				Message:    fmt.Sprintf("model %q: all eligible members are rate limited", plan.Model),
+				RetryAfter: earliestUsable(quotaWaits),
+				Diagnostic: detail,
+			}
 		}
-	}
-	if lastFailure != nil && lastFailure.Kind == failureQuota {
-		return nil, &orderedError{
-			Kind:       orderedErrQuotaBlocked,
-			Message:    fmt.Sprintf("model %q: upstream quota exhausted", plan.Model),
-			RetryAfter: earliestUsable(quotaWaits),
-			Diagnostic: detail,
+		if lastFailure != nil && lastFailure.Kind == failureQuota {
+			return nil, &orderedError{
+				Kind:       orderedErrQuotaBlocked,
+				Message:    fmt.Sprintf("model %q: upstream quota exhausted", plan.Model),
+				RetryAfter: earliestUsable(quotaWaits),
+				Diagnostic: detail,
+			}
 		}
 	}
 	waits := append(append([]time.Duration{}, quotaWaits...), otherWaits...)

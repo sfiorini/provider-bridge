@@ -3,6 +3,8 @@
 package acpqualification_test
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -523,4 +525,168 @@ func containsSubstring(entries []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestWireGateFixtureValidation proves the gate validates a recorded case before
+// trusting its evidence: the recorded request must really be the fixture the case
+// claims (model, streaming mode, a Messages max_tokens and the rejection marker),
+// because evidence recorded for a different fixture proves nothing.
+func TestWireGateFixtureValidation(t *testing.T) {
+	valid := acpWireCase{
+		Name:      "responses/wrapper",
+		Endpoint:  "/v1/responses",
+		Model:     "qualified",
+		RequestID: "qual-0123456789abcdef",
+		Streaming: true,
+		Status:    http.StatusOK,
+		Request:   json.RawMessage(`{"model":"qualified","store":false,"input":"Reply OK","stream":true}`),
+	}
+	if reason := validateWireFixture(valid); reason != "" {
+		t.Fatalf("a valid fixture was rejected: %s", reason)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*acpWireCase)
+		want   string
+	}{
+		{"without a correlation id", func(c *acpWireCase) { c.RequestID = "" }, "request_id"},
+		{"without an endpoint", func(c *acpWireCase) { c.Endpoint = "" }, "endpoint"},
+		{"for another model", func(c *acpWireCase) {
+			c.Request = json.RawMessage(`{"model":"other","input":"Reply OK","stream":true}`)
+		}, "model"},
+		{"claiming streaming without a stream flag", func(c *acpWireCase) {
+			c.Request = json.RawMessage(`{"model":"qualified","input":"Reply OK"}`)
+		}, "stream"},
+		{"claiming a collected case with a stream flag", func(c *acpWireCase) {
+			c.Streaming = false
+		}, "stream"},
+		{"with an unparseable request", func(c *acpWireCase) { c.Request = json.RawMessage(`not json`) }, "JSON"},
+		{"marked no-turn with an accepted status", func(c *acpWireCase) { c.ExpectNoTurn = true }, "rejection"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := valid
+			tc.mutate(&mutated)
+			reason := validateWireFixture(mutated)
+			if !strings.Contains(reason, tc.want) {
+				t.Fatalf("reason %q does not name %q", reason, tc.want)
+			}
+		})
+	}
+
+	// A Messages fixture must carry the caller's positive max_tokens: the
+	// Messages contract has no valid request without it.
+	messages := acpWireCase{
+		Name: "messages/wrapper", Endpoint: "/v1/messages", Model: "qualified",
+		RequestID: "qual-0123456789abcdef", Status: http.StatusOK,
+		Request: json.RawMessage(`{"model":"qualified","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	if reason := validateWireFixture(messages); !strings.Contains(reason, "max_tokens") {
+		t.Fatalf("a Messages fixture without max_tokens was accepted: %q", reason)
+	}
+	messages.Request = json.RawMessage(`{"model":"qualified","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+	if reason := validateWireFixture(messages); reason != "" {
+		t.Fatalf("a valid Messages fixture was rejected: %s", reason)
+	}
+}
+
+// TestWireGateNoDispatchOnRejection proves a request that must not start a turn
+// proves BOTH halves: no correlated ACP turn and no upstream attempt. A
+// non-served attempt counts as upstream work, so a rejected request cannot look
+// clean merely because its generation failed.
+func TestWireGateNoDispatchOnRejection(t *testing.T) {
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	rejected := acpWireCase{
+		Name: "messages/wrapper", Endpoint: "/v1/messages", Model: "qualified",
+		RequestID: "qual-rejected", Status: http.StatusBadRequest, ExpectNoTurn: true,
+	}
+	h.requireNoDispatch(cfg, rejected, nil, nil)
+
+	turn := &turnEvidence{Dispatch: bridgeTurnLine{
+		Msg: "acp turn dispatch", RequestID: "qual-rejected", TurnID: "turn-1",
+		RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+		CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+	}}
+	h.expectFailure("rejection that started a turn", func(n *acpWireHarness) {
+		n.requireNoDispatch(cfg, rejected, []*turnEvidence{turn}, nil)
+	})
+	for _, attempt := range []upstreamCapture{
+		{RequestID: "qual-rejected", Provider: "opencode-go", Model: "glm-5", Status: 200, Served: true},
+		{RequestID: "qual-rejected", Provider: "opencode-go", Model: "glm-5", Status: 429},
+	} {
+		attempt := attempt
+		h.expectFailure("rejection that reached the upstream", func(n *acpWireHarness) {
+			n.requireNoDispatch(cfg, rejected, nil, []upstreamCapture{attempt})
+		})
+	}
+	// An attempt for ANOTHER request is not this request's egress.
+	h.requireNoDispatch(cfg, rejected, nil, []upstreamCapture{{
+		RequestID: "qual-other", Provider: "opencode-go", Model: "glm-5", Status: 200, Served: true,
+	}})
+}
+
+// TestWireGateUpstreamAttemptsAreCountedByServed proves the independent capture's
+// attempt lines are read honestly: a rejected attempt is not a generation, a
+// served one is, and an older producer's status-less line still counts as served.
+func TestWireGateUpstreamAttemptsAreCountedByServed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		capture upstreamCapture
+		want    bool
+	}{
+		{"served", upstreamCapture{Status: 200, Served: true}, true},
+		{"served without the flag", upstreamCapture{Status: 201}, true},
+		{"legacy line without a status", upstreamCapture{}, true},
+		{"rejected", upstreamCapture{Status: 429}, false},
+		{"forward failure", upstreamCapture{Status: 502, Error: "dial tcp: refused"}, false},
+	} {
+		tc := tc
+		if got := tc.capture.servedGeneration(); got != tc.want {
+			t.Fatalf("%s: servedGeneration() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	served := acpWireCase{Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified", RequestID: "qual-1"}
+	entry := &turnEvidence{Dispatch: bridgeTurnLine{
+		Msg: "acp turn dispatch", RequestID: "qual-1", TurnID: "turn-1",
+		RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+		CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+	}}
+	// One served generation plus one rejected attempt satisfies a one-generation
+	// requirement: the failed attempt is not a second generation.
+	h.requireUpstreamCapture(cfg, served, entry, []upstreamCapture{
+		{RequestID: "qual-1", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true},
+		{RequestID: "qual-1", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 500},
+	}, 1)
+	// Two rejected attempts do NOT satisfy it.
+	h.expectFailure("only a rejected attempt", func(n *acpWireHarness) {
+		n.requireUpstreamCapture(cfg, served, entry, []upstreamCapture{
+			{RequestID: "qual-1", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 500},
+		}, 1)
+	})
+	// A non-serving path is not evidence of a generation.
+	h.expectFailure("capture line on a non-generating path", func(n *acpWireHarness) {
+		loadUpstreamCaptures(n.t, writeTempCapture(n.t, `{"request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/zen/go/v1/models","status":200,"served":true}`))
+	})
+}
+
+// writeTempCapture writes one JSONL line to a temporary capture file.
+func writeTempCapture(t gateT, lines ...string) string {
+	t.Helper()
+	file, err := os.CreateTemp("", "capture-*.jsonl")
+	if err != nil {
+		t.Fatalf("create capture: %v", err)
+	}
+	defer file.Close()
+	for _, line := range lines {
+		if _, err := file.WriteString(line + "\n"); err != nil {
+			t.Fatalf("write capture: %v", err)
+		}
+	}
+	return file.Name()
 }

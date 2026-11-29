@@ -765,6 +765,9 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	var deltas strings.Builder
 	var terminal map[string]any
 	var terminalIndex int
+	// createdID is the response id the stream OPENED with. The terminal must name
+	// the same response: a terminal for another response is not this request's.
+	var createdID string
 	var partAdded, partDone *contentPartFrame
 	var textDone string
 	var itemDone *outputItemFrame
@@ -829,6 +832,13 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 			}
 		}
 		switch event {
+		case "response.created":
+			if raw, ok := payload["response"].(map[string]any); ok {
+				createdID, _ = raw["id"].(string)
+			}
+			if createdID == "" {
+				h.t.Fatalf("%s response.created carries no response id (%v)", record.Name, order)
+			}
 		case "response.output_item.added":
 			item := &outputItemFrame{}
 			if raw, ok := payload["item"].(map[string]any); ok {
@@ -993,6 +1003,10 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	if id, _ := response["id"].(string); !strings.HasPrefix(id, "resp_") {
 		h.t.Fatalf("%s terminal response id = %q, want the Responses id type resp_…", record.Name, id)
 	}
+	if id, _ := response["id"].(string); createdID != "" && id != createdID {
+		h.t.Fatalf("%s terminal names response %q, want the created %q: the terminal must be THIS request's response",
+			record.Name, id, createdID)
+	}
 	outputText, _ := response["output_text"].(string)
 	if outputText != deltas.String() {
 		h.t.Fatalf("%s terminal output_text = %q, want the deltas %q", record.Name, outputText, deltas.String())
@@ -1078,6 +1092,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 		finishChunks  int
 		usageChunks   int
 		doneAt        = -1
+		doneChunks    int
 		finishAt      = -1
 		usageAt       = -1
 		errorFrames   int
@@ -1086,6 +1101,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 	for index, frame := range frames {
 		if frame.Data == "[DONE]" {
 			doneAt = index
+			doneChunks++
 			continue
 		}
 		payload := decodeFrame(h.t, frame)
@@ -1181,6 +1197,9 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 	if usageChunks == 1 && usageAt < finishAt {
 		h.t.Fatalf("%s usage chunk precedes the finish chunk", record.Name)
 	}
+	if doneChunks != 1 {
+		h.t.Fatalf("%s emitted %d [DONE] sentinels, want exactly 1 (one terminal per stream)", record.Name, doneChunks)
+	}
 	if doneAt != len(frames)-1 {
 		h.t.Fatalf("%s [DONE] is not the last frame (index %d of %d)", record.Name, doneAt, len(frames)-1)
 	}
@@ -1264,18 +1283,16 @@ func (h *acpWireHarness) requireMessagesNative(record acpWireCase, model string)
 	default:
 		h.t.Fatalf("%s stop_reason = %q, want a mapped Messages stop reason", record.Name, response.StopReason)
 	}
-	if response.Usage == nil {
-		h.t.Fatalf("%s carries no usage field at all: absence must be explicit null (body=%s)", record.Name, record.Body)
+	// The official SDK Message schema requires a usage OBJECT with both required
+	// integers: null, a missing field, or a non-numeric count is a parse failure.
+	if len(response.Usage) == 0 {
+		h.t.Fatalf("%s carries no usage field at all: the strict SDK schema requires one (body=%s)", record.Name, record.Body)
 	}
-	if usage := strings.TrimSpace(string(response.Usage)); usage != "null" {
-		var counts struct {
-			InputTokens  *float64 `json:"input_tokens"`
-			OutputTokens *float64 `json:"output_tokens"`
-		}
-		if err := json.Unmarshal(response.Usage, &counts); err != nil {
-			h.t.Fatalf("%s usage is neither null nor an object: %v (body=%s)", record.Name, err, record.Body)
-		}
+	var usageObject map[string]any
+	if err := json.Unmarshal(response.Usage, &usageObject); err != nil {
+		h.t.Fatalf("%s usage is not an object: %v (body=%s)", record.Name, err, record.Body)
 	}
+	h.requireWireUsageObject(record.Name, usageObject, "usage", "input_tokens", "output_tokens")
 }
 
 // requireMessagesStreamNative asserts the streaming Messages lifecycle.
@@ -1289,6 +1306,9 @@ func (h *acpWireHarness) requireMessagesStreamNative(record acpWireCase, model s
 	started := false
 	stopped := false
 	last := ""
+	startIDs := make([]string, 0, 1)
+	stopFrames := 0
+	deltaFrames := 0
 	for _, frame := range frames {
 		payload := decodeFrame(h.t, frame)
 		event := frame.Event
@@ -1320,23 +1340,73 @@ func (h *acpWireHarness) requireMessagesStreamNative(record acpWireCase, model s
 			if message["role"] != "assistant" {
 				h.t.Fatalf("%s message_start role = %v, want assistant", record.Name, message["role"])
 			}
+			// The official SDK Message schema requires a usage OBJECT with the
+			// integers; a strict client fails to parse the stream otherwise.
+			h.requireWireUsageObject(record.Name, message["usage"], "message_start.message.usage", "input_tokens", "output_tokens")
+			if id, _ := message["id"].(string); id != "" {
+				startIDs = append(startIDs, id)
+			}
 		case "message_delta":
+			deltaFrames++
+			h.requireWireUsageObject(record.Name, payload["usage"], "message_delta.usage", "output_tokens")
 			delta, _ := payload["delta"].(map[string]any)
+			if delta == nil {
+				h.t.Fatalf("%s message_delta carries no delta (%v)", record.Name, order)
+			}
+			for _, field := range []string{"stop_reason", "stop_sequence"} {
+				if _, ok := delta[field]; !ok {
+					h.t.Fatalf("%s message_delta.delta has no %q (the strict SDK schema requires it; %v)",
+						record.Name, field, order)
+				}
+			}
 			if reason, _ := delta["stop_reason"].(string); reason != "" {
 				stopped = true
 			}
 		case "message_stop":
+			stopFrames++
 			last = event
 		}
 	}
 	if !started {
 		h.t.Fatalf("%s streamed no message_start (%v)", record.Name, order)
 	}
+	if len(startIDs) != 1 {
+		h.t.Fatalf("%s streamed %d identifiable message_start frame(s), want exactly 1 (%v)",
+			record.Name, len(startIDs), order)
+	}
 	if !stopped {
 		h.t.Fatalf("%s streamed no message_delta stop_reason (%v)", record.Name, order)
 	}
+	if deltaFrames != 1 {
+		h.t.Fatalf("%s streamed %d message_delta frames, want exactly 1: one terminal stop (%v)",
+			record.Name, deltaFrames, order)
+	}
+	if stopFrames != 1 {
+		h.t.Fatalf("%s streamed %d message_stop frames, want exactly 1 (%v)", record.Name, stopFrames, order)
+	}
 	if last != "message_stop" {
 		h.t.Fatalf("%s did not end with message_stop (%v)", record.Name, order)
+	}
+}
+
+// requireWireUsageObject asserts a Messages usage value is a schema-valid OBJECT
+// carrying the required integer fields. A null usage or a missing field is a
+// strict-SDK parse failure, not a cosmetic difference.
+func (h *acpWireHarness) requireWireUsageObject(recordName string, raw any, where string, required ...string) {
+	h.t.Helper()
+	usage, ok := raw.(map[string]any)
+	if !ok {
+		h.t.Fatalf("%s %s = %v, want a usage object (the strict SDK schema rejects null or absent usage)",
+			recordName, where, raw)
+	}
+	for _, field := range required {
+		count, ok := usage[field].(float64)
+		if !ok {
+			h.t.Fatalf("%s %s has no numeric %q (usage=%v)", recordName, where, field, usage)
+		}
+		if count < 0 || count != float64(int64(count)) {
+			h.t.Fatalf("%s %s.%s = %v, want a non-negative integer", recordName, where, field, count)
+		}
 	}
 }
 
@@ -1688,15 +1758,33 @@ func joinTurnEvidence(t gateT, lines []bridgeTurnLine) map[string]*turnEvidence 
 	return turns
 }
 
-// upstreamCapture is one line of the INDEPENDENT upstream-side capture: the
-// provider and model the agent's egress actually reached for one request. It is
-// written by the upstream side (an egress proxy or the runner), never by the
-// bridge, so it can confirm or refute the bridge's own log.
+// upstreamCapture is one line of the INDEPENDENT upstream-side capture: one
+// generation ATTEMPT the agent's egress made for one request. It is written by the
+// upstream side (an egress proxy or the runner), never by the bridge, so it can
+// confirm or refute the bridge's own log.
+//
+// Every attempt is recorded, including one the upstream rejected: `served`
+// distinguishes a generation that produced an answer from an egress attempt that
+// failed. A line without a status comes from an older producer that recorded only
+// served generations and is treated as served.
 type upstreamCapture struct {
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id"`
 	Provider  string `json:"provider"`
 	Model     string `json:"model"`
+	Path      string `json:"path"`
+	Status    int    `json:"status"`
+	Served    bool   `json:"served"`
+	Error     string `json:"error"`
+}
+
+// served reports whether this attempt produced an answer. A producer that predates
+// the status field recorded only served generations.
+func (c upstreamCapture) servedGeneration() bool {
+	if c.Status == 0 {
+		return true
+	}
+	return c.Served || (c.Status >= 200 && c.Status < 300)
 }
 
 // loadUpstreamCaptures reads the independent capture file.
@@ -1720,7 +1808,10 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 			t.Fatalf("decode upstream capture line %q: %v", line, err)
 		}
 		if entry.RequestID == "" || entry.Provider == "" || entry.Model == "" {
-			t.Fatalf("upstream capture line %q has no request_id/provider/model: it cannot evidence a served request", line)
+			t.Fatalf("upstream capture line %q has no request_id/provider/model: it cannot evidence a request", line)
+		}
+		if entry.Path != "" && !generationPath(entry.Path) {
+			t.Fatalf("upstream capture line %q names the non-generating path %q: it cannot evidence a generation", line, entry.Path)
 		}
 		out = append(out, entry)
 	}
@@ -1730,39 +1821,108 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 	return out
 }
 
+// validateWireFixture checks that one recorded case really is the fixture it
+// claims before its evidence is trusted. A case records evidence for a request
+// the gate SENT, so a request whose model, streaming mode or required field does
+// not match the case silently changes what the gate proved. It returns "" when
+// the fixture is valid and the reason otherwise.
+func validateWireFixture(record acpWireCase) string {
+	if strings.TrimSpace(record.Endpoint) == "" {
+		return "the recorded case names no endpoint"
+	}
+	if strings.TrimSpace(record.RequestID) == "" {
+		return "the recorded case has no request_id: it cannot be correlated"
+	}
+	var body struct {
+		Model     string   `json:"model"`
+		Stream    *bool    `json:"stream"`
+		MaxTokens *float64 `json:"max_tokens"`
+	}
+	if err := json.Unmarshal(record.Request, &body); err != nil {
+		return "the recorded request is not JSON: " + err.Error()
+	}
+	if body.Model != record.Model {
+		return fmt.Sprintf("the recorded request names model %q, but the case claims %q", body.Model, record.Model)
+	}
+	streaming := body.Stream != nil && *body.Stream
+	if streaming != record.Streaming {
+		return fmt.Sprintf("the recorded request has stream=%v, but the case claims streaming=%v", streaming, record.Streaming)
+	}
+	if body.MaxTokens != nil && *body.MaxTokens <= 0 {
+		return "the recorded request declares a non-positive max_tokens"
+	}
+	if record.Endpoint == "/v1/messages" && body.MaxTokens == nil {
+		return "a Messages fixture carries no max_tokens: the Messages contract has no valid request without it"
+	}
+	if record.ExpectNoTurn && record.Status < 400 {
+		return fmt.Sprintf("the case is marked as a rejection but its status is %d: a rejection fixture must record the native 4xx", record.Status)
+	}
+	return ""
+}
+
+// generationPaths are the upstream request paths that generate tokens. A capture
+// line on another path (model listing, health) cannot evidence a generation.
+var generationPaths = []string{"/messages", "/chat/completions", "/responses", "/completions"}
+
+// generationPath reports whether an upstream path generates tokens.
+func generationPath(path string) bool {
+	for _, suffix := range generationPaths {
+		if strings.HasSuffix(path, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // requireUpstreamCapture asserts the INDEPENDENT upstream evidence for one
-// request. A served request must have AT LEAST minGenerations capture lines (a
-// turn that calls a tool makes a second model request), every one of them naming
-// the qualified provider and model; a request that produced no turn (rejected,
-// count_tokens, HTTP-served) must have none.
+// request. Every attempt is recorded, so the gate distinguishes three outcomes:
+//
+//   - a request that produced no turn (rejected, count_tokens, HTTP-served) must
+//     have NO attempt at all;
+//   - a served request needs AT LEAST minGenerations SERVED generations, each
+//     naming the qualified provider and model;
+//   - a failed attempt is never counted as a generation. It is reported when the
+//     requirement is unmet, because "the upstream rejected the generation" is
+//     different evidence from "the agent never tried".
+//
+// minGenerations > 1 corroborates a model ROUND TRIP (the model asked for a tool
+// and a second request carried the result). It does NOT prove an MCP tool ran:
+// only the fixture's per-call nonce in the decoded assistant content does.
 func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase, entry *turnEvidence, captures []upstreamCapture, minGenerations int) {
 	h.t.Helper()
 	if minGenerations < 1 {
 		minGenerations = 1
 	}
-	var mine []upstreamCapture
+	var mine, served, rejected []upstreamCapture
 	for _, capture := range captures {
-		if capture.RequestID == record.RequestID {
-			mine = append(mine, capture)
+		if capture.RequestID != record.RequestID {
+			continue
+		}
+		mine = append(mine, capture)
+		if capture.servedGeneration() {
+			served = append(served, capture)
+		} else {
+			rejected = append(rejected, capture)
 		}
 	}
 	if entry == nil {
 		if len(mine) != 0 {
-			h.t.Fatalf("%s (model=%q) reached the upstream %d time(s), but the bridge reported no ACP turn: "+
-				"upstream work happened without a correlated dispatch", record.Name, record.Model, len(mine))
+			h.t.Fatalf("%s (model=%q) reached the upstream %d time(s) (%s), but the bridge reported no ACP turn: "+
+				"upstream work happened without a correlated dispatch",
+				record.Name, record.Model, len(mine), upstreamAttemptDetail(mine))
 		}
 		return
 	}
-	if len(mine) < minGenerations {
-		h.t.Fatalf("%s (model=%q) has %d independent upstream capture(s), want at least %d: the provider/model that "+
-			"generated the answer must be evidenced from the upstream side",
-			record.Name, record.Model, len(mine), minGenerations)
+	if len(served) < minGenerations {
+		h.t.Fatalf("%s (model=%q) has %d served independent upstream generation(s), want at least %d "+
+			"(attempts: %s): the provider/model that generated the answer must be evidenced from the upstream side",
+			record.Name, record.Model, len(served), minGenerations, upstreamAttemptDetail(mine))
 	}
 	wantProvider, wantModel, ok := qualifiedUpstreamPair(cfg.ModelOption)
 	if !ok {
 		h.t.Fatalf("%s must name the qualified upstream as provider/model", envModelOption)
 	}
-	for _, capture := range mine {
+	for _, capture := range served {
 		if capture.Provider != wantProvider || capture.Model != wantModel {
 			h.t.Fatalf("%s was served by upstream %s/%s, want the qualified %s/%s (capture=%+v)",
 				record.Name, capture.Provider, capture.Model, wantProvider, wantModel, capture)
@@ -1772,6 +1932,49 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 				record.Name, capture.TurnID, entry.Dispatch.TurnID)
 		}
 	}
+	for _, capture := range rejected {
+		if capture.Provider != wantProvider && capture.Provider != "" {
+			h.t.Fatalf("%s attempted the unqualified upstream %s/%s and was rejected with HTTP %d",
+				record.Name, capture.Provider, capture.Model, capture.Status)
+		}
+	}
+}
+
+// requireNoDispatch asserts the two halves of "this request never started agent
+// work": no correlated ACP turn, and no upstream attempt of any kind (served or
+// rejected). Both are checked because either one alone can look clean while the
+// other proves the opposite.
+func (h *acpWireHarness) requireNoDispatch(cfg wiresEnv, record acpWireCase, turns []*turnEvidence, captures []upstreamCapture) {
+	h.t.Helper()
+	if len(turns) != 0 {
+		h.t.Fatalf("%s was expected to start NO agent turn, but %d turn(s) carried its request id: %v",
+			record.Name, len(turns), turnAttributionHint(record, turns))
+	}
+	h.requireUpstreamCapture(cfg, record, nil, captures, 0)
+}
+
+// upstreamAttemptDetail renders every attempt of one request for a failure
+// message, so a rejected or unreachable attempt is visible instead of looking
+// like the agent never tried.
+func upstreamAttemptDetail(attempts []upstreamCapture) string {
+	if len(attempts) == 0 {
+		return "no independent upstream attempt recorded"
+	}
+	parts := make([]string, 0, len(attempts))
+	for _, attempt := range attempts {
+		state := "served"
+		if !attempt.servedGeneration() {
+			state = "NOT served"
+			if attempt.Status != 0 {
+				state += fmt.Sprintf(" (HTTP %d)", attempt.Status)
+			}
+			if attempt.Error != "" {
+				state += ": " + attempt.Error
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s/%s %s %s", attempt.Provider, attempt.Model, attempt.Path, state))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // requireDispatches asserts the exact turn per request: one correlated
@@ -1783,6 +1986,11 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 	h.t.Helper()
 	turns := joinTurnEvidence(h.t, loadTurnLines(h.t, cfg.BridgeLog))
 	captures := loadUpstreamCaptures(h.t, cfg.UpstreamCapture)
+	for _, record := range records {
+		if reason := validateWireFixture(record); reason != "" {
+			h.t.Fatalf("%s: %s (recorded request=%s)", record.Name, reason, record.Request)
+		}
+	}
 
 	byRequest := map[string][]*turnEvidence{}
 	for _, entry := range turns {
@@ -1800,9 +2008,9 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 				turnAttributionHint(record, got))
 		}
 		if expected == 0 {
-			// A rejected, counted or HTTP-served request must leave NO trace on
-			// the upstream either: the independent capture proves it.
-			h.requireUpstreamCapture(cfg, record, nil, captures, 0)
+			// A rejected, counted or HTTP-served request must leave NO trace: no
+			// correlated turn and no upstream attempt, served or not.
+			h.requireNoDispatch(cfg, record, nil, captures)
 			continue
 		}
 		if expected > 1 {
@@ -1817,9 +2025,11 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 			h.t.Fatalf("%s turn ran with stream=%v, want %v", record.Name, entry.Dispatch.Stream, stream)
 		}
 		h.requireTurnCoordinates(cfg, entry)
-		// A real MCP tool round trip needs a SECOND generation: the model asks for
-		// the tool, the tool answers, and a further model request turns the result
-		// into the answer. One generation would prove a plain turn, not a tool.
+		// The nonce turn is expected to generate TWICE: the model asks for the
+		// tool and a second request carries the result back. That corroborates a
+		// model round trip; it does NOT prove MCP by itself — the nonce recovered
+		// from the DECODED assistant content (requireMCPNonce) plus the fixture's
+		// own invocation log are what prove the tool actually ran.
 		minimum := 1
 		if record.Name == "chat/mcp-nonce" {
 			minimum = 2
@@ -2177,6 +2387,18 @@ func TestWireGateAssertions(t *testing.T) {
 		n.requireResponsesStream(acpWireCase{Name: "responses/late-frame", Body: lateFrame}, "qualified")
 	})
 
+	// The terminal identity is load-bearing: a completed event naming a DIFFERENT
+	// response is not this request's terminal.
+	foreignTerminal := strings.Replace(responsesBody,
+		`"type":"response.completed","response":{"id":"resp_1"`,
+		`"type":"response.completed","response":{"id":"resp_2"`, 1)
+	if foreignTerminal == responsesBody {
+		t.Fatal("self-test fixture no longer contains the terminal response id to mutate")
+	}
+	h.expectFailure("terminal for another response", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/foreign-terminal", Body: foreignTerminal}, "qualified")
+	})
+
 	// The item identity is load-bearing too: a done event for a DIFFERENT item is
 	// not the item the stream opened.
 	wrongItem := strings.Replace(responsesBody,
@@ -2220,9 +2442,16 @@ func TestWireGateAssertions(t *testing.T) {
 	h.expectFailure("chat chunk with a Responses id type", func(n *acpWireHarness) {
 		n.requireChatStream(acpWireCase{Name: "chat/bad-id", Body: badID}, "qualified")
 	})
+	// Two end-of-stream sentinels are two terminals.
+	doubledDone := chatStream + "data: [DONE]\n\n"
+	h.expectFailure("chat stream with two [DONE] sentinels", func(n *acpWireHarness) {
+		n.requireChatStream(acpWireCase{Name: "chat/two-done", Body: doubledDone}, "qualified")
+	})
 
 	// The native Messages wire of a SERVED request, collected and streaming.
-	messagesCollected := `{"id":"msg_1","type":"message","role":"assistant","model":"mixed","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","stop_sequence":"","usage":null}`
+	// The collected wire must carry the schema-valid usage object (required
+	// integers), never null.
+	messagesCollected := `{"id":"msg_1","type":"message","role":"assistant","model":"mixed","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","stop_sequence":"","usage":{"input_tokens":0,"output_tokens":0}}`
 	h.requireMessagesNative(acpWireCase{Name: "messages/mixed", Body: messagesCollected, Status: http.StatusOK}, "mixed")
 	h.expectFailure("messages without a stop reason", func(n *acpWireHarness) {
 		n.requireMessagesNative(acpWireCase{Name: "messages/no-stop", Status: http.StatusOK,
@@ -2230,14 +2459,22 @@ func TestWireGateAssertions(t *testing.T) {
 	})
 	h.expectFailure("messages without a usage field", func(n *acpWireHarness) {
 		n.requireMessagesNative(acpWireCase{Name: "messages/no-usage", Status: http.StatusOK,
-			Body: strings.Replace(messagesCollected, `"usage":null`, ``, 1)}, "mixed")
+			Body: strings.Replace(messagesCollected, `"usage":{"input_tokens":0,"output_tokens":0}`, ``, 1)}, "mixed")
+	})
+	h.expectFailure("messages with a null usage", func(n *acpWireHarness) {
+		n.requireMessagesNative(acpWireCase{Name: "messages/null-usage", Status: http.StatusOK,
+			Body: strings.Replace(messagesCollected, `"usage":{"input_tokens":0,"output_tokens":0}`, `"usage":null`, 1)}, "mixed")
+	})
+	h.expectFailure("messages without usage.output_tokens", func(n *acpWireHarness) {
+		n.requireMessagesNative(acpWireCase{Name: "messages/no-output-tokens", Status: http.StatusOK,
+			Body: strings.Replace(messagesCollected, `"usage":{"input_tokens":0,"output_tokens":0}`, `"usage":{"input_tokens":0}`, 1)}, "mixed")
 	})
 	messagesStream := strings.Join([]string{
-		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mixed\",\"content\":[],\"stop_reason\":\"\",\"stop_sequence\":\"\",\"usage\":null}}\n\n",
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mixed\",\"content\":[],\"stop_reason\":\"\",\"stop_sequence\":\"\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
 		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
 		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":\"\"},\"usage\":{\"output_tokens\":2}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":\"\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":2}}\n\n",
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 	}, "")
 	h.requireMessagesNative(acpWireCase{Name: "messages/mixed-stream",
@@ -2245,6 +2482,31 @@ func TestWireGateAssertions(t *testing.T) {
 	h.expectFailure("messages stream without message_stop", func(n *acpWireHarness) {
 		trimmed := messagesStream[:strings.LastIndex(messagesStream, "event: message_stop")]
 		n.requireMessagesNative(acpWireCase{Name: "messages/no-stop", Body: trimmed,
+			Streaming: true, Status: http.StatusOK}, "mixed")
+	})
+	h.expectFailure("messages stream with two message_stop frames", func(n *acpWireHarness) {
+		doubled := messagesStream + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+		n.requireMessagesNative(acpWireCase{Name: "messages/two-stops", Body: doubled,
+			Streaming: true, Status: http.StatusOK}, "mixed")
+	})
+	h.expectFailure("messages message_start with a null usage", func(n *acpWireHarness) {
+		nulled := strings.Replace(messagesStream,
+			`"usage":{"input_tokens":0,"output_tokens":0}}}`,
+			`"usage":null}}}`, 1)
+		if nulled == messagesStream {
+			n.t.Fatalf("self-test fixture no longer contains the message_start usage to null")
+		}
+		n.requireMessagesNative(acpWireCase{Name: "messages/null-start-usage", Body: nulled,
+			Streaming: true, Status: http.StatusOK}, "mixed")
+	})
+	h.expectFailure("messages message_delta without usage", func(n *acpWireHarness) {
+		stripped := strings.Replace(messagesStream,
+			`,"usage":{"input_tokens":0,"output_tokens":2}}}`,
+			`}}`, 1)
+		if stripped == messagesStream {
+			n.t.Fatalf("self-test fixture no longer contains the message_delta usage to strip")
+		}
+		n.requireMessagesNative(acpWireCase{Name: "messages/no-delta-usage", Body: stripped,
 			Streaming: true, Status: http.StatusOK}, "mixed")
 	})
 

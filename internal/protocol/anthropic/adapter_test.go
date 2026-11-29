@@ -3,6 +3,7 @@ package anthropic_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"testing"
 
 	"providerbridge/internal/format"
@@ -807,6 +808,102 @@ func TestFromCoreRequest_MergesConsecutiveToolResultMessages(t *testing.T) {
 	for i, block := range merged.Content {
 		if block.Type != "tool_result" {
 			t.Errorf("merged.Content[%d].Type = %q, want tool_result", i, block.Type)
+		}
+	}
+}
+
+// fakeAnthropicStream replays canned upstream SSE events through the provider
+// adapter's ToCoreStream converter.
+type fakeAnthropicStream struct {
+	events []anthropic.StreamEvent
+	index  int
+}
+
+func (f *fakeAnthropicStream) Next() (anthropic.StreamEvent, error) {
+	if f.index >= len(f.events) {
+		return anthropic.StreamEvent{}, io.EOF
+	}
+	event := f.events[f.index]
+	f.index++
+	return event, nil
+}
+
+func (f *fakeAnthropicStream) Close() error { return nil }
+
+// TestToCoreStreamCarriesUpstreamMessageStartUsage proves the upstream's
+// message_start input count is not dropped: the Core stream opens with the
+// measured start usage (same normalization the message_delta path uses), so the
+// inbound Messages adapter can put it back on the consumer's message_start
+// instead of reporting no counts until the end of the turn.
+func TestToCoreStreamCarriesUpstreamMessageStartUsage(t *testing.T) {
+	adapter := newTestAdapter()
+	source := &fakeAnthropicStream{events: []anthropic.StreamEvent{
+		{Type: "message_start", Message: &anthropic.MessageResponse{
+			ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-x",
+			// A decoded upstream usage is a REPORTED measurement.
+			Usage: anthropic.Usage{InputTokens: 40, CacheReadInputTokens: 2, Reported: true},
+		}},
+		{Type: "content_block_start", Index: 0, ContentBlock: &anthropic.ContentBlock{Type: "text"}},
+		{Type: "content_block_stop", Index: 0},
+		{Type: "message_delta", Delta: anthropic.StreamDelta{StopReason: "end_turn"},
+			Usage: &anthropic.Usage{OutputTokens: 3, Reported: true}},
+		{Type: "message_stop"},
+	}}
+	result, err := adapter.ToCoreStream(context.Background(), source)
+	if err != nil {
+		t.Fatalf("ToCoreStream: %v", err)
+	}
+
+	var created *format.CoreStreamEvent
+	var completed *format.CoreStreamEvent
+	for event := range result.Events {
+		copied := event
+		switch event.Type {
+		case format.CoreEventCreated:
+			created = &copied
+		case format.CoreEventCompleted:
+			completed = &copied
+		}
+	}
+	if created == nil {
+		t.Fatal("the Core stream never opened with core.created")
+	}
+	if created.Usage == nil {
+		t.Fatalf("core.created carried no usage: the upstream message_start counts were dropped (%+v)", created)
+	}
+	if created.Usage.InputTokens != 42 {
+		t.Fatalf("core.created input tokens = %d, want the upstream total 42 (40 fresh + 2 cached)", created.Usage.InputTokens)
+	}
+	if created.Usage.CachedInputTokens != 2 {
+		t.Fatalf("core.created cached input = %d, want 2", created.Usage.CachedInputTokens)
+	}
+	if !created.Usage.Reported || created.Usage.Source != format.UsageProvenanceUpstream {
+		t.Fatalf("core.created usage provenance = %+v, want a reported upstream measurement", created.Usage)
+	}
+	if completed == nil || completed.Usage == nil {
+		t.Fatalf("core.completed lost the measured usage: %+v", completed)
+	}
+	if completed.Usage.OutputTokens != 3 {
+		t.Fatalf("core.completed output tokens = %d, want 3", completed.Usage.OutputTokens)
+	}
+}
+
+// TestToCoreStreamOmitsAnUnreportedStartUsage proves the other direction: a
+// message_start whose usage was never reported upstream does not become a
+// measured zero on core.created.
+func TestToCoreStreamOmitsAnUnreportedStartUsage(t *testing.T) {
+	adapter := newTestAdapter()
+	source := &fakeAnthropicStream{events: []anthropic.StreamEvent{
+		{Type: "message_start", Message: &anthropic.MessageResponse{ID: "msg_1", Model: "claude-x"}},
+		{Type: "message_stop"},
+	}}
+	result, err := adapter.ToCoreStream(context.Background(), source)
+	if err != nil {
+		t.Fatalf("ToCoreStream: %v", err)
+	}
+	for event := range result.Events {
+		if event.Type == format.CoreEventCreated && event.Usage != nil {
+			t.Fatalf("an unreported message_start usage became %+v on core.created", event.Usage)
 		}
 	}
 }

@@ -62,16 +62,20 @@ func anthropicUsageProbeBody(omit bool) string {
 	return `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"` + usage + `}`
 }
 
-// anthropicUsageProbeStream is the streaming counterpart: message_delta carries
-// usage only when it is reported.
+// anthropicUsageProbeStream is the streaming counterpart: message_start and
+// message_delta carry usage only when it is reported. An absent provider reports
+// nothing at all — a message_start usage object would BE a verified report, so
+// the omit case must drop it there too.
 func anthropicUsageProbeStream(omit bool) string {
 	deltaUsage := `,"usage":{"output_tokens":0}`
+	startUsage := `,"usage":{"input_tokens":0,"output_tokens":0}`
 	if omit {
 		deltaUsage = ""
+		startUsage = ""
 	}
 	frames := []string{
 		`event: message_start
-data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null` + startUsage + `}}
 
 `,
 		`event: content_block_start

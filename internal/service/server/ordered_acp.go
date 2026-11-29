@@ -1409,22 +1409,29 @@ func classifyACPDialFailure(err error) *attemptFailure {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return &attemptFailure{Kind: failureTransient, Status: http.StatusGatewayTimeout,
+			// A dial that TIMED OUT is not a property of one offer: the runner is
+			// unreachable or too slow, so every profile it hosts must skip
+			// together while it recovers.
+			return &attemptFailure{Kind: failureRunner, Status: http.StatusGatewayTimeout,
 				Message: "ACP runner dial timed out"}
 		}
 		return &attemptFailure{Kind: failureCanceled, Message: "ACP runner dial canceled"}
 	}
 	if errors.Is(err, errACPRunnerProof) {
-		return &attemptFailure{Kind: failureCredential, Message: err.Error()}
+		// The handshake proved this is NOT the runner the reference pins (wrong
+		// credential store or trust anchor). That disqualifies the runner for
+		// every profile, not the one credential generation that happened to be
+		// addressed.
+		return &attemptFailure{Kind: failureRunner, Message: err.Error()}
 	}
 	var rpcErr *acprunner.Error
 	if errors.As(err, &rpcErr) {
 		if rpcErr.Code == acprunner.CodeUnauthorized || rpcErr.Code == acprunner.CodeRevoked {
 			return &attemptFailure{Kind: failureCredential, Message: rpcErr.Message}
 		}
-		if rpcErr.Retryable {
-			return &attemptFailure{Kind: failureTransient, Message: rpcErr.Message}
-		}
+		// A typed runner error at dial time describes the runner's own state, so
+		// it cools the runner scope.
+		return &attemptFailure{Kind: failureRunner, Message: rpcErr.Message}
 	}
 	// A runner that is down, restarting or unreachable affects its profiles;
 	// the next eligible member may still serve.
@@ -1488,21 +1495,28 @@ func classifyACPTurnStartFailure(err error, ctx context.Context) *attemptFailure
 			// Profile, credential generation or offer is unusable here.
 			return &attemptFailure{Kind: failureModelMissing, Message: rpcErr.Message}
 		case acprunner.CodeUnavailable:
-			return &attemptFailure{Kind: failureTransient, Message: rpcErr.Message}
+			// "Unavailable" is the runner's own state (restarting, overloaded,
+			// no agent): it applies to every profile the runner hosts.
+			return &attemptFailure{Kind: failureRunner, Message: rpcErr.Message}
 		case acprunner.CodeLimitExceeded:
 			return &attemptFailure{Kind: failureTransient, Message: rpcErr.Message}
 		case acprunner.CodeCanceled:
 			return &attemptFailure{Kind: failureCanceled, Message: rpcErr.Message}
 		case acprunner.CodeConflict:
-			return &attemptFailure{Kind: failureTransient, Message: rpcErr.Message}
+			// A conflict is another turn on the same runner: runner-scoped.
+			return &attemptFailure{Kind: failureRunner, Message: rpcErr.Message}
 		}
-		if rpcErr.Retryable {
-			return &attemptFailure{Kind: failureTransient, Message: rpcErr.Message}
+		if rpcErr.Retryable || rpcErr.Transport {
+			// Retryable runner state, or a transport failure whose delivery the
+			// runner itself is responsible for: runner-wide.
+			return &attemptFailure{Kind: failureRunner, Message: rpcErr.Message}
 		}
 		return &attemptFailure{Kind: failureDeterministic, Status: http.StatusBadRequest, Message: rpcErr.Message}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return canceledFailure(ctx)
 	}
-	return &attemptFailure{Kind: failureTransient, Message: err.Error()}
+	// Any other turn/start error is a broken runner connection: attribute it to
+	// the runner so its profiles skip together.
+	return &attemptFailure{Kind: failureRunner, Message: err.Error()}
 }

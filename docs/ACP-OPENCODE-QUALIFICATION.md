@@ -338,16 +338,24 @@ ACP member served, the gate requires:
   evidence of model selection);
 - terminal coordinates — runner id, profile, instance, credential version, model
   option, runner generation — that repeat the dispatch exactly;
-- at least one line in `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` for the request, EVERY
-  one of them naming the qualified `provider/model` and, when present, the same
-  `turn_id`. A turn may generate more than once (a tool round trip is a second
-  model request); the MCP fixture therefore requires at least TWO generations
-  correlated to that request, which one generation can never prove.
+- at least one SERVED generation in `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` for the
+  request, EVERY served line naming the qualified `provider/model` and, when
+  present, the same `turn_id`. The capture records every attempt, including a
+  rejected one, so a failed attempt is never counted as a generation: the gate
+  requires `served: true` (a 2xx answer) for the qualified pair.
+
+A turn may generate more than once (the model asks for a tool and a second model
+request carries the result). The MCP fixture therefore also requires a SECOND
+served generation for its request. That is corroboration of a model round trip
+only — it does **not** prove an MCP tool ran. Only the fixture's per-call nonce,
+recovered from the decoded assistant content and matched against a fresh entry
+in the fixture's own invocation log, proves the invocation.
 
 For a request that must not reach an agent (native rejections, `count_tokens`,
 HTTP-served members of a mixed wrapper), it requires ZERO turns, ZERO upstream
-capture lines, and — where the live rejection is specified — the native error
-shape naming the unsupported field. The matrix therefore includes live rejection
+attempts (a rejected or unreachable attempt counts as egress), and — where the
+live rejection is specified — the native error shape naming the unsupported
+field. The matrix therefore includes live rejection
 fixtures: ACP Messages without a verified output cap, and an ACP Responses
 request that omits `store` (the API default `true`) and must be refused before
 any turn.
@@ -366,9 +374,16 @@ answer a different request than the caller sent.
 Served Messages requests (the mixed wrapper's HTTP member and the plain HTTP
 model) are validated natively, not by status alone: typed `message` object with
 the `msg_` id type, assistant role, `text` content blocks, a mapped `stop_reason`,
-and `usage` that is either a measured object or explicit `null`; streaming
-requires `message_start` (typed id, public model), `message_delta` with a stop
-reason and a final `message_stop`.
+and a schema-valid `usage` OBJECT carrying the integers the official SDK requires
+(`input_tokens` and `output_tokens`; `null`, a missing field or a non-numeric
+count fails). Streaming requires `message_start` (typed id, public model, a usage
+object), exactly one `message_delta` with `stop_reason`/`stop_sequence` and a
+usage object carrying `output_tokens`, and exactly one final `message_stop`.
+
+Each recorded case is also validated against the fixture it claims to be before
+its evidence is trusted: the recorded request must name the case's model, carry
+`"stream":true` exactly when the case is streaming, include a positive
+`max_tokens` for Messages, and a rejection case must have recorded the native 4xx.
 
 ### Required coordinates
 
@@ -381,7 +396,7 @@ reason and a final `message_stop`.
 | `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
 | `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to, in `provider/model` form (the gate splits it to check independent upstream evidence) |
 | `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
-| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress — use the shipped producer below, never the bridge log. One line per generated request: `{"request_id","turn_id","provider","model","path","at"}`. It is the independent record of which provider/model generated each answer |
+| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress — use the shipped producer below, never the bridge log. One line per generation ATTEMPT: `{"request_id","turn_id","provider","model","path","status","served","at"}`; `served` is true only for a 2xx answer, so a rejected or unreachable attempt is visible without being counted as a generation. It is the independent record of which provider/model generated each answer |
 | `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | the fixture's **evidence** endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}`. It requires the bearer token below and should be a private address the agent cannot reach |
 | `PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN` | the evidence bearer token (`PB_MCP_FIXTURE_EVIDENCE_TOKEN` on the fixture). The gate first proves an unauthenticated read is refused |
 | `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt that asks for the tool's output and contains **no** nonce |
@@ -481,16 +496,31 @@ Point the agent's provider base URL (the endpoint its vendor SDK calls) at
 `http://127.0.0.1:8940` so the agent's egress traverses the proxy, and give the
 gate the same file.
 
+**Routing.** The proxy forwards to
+`<upstream scheme>://<upstream host><joinPath(upstream path, request path)>` and
+sets the upstream `Host` header to the upstream's own host (never the proxy's
+listen address), so virtual-host routing and TLS-name checks at the vendor keep
+working. The vendor path prefix therefore belongs in EXACTLY ONE place:
+
+| `-upstream` | agent base URL | agent sends | upstream receives |
+|---|---|---|---|
+| `https://vendor/zen/go` | `http://127.0.0.1:8940` | `/v1/messages` | `/zen/go/v1/messages` |
+| `https://vendor` | `http://127.0.0.1:8940/zen/go` | `/zen/go/v1/messages` | `/zen/go/v1/messages` |
+
+Putting the prefix in both produces `/zen/go/zen/go/v1/messages` and fails.
+
 Correlation is end to end and needs no cooperation from the bridge: the gate
 embeds a unique `qual-<16 hex>` token in the prompt of every fixture request,
 the agent forwards that prompt upstream, and the proxy recovers the token from
 the request body (or from `-header <name>` when a deployment propagates request
-ids itself). A request without a token, without a parseable `model`, on a
-non-generating path, or whose upstream answer was not 2xx is forwarded and NOT
-recorded — an unattributable request must never look like evidence. Because a
+ids itself). A request without a token, without a parseable `model`, or on a
+non-generating path is forwarded and NOT recorded — an unattributable request
+must never look like evidence. Every attributable attempt IS recorded, including
+one the upstream rejected (HTTP 4xx/5xx) or that never reached it (the proxy's
+own 502): the line carries `status`, `served: false` and the reason. Because a
 tool round trip issues a second model request, one gate request can legitimately
 produce several lines with the same `request_id`; the proxy appends one line per
-generation.
+attempt.
 
 ### Runnable MCP fixture
 

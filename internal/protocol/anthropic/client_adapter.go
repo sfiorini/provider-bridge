@@ -373,14 +373,37 @@ func convertToolResultContent(content any) []format.CoreContentBlock {
 // FromCoreResponse — CoreResponse → anthropic.MessageResponse
 // ============================================================================
 
-// inboundUsage renders the wire usage of a Core report. Absent usage is
-// rendered as null instead of an all-zero measurement: the bridge never claims
-// a count no verified source reported.
+// inboundUsage renders the schema-valid wire usage of a Core report. Both
+// required integers are always emitted: the official SDK Message schema rejects
+// a missing or null usage, so an unmeasured report renders zeros and marks the
+// object Estimated instead of claiming a measurement. Accounting never reads
+// this wire object — it reads the Core provenance, which distinguishes an absent
+// report from a measured zero.
 func inboundUsage(usage format.CoreUsage) Usage {
-	if !usage.Present() {
-		return Usage{Absent: true}
+	rendered := coreWireUsage(&usage)
+	if usage.Present() {
+		rendered.Reported = usage.Reported
 	}
-	return Usage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens}
+	rendered.Estimated = !rendered.Reported
+	return rendered
+}
+
+// coreWireUsage renders the counts of a Core report in Anthropic shape: the Core
+// total input already folds cache reads in, so the wire splits it back into the
+// fresh input_tokens plus cache_read_input_tokens.
+func coreWireUsage(usage *format.CoreUsage) Usage {
+	if usage == nil {
+		return Usage{Estimated: true}
+	}
+	fresh := usage.InputTokens - usage.CachedInputTokens
+	if fresh < 0 {
+		fresh = 0
+	}
+	return Usage{
+		InputTokens:          fresh,
+		OutputTokens:         usage.OutputTokens,
+		CacheReadInputTokens: usage.CachedInputTokens,
+	}
 }
 
 // FromCoreResponse converts a Core response to the Anthropic Messages
@@ -499,25 +522,49 @@ func (r *AnthropicStreamResult) Buffer() []any {
 	return r.buf()
 }
 
+// deltaUsage renders the message_delta usage object. The field is required by the
+// SDK schema, so it is always rendered: a measured report keeps its counts, and
+// no report at all renders the required integers as an estimate.
+func deltaUsage(measured *format.CoreUsage) *Usage {
+	usage := coreWireUsage(measured)
+	if measured != nil && measured.Reported {
+		usage.Reported = true
+	}
+	usage.Estimated = !usage.Reported
+	return &usage
+}
+
 // FinalUsage extracts usage from the last message_delta / message_start in
-// the buffer. Must be called after the stream completes.
+// the buffer. Must be called after the stream completes. An estimated usage
+// (required wire counts the bridge rendered without a verified report) is NOT a
+// measurement: the returned Reported flag is false and the counts must never be
+// billed.
 func (r *AnthropicStreamResult) FinalUsage() Usage {
 	var usage Usage
+	measured := false
 	for _, raw := range r.Buffer() {
 		ev, ok := raw.(StreamEvent)
 		if !ok {
 			continue
 		}
-		if ev.Message != nil {
-			usage.InputTokens = ev.Message.Usage.InputTokens
+		if ev.Message != nil && ev.Message.Usage.Reported {
+			// The wire splits fresh input from cache reads; the Core total the
+			// caller expects is their sum.
+			usage.InputTokens = ev.Message.Usage.InputTokens + ev.Message.Usage.CacheReadInputTokens
+			usage.CacheReadInputTokens = ev.Message.Usage.CacheReadInputTokens
+			measured = true
 		}
-		if ev.Usage != nil {
+		if ev.Usage != nil && ev.Usage.Reported {
 			usage.OutputTokens = ev.Usage.OutputTokens
 			if ev.Usage.InputTokens > 0 {
-				usage.InputTokens = ev.Usage.InputTokens
+				usage.InputTokens = ev.Usage.InputTokens + ev.Usage.CacheReadInputTokens
+				usage.CacheReadInputTokens = ev.Usage.CacheReadInputTokens
 			}
+			measured = true
 		}
 	}
+	usage.Reported = measured
+	usage.Estimated = !measured
 	return usage
 }
 
@@ -582,11 +629,41 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 	started := false
 	deltaEmitted := false // message_delta with stop_reason emitted
 	var pendingStopReason string
-	inputTokens := 0
-	// usageSeen records that a verified Core source reported usage, so a
-	// message_delta either carries a measurement or omits usage entirely — it
-	// never fabricates an all-zero measurement.
-	usageSeen := false
+	// startUsage is the measured usage the upstream reported when the message
+	// OPENED (its own message_start input count). It is rendered on the
+	// consumer's message_start so the prompt count arrives when the upstream
+	// knew it instead of being withheld until the turn ended.
+	var startUsage *format.CoreUsage
+	// measured is the last verified usage report seen on the Core stream. The
+	// message_delta usage is always rendered (the schema requires it); when no
+	// report was seen the required integers are an ESTIMATE, never a
+	// measurement.
+	var measured *format.CoreUsage
+
+	// sendStart renders message_start exactly once, with the measured start
+	// counts when the upstream supplied them.
+	sendStart := func() {
+		if started {
+			return
+		}
+		started = true
+		usage := coreWireUsage(startUsage)
+		if startUsage != nil && startUsage.Reported {
+			usage.Reported = true
+		}
+		usage.Estimated = !usage.Reported
+		send(StreamEvent{
+			Type: "message_start",
+			Message: &MessageResponse{
+				ID:      msgID,
+				Type:    "message",
+				Role:    "assistant",
+				Model:   model,
+				Content: []ContentBlock{},
+				Usage:   usage,
+			},
+		})
+	}
 
 	for event := range events {
 		if a.hooks.OnStreamEvent(ctx, event) {
@@ -598,35 +675,13 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 			if event.Model != "" {
 				model = event.Model
 			}
-			if !started {
-				started = true
-				send(StreamEvent{
-					Type: "message_start",
-					Message: &MessageResponse{
-						ID:      msgID,
-						Type:    "message",
-						Role:    "assistant",
-						Model:   model,
-						Content: []ContentBlock{},
-						// Nothing is measured yet: the usage is absent, not zero.
-						Usage: Usage{Absent: true},
-					},
-				})
+			if event.Usage != nil && event.Usage.Present() {
+				startUsage = event.Usage
 			}
+			sendStart()
 
 		case format.CoreContentBlockStarted:
-			if !started {
-				started = true
-				send(StreamEvent{
-					Type: "message_start",
-					Message: &MessageResponse{
-						ID: msgID, Type: "message", Role: "assistant", Model: model,
-						Content: []ContentBlock{},
-						// Nothing is measured yet: the usage is absent, not zero.
-						Usage: Usage{Absent: true},
-					},
-				})
-			}
+			sendStart()
 			if event.ContentBlock == nil {
 				continue
 			}
@@ -720,27 +775,16 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 				pendingStopReason = event.StopReason
 			}
 			if event.Usage != nil && event.Usage.Present() {
-				usageSeen = true
-				if event.Usage.InputTokens > 0 {
-					inputTokens = event.Usage.InputTokens
-				}
+				measured = event.Usage
 			}
 			// Mirror upstream message_delta timing: emit stop reason and
 			// output usage as soon as they are known.
 			if pendingStopReason != "" && !deltaEmitted {
 				deltaEmitted = true
-				var usage *Usage
-				if usageSeen {
-					measured := Usage{InputTokens: inputTokens}
-					if event.Usage != nil {
-						measured.OutputTokens = event.Usage.OutputTokens
-					}
-					usage = &measured
-				}
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(pendingStopReason, "", false)},
-					Usage: usage,
+					Usage: deltaUsage(measured),
 				})
 			}
 
@@ -757,33 +801,25 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 					stop = "end_turn"
 				}
 				if event.Usage != nil && event.Usage.Present() {
-					usageSeen = true
-					if event.Usage.InputTokens > 0 {
-						inputTokens = event.Usage.InputTokens
-					}
-				}
-				var usage *Usage
-				if usageSeen {
-					measured := Usage{InputTokens: inputTokens}
-					if event.Usage != nil {
-						measured.OutputTokens = event.Usage.OutputTokens
-					}
-					usage = &measured
+					measured = event.Usage
 				}
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(stop, "", false)},
-					Usage: usage,
+					Usage: deltaUsage(measured),
 				})
 			}
 			send(StreamEvent{Type: "message_stop"})
 
 		case format.CoreEventIncomplete:
+			if event.Usage != nil && event.Usage.Present() {
+				measured = event.Usage
+			}
 			if !deltaEmitted {
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: "max_tokens"},
-					Usage: &Usage{},
+					Usage: deltaUsage(measured),
 				})
 			}
 			send(StreamEvent{Type: "message_stop"})
