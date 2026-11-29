@@ -240,15 +240,20 @@ func nextSSEFrame(buf []byte) (int, bool) {
 // stream opened. The caller holds the lock.
 func (w *stagedAttemptWriter) settleFrameIdentity(frame []byte, class frameClass) (frameClass, string) {
 	id := responsesSnapshotID(frame)
-	if id == "" {
+	if id != "" {
+		if w.responseID == "" {
+			// The first snapshot that names a response IS the identity the
+			// stream opened with (response.created / response.in_progress).
+			w.responseID = id
+		} else if class == frameTerminalSuccess && id != w.responseID {
+			return frameTerminalInvalid, fmt.Sprintf("upstream terminal named response %q, want the opened %q", id, w.responseID)
+		}
 		return class, ""
 	}
-	if w.responseID == "" {
-		w.responseID = id
-		return class, ""
-	}
-	if class == frameTerminalSuccess && id != w.responseID {
-		return frameTerminalInvalid, fmt.Sprintf("upstream terminal named response %q, want the opened %q", id, w.responseID)
+	if class == frameTerminalSuccess && w.responseID != "" {
+		// The stream opened with a response identity, so a terminal that names
+		// NO response cannot be proven to be this request's terminal.
+		return frameTerminalInvalid, fmt.Sprintf("upstream terminal carried no response id, want the opened %q", w.responseID)
 	}
 	return class, ""
 }
@@ -371,15 +376,34 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 		// The stream ended inside its last frame. A terminal that arrived without
 		// its trailing blank line is still the terminal: it goes through the same
 		// gate, so it is forwarded at most once and never followed by a second
-		// (failure) terminal.
+		// (failure) terminal. The frame is DISPATCHED, though: an SSE client only
+		// acts on an event when the blank line ends it, so forwarding the raw tail
+		// would leave the consumer with an invisible terminal and a stream that
+		// looks truncated.
 		tail := w.post
 		w.post = nil
 		if out, forward := w.gateFrameLocked(tail); forward {
-			return w.writeRawLocked(out)
+			return w.writeRawLocked(terminateSSEFrame(out))
 		}
 		return nil
 	}
 	return nil
+}
+
+// terminateSSEFrame completes a frame that arrived without its blank line,
+// matching the frame's own line ending. A frame that already carries its
+// terminator is returned unchanged.
+func terminateSSEFrame(frame []byte) []byte {
+	switch {
+	case bytes.HasSuffix(frame, []byte("\r\n\r\n")), bytes.HasSuffix(frame, []byte("\n\n")):
+		return frame
+	case bytes.HasSuffix(frame, []byte("\r\n")):
+		return append(frame, '\r', '\n')
+	case bytes.HasSuffix(frame, []byte("\n")):
+		return append(frame, '\n')
+	default:
+		return append(frame, '\n', '\n')
+	}
 }
 
 // gateFrameLocked decides whether one complete post-commit frame may reach the
@@ -473,6 +497,17 @@ func (w *stagedAttemptWriter) Finish() stageOutcome {
 	if w.writeErr != nil {
 		return w.clientGoneOutcome(w.writeErr)
 	}
+	if !w.committed && w.protocol == stageResponsesSSE && len(w.pending) > 0 {
+		// The stream ended inside its last frame. A terminal that arrived without
+		// its trailing blank line is still the terminal, so the tail is classified
+		// exactly like a complete frame: a valid success commits and is dispatched
+		// (emitLocked appends the missing blank line), a failure still falls back,
+		// and semantic content commits with a native failure terminal after it.
+		w.classifyFinalTailLocked()
+	}
+	if w.writeErr != nil {
+		return w.clientGoneOutcome(w.writeErr)
+	}
 	if w.committed {
 		return w.finishCommittedLocked()
 	}
@@ -513,6 +548,46 @@ func (w *stagedAttemptWriter) Finish() stageOutcome {
 		Message: fmt.Sprintf("upstream returned HTTP %d without a body", status)}}
 }
 
+// classifyFinalTailLocked classifies the trailing partial frame of a stream that
+// ended without its blank line, and commits the attempt when the tail decides it.
+// The caller holds the lock.
+func (w *stagedAttemptWriter) classifyFinalTailLocked() {
+	if w.aborted {
+		// A failure frame already decided the attempt: the buffered lifecycle
+		// frames must not be re-read as one unterminated tail.
+		return
+	}
+	offset := 0
+	for {
+		end, ok := nextSSEFrame(w.pending[offset:])
+		if !ok {
+			break
+		}
+		offset += end
+	}
+	if offset >= len(w.pending) {
+		// No partial frame: every complete frame was already classified.
+		return
+	}
+	tail := w.pending[offset:]
+	class, message := classifySSEFrame(tail)
+	if refined, identityMessage := w.settleFrameIdentity(tail, class); refined != class {
+		class, message = refined, identityMessage
+	}
+	switch class {
+	case frameFailure, frameTerminalInvalid:
+		w.sawFailure = true
+		w.failureMsg = message
+	case frameTerminalSuccess, frameSemantic:
+		if class == frameTerminalSuccess {
+			w.sawTerminal = true
+		}
+		if err := w.commitLocked(); err != nil {
+			w.writeErr = err
+		}
+	}
+}
+
 // finishCommittedLocked classifies an already-committed attempt.
 func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 	if err := w.emitLocked(nil, true); err != nil {
@@ -522,8 +597,10 @@ func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 		return stageOutcome{Committed: true}
 	}
 	switch {
-	case w.sawTerminal || w.terminalForwarded:
-		// The client received the validated success terminal.
+	case w.terminalForwarded:
+		// The client received the validated success terminal. Only the frame that
+		// was actually WRITTEN settles the attempt: a terminal the classifier saw
+		// but the gate dropped is not evidence the consumer got one.
 		return stageOutcome{Committed: true}
 	case w.failureWritten:
 		// The upstream failure terminal already reached the client: report the
@@ -531,6 +608,16 @@ func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 		message := w.failureMsg
 		if message == "" {
 			message = "upstream reported an error"
+		}
+		return stageOutcome{Committed: true, Rendered: true,
+			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
+	case w.sawTerminal:
+		// A validated terminal was classified but never forwarded. The client
+		// cannot be left believing the turn ended, so it is closed like any other
+		// unterminated stream.
+		message := "upstream terminal was classified but never delivered"
+		if err := w.emitFailureTerminalLocked(message); err != nil {
+			return w.clientGoneOutcome(err)
 		}
 		return stageOutcome{Committed: true, Rendered: true,
 			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
@@ -628,7 +715,11 @@ func classifySSEFrame(frame []byte) (frameClass, string) {
 		return frameLifecycle, ""
 	}
 	if string(payload) == "[DONE]" {
-		return frameTerminalSuccess, ""
+		// [DONE] is the CHAT COMPLETIONS end marker. The Responses wire has no
+		// such event, so a Responses stream that carries one is speaking the
+		// wrong protocol: settling it as a success would report a turn the
+		// consumer cannot decode as complete.
+		return frameTerminalInvalid, "upstream carried a Chat Completions [DONE] marker on a Responses wire"
 	}
 
 	var probe sseFrameProbe
@@ -820,38 +911,114 @@ func rewriteResponsesModelFrames(publicModel string) func([]byte) []byte {
 
 // rewriteModelFields rewrites "model" (and nested "response.model") inside an SSE
 // byte stream or a single JSON body.
+//
+// SSE is parsed with the SAME splitter and payload reader the terminal gate uses
+// (nextSSEFrame / ssePayload). A hand-rolled line scan disagreed with it in two
+// legal shapes: `data:` does NOT require a space after the colon, and one event
+// may carry its JSON across several `data:` lines. Both used to slip through
+// unrewritten, leaking the upstream offer id to a consumer that asked for the
+// public alias.
 func rewriteModelFields(payload []byte, publicModel string) []byte {
 	if len(payload) == 0 {
 		return payload
 	}
-	if !bytes.Contains(payload, []byte("\"model\"")) &&
-		!bytes.Contains(payload, []byte("\"data:\"")) &&
-		!bytes.Contains(payload, []byte("data: ")) {
-		return payload
+	if out, ok := rewriteSSEPayload(payload, publicModel); ok {
+		return out
 	}
-	if bytes.Contains(payload, []byte("data: ")) {
-		var out bytes.Buffer
-		for _, line := range strings.SplitAfter(string(payload), "\n") {
-			trimmed := strings.TrimRight(line, "\n")
-			if strings.HasPrefix(trimmed, "data:") {
-				rest := strings.TrimPrefix(trimmed, "data:")
-				rest = strings.TrimPrefix(rest, " ")
-				if rest == "[DONE]" || strings.TrimSpace(rest) == "" {
-					out.WriteString(line)
-					continue
-				}
-				out.WriteString("data: ")
-				out.Write(rewriteModelJSON([]byte(rest), publicModel, true))
-				if strings.HasSuffix(line, "\n") {
-					out.WriteString("\n")
-				}
+	if bytes.Contains(payload, []byte(`"model"`)) {
+		return rewriteModelJSON(payload, publicModel, false)
+	}
+	return payload
+}
+
+// rewriteSSEPayload rewrites every frame of a stream (or one frame) through the
+// shared SSE reader. It reports whether the bytes ARE an SSE stream: a JSON body
+// that merely contains the text "data:" somewhere is left to the JSON rewrite.
+func rewriteSSEPayload(payload []byte, publicModel string) ([]byte, bool) {
+	if !looksLikeSSE(payload) {
+		return nil, false
+	}
+	var out bytes.Buffer
+	rest := payload
+	for {
+		end, ok := nextSSEFrame(rest)
+		if !ok {
+			break
+		}
+		out.Write(rewriteSSEFrame(rest[:end], publicModel))
+		rest = rest[end:]
+	}
+	if len(rest) > 0 {
+		// A trailing partial frame (the last write before EOF) is still an
+		// event's data line: rewrite it, terminator or not.
+		out.Write(rewriteSSEFrame(rest, publicModel))
+	}
+	return out.Bytes(), true
+}
+
+// looksLikeSSE reports whether any line of payload is an SSE field line.
+func looksLikeSSE(payload []byte) bool {
+	for _, line := range strings.Split(string(payload), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteSSEFrame rewrites the data payload of one frame and rebuilds the frame,
+// preserving its event/id lines and its line ending. A frame that is not JSON, or
+// that carries no model identity, is returned unchanged.
+func rewriteSSEFrame(frame []byte, publicModel string) []byte {
+	payload, _ := ssePayload(frame)
+	if len(payload) == 0 || string(payload) == "[DONE]" {
+		return frame
+	}
+	updated, changed := rewriteModelValue(payload, publicModel, true)
+	if !changed {
+		return frame
+	}
+	return rebuildSSEFrame(frame, updated)
+}
+
+// rebuildSSEFrame replaces the frame's data lines with the single rewritten
+// payload, keeping every other field line and the frame's line ending. Collapsing
+// a multi-line payload into one data line is legal SSE and keeps the JSON a
+// single object.
+func rebuildSSEFrame(frame []byte, payload []byte) []byte {
+	body := frame
+	switch {
+	case bytes.HasSuffix(frame, []byte("\r\n\r\n")):
+		body = frame[:len(frame)-4]
+	case bytes.HasSuffix(frame, []byte("\n\n")):
+		body = frame[:len(frame)-2]
+	}
+	nl := "\n"
+	if bytes.Contains(body, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+	var out bytes.Buffer
+	wroteData := false
+	for _, line := range strings.Split(string(body), "\n") {
+		trimmed := strings.TrimRight(line, "\r")
+		if strings.HasPrefix(trimmed, "data:") {
+			if wroteData {
 				continue
 			}
-			out.WriteString(line)
+			wroteData = true
+			out.WriteString("data: ")
+			out.Write(payload)
+			out.WriteString(nl)
+			continue
 		}
-		return out.Bytes()
+		out.WriteString(trimmed)
+		out.WriteString(nl)
 	}
-	return rewriteModelJSON(payload, publicModel, false)
+	// The blank line that terminates the frame: the body already ends with one
+	// newline per line, so the frame terminator is exactly one more.
+	out.WriteString(nl)
+	return out.Bytes()
 }
 
 // rewriteModelJSON sets the model identity of one JSON object. For an SSE
@@ -859,25 +1026,46 @@ func rewriteModelFields(payload []byte, publicModel string) []byte {
 // rewritten — the envelope itself is not a Response and gains no model field. For
 // a plain non-streaming Response body the top-level model is set.
 func rewriteModelJSON(payload []byte, publicModel string, envelope bool) []byte {
-	var body map[string]any
-	if err := json.Unmarshal(payload, &body); err != nil {
+	updated, changed := rewriteModelValue(payload, publicModel, envelope)
+	if !changed {
 		return payload
 	}
+	return updated
+}
+
+// rewriteModelValue rewrites the model identity of one JSON object, reporting the
+// encoded object and whether anything changed. A payload that is not JSON, or that
+// already carries the public identity, reports changed=false so an untouched frame
+// is never re-encoded.
+func rewriteModelValue(payload []byte, publicModel string, envelope bool) ([]byte, bool) {
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return nil, false
+	}
+	changed := false
 	if envelope {
-		if _, ok := body["model"]; ok {
+		if existing, ok := body["model"]; ok && existing != publicModel {
 			body["model"] = publicModel
+			changed = true
 		}
 		if nested, ok := body["response"].(map[string]any); ok {
-			nested["model"] = publicModel
+			if existing, ok := nested["model"]; !ok || existing != publicModel {
+				nested["model"] = publicModel
+				changed = true
+			}
 		}
-	} else {
+	} else if existing, ok := body["model"]; !ok || existing != publicModel {
 		body["model"] = publicModel
+		changed = true
+	}
+	if !changed {
+		return payload, false
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return payload
+		return nil, false
 	}
-	return encoded
+	return encoded, true
 }
 
 // ============================================================================

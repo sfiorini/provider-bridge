@@ -1380,6 +1380,11 @@ type orderedOutcome struct {
 
 // healthSettlement settles the health of one committed attempt AFTER its
 // terminal is known. Exactly one outcome counts; later calls are ignored.
+//
+// A deferred settlement OWNS the half-open probe lease the attempt took at
+// admission: the lease is not released at the commit, because until the consumer
+// has received the terminal (or gone away) no other request may probe the scope.
+// Every settlement path — success, failure, abandon — releases it.
 type healthSettlement struct {
 	once   sync.Once
 	rt     *orderedRuntime
@@ -1398,6 +1403,7 @@ func (h *healthSettlement) Success() {
 		for _, scope := range h.scopes {
 			h.rt.health.reportSuccess(scope, h.owner)
 		}
+		h.releaseProbes()
 	})
 }
 
@@ -1408,11 +1414,33 @@ func (h *healthSettlement) Fail(failure *attemptFailure) {
 		return
 	}
 	h.once.Do(func() {
-		if failure == nil || failure.ClientGone {
-			return
+		if failure != nil && !failure.ClientGone {
+			reportCommittedFailureHealth(h.rt, h.scopes, h.member, failure)
 		}
-		reportCommittedFailureHealth(h.rt, h.scopes, h.member, failure)
+		h.releaseProbes()
 	})
+}
+
+// Abandon settles nothing: the consumer went away before the terminal, so no
+// outcome is evidence about the upstream. Only the probe lease is released, so a
+// disconnected request cannot block a half-open scope for its whole TTL.
+func (h *healthSettlement) Abandon() {
+	if h == nil {
+		return
+	}
+	h.once.Do(h.releaseProbes)
+}
+
+// releaseProbes drops the probe leases this settlement owns. A lease another
+// request took over (or a retired generation's lease) is left untouched by
+// release's owner/generation guards.
+func (h *healthSettlement) releaseProbes() {
+	if h.rt == nil {
+		return
+	}
+	for _, scope := range h.scopes {
+		h.rt.health.release(scope, h.owner)
+	}
 }
 
 // reportCommittedFailureHealth records the health of a committed attempt that
@@ -1594,8 +1622,16 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 			cancel()
 		}
 
-		for _, scope := range scopes {
-			rt.health.release(scope, owner)
+		// A committed stream whose terminal has not been rendered yet keeps its
+		// half-open probe lease: the renderer releases it when the terminal is
+		// delivered (success), fails (cooldown) or the client goes away. Releasing
+		// here would let a second request probe a scope the first request is still
+		// proving, before the only evidence exists.
+		deferred := committed && failure == nil && state.healthDeferred
+		if !deferred {
+			for _, scope := range scopes {
+				rt.health.release(scope, owner)
+			}
 		}
 
 		if committed {

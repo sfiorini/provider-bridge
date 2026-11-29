@@ -155,6 +155,20 @@ These are the invariant rules the inbound adapters must respect:
    absent report from a measured zero (`Usage.Estimated` is not billable). The
    upstream adapter carries the upstream's own `message_start` input count onto
    `core.created` so the consumer sees the prompt count when the upstream knew it.
+   The `message_delta` usage MERGES that measured input with the delta's output
+   counts (an upstream delta reports output only), and an upstream
+   `"usage": null` is ABSENCE, not a measured zero (`encoding/json` routes `null`
+   through `Usage.UnmarshalJSON`).
+7. **SSE is one parser, and only a blank line dispatches a frame** — `data:` does
+   NOT require a space after the colon, and one event may spread its JSON over
+   several `data:` lines. Frame splitting, terminal classification, usage probes
+   and the public-model rewrite must all go through `nextSSEFrame`/`ssePayload`;
+   a hand-rolled line scan silently stops matching (and leaks the offer model).
+   A frame that arrives without its trailing blank line is invisible to a client,
+   so the staged writer appends the missing terminator before forwarding it. A
+   committed stream carries exactly ONE terminal, settles on the FIRST terminal
+   it actually FORWARDED, and `[DONE]` is a Chat marker — never a Responses
+   success.
 
 ---
 
@@ -381,5 +395,7 @@ Provider Bridge is its own product now. Direction:
   time — until then, the Codex path stays untouched by policy.
 - Polish for a potential public release: docs, example configs, and upstream
   contribution of the generic fixes (tool_use in synthesized streams).
+- The routing/settlement design is recorded in
+  [docs/ACP-AND-MODEL-ROUTING-DESIGN.md](docs/ACP-AND-MODEL-ROUTING-DESIGN.md).
 - The upstream project remains a sibling: pull useful changes,
   push generic fixes back if they'll take them.

@@ -449,7 +449,7 @@ func TestFromCoreResponse_UsageObjectIsAlwaysPresent(t *testing.T) {
 		StopReason: "end_turn",
 	}
 	cases := []struct {
-		name string
+		name  string
 		usage format.CoreUsage
 		// wantCounts is a rendered count fragment, empty for a measured zero.
 		wantCounts string
@@ -695,100 +695,408 @@ func TestStrictSDKAnthropicStreamShape(t *testing.T) {
 	}
 }
 
-// validateStrictAnthropicFrames decodes one stream against the official SDK
-// event schemas. It is deliberately stricter than the happy-path assertions: it
-// fails on a missing required field, on a null usage, and on an ordering
-// violation the SDK state machine would reject.
+// SDK wire contract mirror.
+//
+// These are the decode rules of the official Anthropic Go SDK's generated stream
+// union (github.com/anthropics/anthropic-sdk-go, RawMessageStreamEventUnion) and
+// its Message / MessageUsage / ContentBlock / delta unions. The real package is
+// not a dependency of this module (it would drag AWS/OpenTelemetry modules into a
+// deliberately small gateway), so the rules are mirrored here, including the
+// failure modes: the SDK switches on `type`, decodes the matching variant, and
+// silently produces NOTHING for an unknown type, a missing required field or a
+// null where an object is required. A stream that trips any of these is one a
+// strict client cannot consume.
+var (
+	sdkStreamEventTypes = map[string]bool{
+		"message_start": true, "message_delta": true, "message_stop": true,
+		"content_block_start": true, "content_block_delta": true, "content_block_stop": true,
+		"ping": true,
+	}
+	sdkBlockTypes = map[string]bool{
+		"text": true, "thinking": true, "tool_use": true,
+	}
+	sdkDeltaBlockTypes = map[string]string{
+		"text_delta":       "text",
+		"thinking_delta":   "thinking",
+		"signature_delta":  "thinking",
+		"input_json_delta": "tool_use",
+		"citations_delta":  "text",
+	}
+	sdkMessageFields = []string{"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"}
+)
+
+// validateStrictAnthropicFrames decodes one stream the way the official SDK would
+// and fails on anything its generated types cannot consume.
 func validateStrictAnthropicFrames(t *testing.T, wire []string) {
 	t.Helper()
-	if len(wire) == 0 {
-		t.Fatal("stream produced no frames")
+	if problem := strictAnthropicStreamProblem(wire); problem != "" {
+		t.Fatalf("%s", problem)
 	}
+}
+
+// strictAnthropicStreamProblem reports the first reason the official SDK could not
+// decode this stream, or "" when it is decodable. It returns a reason (instead of
+// failing) so the negative self-tests can assert the exact violation.
+func strictAnthropicStreamProblem(wire []string) string {
+	if len(wire) == 0 {
+		return "stream produced no frames"
+	}
+	started := false
 	deltaWithStop := 0
 	stopped := 0
+	blockTypes := map[int]string{}
+	openBlocks := map[int]bool{}
 	for i, frame := range wire {
 		var envelope struct {
-			Type  string `json:"type"`
-			Index *int   `json:"index"`
+			Type  string          `json:"type"`
+			Index *int            `json:"index"`
+			Delta json.RawMessage `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(frame), &envelope); err != nil {
-			t.Fatalf("frame %d is not JSON: %v (%s)", i, err, frame)
+			return fmt.Sprintf("frame %d is not JSON: %v (%s)", i, err, frame)
+		}
+		if !sdkStreamEventTypes[envelope.Type] {
+			// The SDK's AsAny() leaves an empty variant for an unknown type: the
+			// client sees no event at all, so the stream stalls silently.
+			return fmt.Sprintf("frame %d has type %q, which the SDK stream union does not decode: %s", i, envelope.Type, frame)
+		}
+		if stopped > 0 {
+			return fmt.Sprintf("frame %d follows message_stop: nothing may follow the terminal: %s", i, frame)
+		}
+		if !started && envelope.Type != "message_start" {
+			return fmt.Sprintf("frame %d is %q before message_start: the SDK state machine starts with message_start: %s",
+				i, envelope.Type, frame)
 		}
 		switch envelope.Type {
 		case "message_start":
+			if i != 0 {
+				return fmt.Sprintf("frame %d repeats message_start: exactly one opens the stream: %v", i, wire)
+			}
 			var start struct {
 				Message map[string]json.RawMessage `json:"message"`
 			}
-			if err := json.Unmarshal([]byte(frame), &start); err != nil {
-				t.Fatalf("frame %d message_start is malformed: %v (%s)", i, err, frame)
+			if err := json.Unmarshal([]byte(frame), &start); err != nil || start.Message == nil {
+				return fmt.Sprintf("frame %d message_start is malformed: %v (%s)", i, err, frame)
 			}
-			for _, field := range []string{"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"} {
+			for _, field := range sdkMessageFields {
 				if _, ok := start.Message[field]; !ok {
-					t.Fatalf("message_start.message has no %q; the SDK Message schema requires it: %s", field, frame)
+					return fmt.Sprintf("message_start.message has no %q; the SDK Message schema requires it: %s", field, frame)
 				}
 			}
-			requireUsageObject(t, frame, "message_start", "input_tokens", "output_tokens")
+			var role string
+			if rawRole, ok := start.Message["role"]; !ok || json.Unmarshal(rawRole, &role) != nil || role != "assistant" {
+				return fmt.Sprintf("message_start.message.role = %v, want assistant: %s", start.Message["role"], frame)
+			}
+			var content []any
+			if err := json.Unmarshal(start.Message["content"], &content); err != nil {
+				return fmt.Sprintf("message_start.message.content is not an array: %s", frame)
+			}
+			if problem := usageObjectProblem(start.Message["usage"], "message_start.message.usage", "input_tokens", "output_tokens"); problem != "" {
+				return problem + ": " + frame
+			}
+			started = true
 		case "content_block_start":
 			if envelope.Index == nil {
-				t.Fatalf("content_block_start has no index: %s", frame)
+				return fmt.Sprintf("content_block_start has no index: %s", frame)
 			}
 			var block struct {
 				ContentBlock map[string]any `json:"content_block"`
 			}
 			if err := json.Unmarshal([]byte(frame), &block); err != nil || block.ContentBlock == nil {
-				t.Fatalf("content_block_start carries no content_block: %s", frame)
+				return fmt.Sprintf("content_block_start carries no content_block: %s", frame)
 			}
-			if kind, _ := block.ContentBlock["type"].(string); kind == "" {
-				t.Fatalf("content_block_start content_block has no type: %s", frame)
+			kind, _ := block.ContentBlock["type"].(string)
+			if !sdkBlockTypes[kind] {
+				return fmt.Sprintf("content_block_start content_block.type = %q, which the SDK block union does not decode: %s", kind, frame)
 			}
+			// The SDK's per-block structs require their discriminator payload.
+			switch kind {
+			case "text":
+				if _, ok := block.ContentBlock["text"].(string); !ok {
+					return fmt.Sprintf("content_block_start text block has no text string: %s", frame)
+				}
+			case "thinking":
+				if _, ok := block.ContentBlock["thinking"].(string); !ok {
+					return fmt.Sprintf("content_block_start thinking block has no thinking string: %s", frame)
+				}
+			case "tool_use":
+				if _, ok := block.ContentBlock["id"].(string); !ok {
+					return fmt.Sprintf("content_block_start tool_use block has no id: %s", frame)
+				}
+				if _, ok := block.ContentBlock["name"].(string); !ok {
+					return fmt.Sprintf("content_block_start tool_use block has no name: %s", frame)
+				}
+				if _, ok := block.ContentBlock["input"].(map[string]any); !ok {
+					return fmt.Sprintf("content_block_start tool_use block has no input object: %s", frame)
+				}
+			}
+			blockTypes[*envelope.Index] = kind
+			openBlocks[*envelope.Index] = true
 		case "content_block_delta":
 			if envelope.Index == nil {
-				t.Fatalf("content_block_delta has no index: %s", frame)
+				return fmt.Sprintf("content_block_delta has no index: %s", frame)
 			}
 			var delta struct {
 				Delta map[string]any `json:"delta"`
 			}
 			if err := json.Unmarshal([]byte(frame), &delta); err != nil || delta.Delta == nil {
-				t.Fatalf("content_block_delta carries no delta: %s", frame)
+				return fmt.Sprintf("content_block_delta carries no delta: %s", frame)
 			}
-			if kind, _ := delta.Delta["type"].(string); kind == "" {
-				t.Fatalf("content_block_delta delta has no type: %s", frame)
+			kind, _ := delta.Delta["type"].(string)
+			wantBlock, ok := sdkDeltaBlockTypes[kind]
+			if !ok {
+				return fmt.Sprintf("content_block_delta delta.type = %q, which the SDK delta union does not decode: %s", kind, frame)
+			}
+			if !openBlocks[*envelope.Index] {
+				return fmt.Sprintf("content_block_delta for index %d, which no content_block_start opened: %v", *envelope.Index, wire)
+			}
+			if got := blockTypes[*envelope.Index]; got != wantBlock {
+				return fmt.Sprintf("content_block_delta %q on a %q block: the SDK decodes the delta against the block kind: %s",
+					kind, got, frame)
 			}
 		case "content_block_stop":
 			if envelope.Index == nil {
-				t.Fatalf("content_block_stop has no index: %s", frame)
+				return fmt.Sprintf("content_block_stop has no index: %s", frame)
 			}
+			if !openBlocks[*envelope.Index] {
+				return fmt.Sprintf("content_block_stop for index %d, which no content_block_start opened: %v", *envelope.Index, wire)
+			}
+			delete(openBlocks, *envelope.Index)
 		case "message_delta":
 			var delta struct {
 				Delta map[string]json.RawMessage `json:"delta"`
 			}
-			if err := json.Unmarshal([]byte(frame), &delta); err != nil {
-				t.Fatalf("message_delta is malformed: %v (%s)", i, frame)
+			if err := json.Unmarshal([]byte(frame), &delta); err != nil || delta.Delta == nil {
+				return fmt.Sprintf("message_delta is malformed: %v (%s)", i, frame)
 			}
 			for _, field := range []string{"stop_reason", "stop_sequence"} {
 				if _, ok := delta.Delta[field]; !ok {
-					t.Fatalf("message_delta.delta has no %q: %s", field, frame)
+					return fmt.Sprintf("message_delta.delta has no %q: %s", field, frame)
 				}
 			}
 			deltaWithStop++
-			requireUsageObject(t, frame, "message_delta", "output_tokens")
+			var deltaEnvelope struct {
+				Usage json.RawMessage `json:"usage"`
+			}
+			if err := json.Unmarshal([]byte(frame), &deltaEnvelope); err != nil {
+				return fmt.Sprintf("message_delta is malformed: %v (%s)", i, frame)
+			}
+			if problem := usageObjectProblem(deltaEnvelope.Usage, "message_delta.usage", "output_tokens"); problem != "" {
+				return problem + ": " + frame
+			}
 		case "message_stop":
 			stopped++
 			if stopped > 1 {
-				t.Fatalf("stream emitted a second message_stop (frame %d): %v", i, wire)
+				return fmt.Sprintf("stream emitted a second message_stop (frame %d): %v", i, wire)
 			}
 			if deltaWithStop == 0 {
-				t.Fatalf("message_stop arrived before any message_delta: %v", wire)
+				return fmt.Sprintf("message_stop arrived before any message_delta: %v", wire)
+			}
+			if len(openBlocks) != 0 {
+				return fmt.Sprintf("message_stop arrived with %d content block(s) still open: %v", len(openBlocks), wire)
 			}
 		case "ping":
-		default:
-			t.Fatalf("frame %d has an unknown type %q: %s", i, envelope.Type, frame)
 		}
 	}
 	if stopped != 1 {
-		t.Fatalf("stream produced %d message_stop frames, want exactly 1: %v", stopped, wire)
+		return fmt.Sprintf("stream produced %d message_stop frames, want exactly 1: %v", stopped, wire)
 	}
 	if deltaWithStop != 1 {
-		t.Fatalf("stream produced %d message_delta frames, want exactly 1: %v", deltaWithStop, wire)
+		return fmt.Sprintf("stream produced %d message_delta frames, want exactly 1: %v", deltaWithStop, wire)
+	}
+	return ""
+}
+
+// usageObjectProblem reports the first reason a usage value is not the object the
+// SDK decodes: absent, null, non-object, or missing/non-integer required counts.
+func usageObjectProblem(raw json.RawMessage, where string, required ...string) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 {
+		return where + " carries no usage object; the strict SDK schema requires one"
+	}
+	if trimmed == "null" {
+		return where + " renders usage as null; the strict SDK schema requires a usage object"
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return fmt.Sprintf("%s usage is not an object: %v", where, err)
+	}
+	for _, field := range required {
+		fieldRaw, ok := fields[field]
+		if !ok {
+			return fmt.Sprintf("%s usage has no %q; the strict SDK schema requires it", where, field)
+		}
+		var count int
+		if err := json.Unmarshal(fieldRaw, &count); err != nil {
+			return fmt.Sprintf("%s usage.%s is not an integer: %v", where, field, err)
+		}
+	}
+	return ""
+}
+
+// TestStrictSDKAnthropicStreamRejectsMalformedFrames is the negative half of the
+// SDK-contract mirror: each mutation is a stream the official SDK's generated
+// types cannot consume, so the validator must reject it WITH a reason. A validator
+// that cannot fail would prove nothing about the positive cases.
+func TestStrictSDKAnthropicStreamRejectsMalformedFrames(t *testing.T) {
+	wire, _ := renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+		format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn"},
+	)
+	if problem := strictAnthropicStreamProblem(wire); problem != "" {
+		t.Fatalf("canonical stream rejected: %s", problem)
+	}
+
+	// editFrames re-encodes every frame whose type is want after edit, so a
+	// mutation changes the DECODED shape rather than one exact byte sequence.
+	editFrames := func(frames []string, want string, edit func(map[string]any)) []string {
+		out := make([]string, 0, len(frames))
+		for _, frame := range frames {
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(frame), &payload); err != nil {
+				t.Fatalf("decode frame: %v", err)
+			}
+			if payload["type"] == want {
+				edit(payload)
+				encoded, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatalf("encode frame: %v", err)
+				}
+				frame = string(encoded)
+			}
+			out = append(out, frame)
+		}
+		return out
+	}
+
+	mutate := func(name string, mutated []string, want string) {
+		t.Helper()
+		problem := strictAnthropicStreamProblem(mutated)
+		if problem == "" {
+			t.Fatalf("%s: a stream the SDK cannot decode was accepted", name)
+		}
+		if !strings.Contains(problem, want) {
+			t.Fatalf("%s: problem %q does not name %q", name, problem, want)
+		}
+	}
+
+	mutate("delta usage without output_tokens",
+		editFrames(wire, "message_delta", func(payload map[string]any) {
+			usage, _ := payload["usage"].(map[string]any)
+			if usage == nil {
+				usage = map[string]any{}
+			}
+			delete(usage, "output_tokens")
+			usage["input_tokens"] = float64(0)
+			payload["usage"] = usage
+		}), "output_tokens")
+
+	mutate("null start usage",
+		editFrames(wire, "message_start", func(payload map[string]any) {
+			if message, ok := payload["message"].(map[string]any); ok {
+				message["usage"] = nil
+			}
+		}), "null")
+
+	mutate("unknown event type",
+		editFrames(wire, "content_block_stop", func(payload map[string]any) { payload["type"] = "content_block_stop_v2" }),
+		"does not decode")
+
+	mutate("delta on a block that was never opened",
+		editFrames(wire, "content_block_delta", func(payload map[string]any) { payload["index"] = float64(3) }),
+		"no content_block_start opened")
+
+	mutate("text delta on a thinking block", func() []string {
+		frames := editFrames(wire, "content_block_start", func(payload map[string]any) {
+			payload["content_block"] = map[string]any{"type": "thinking", "thinking": ""}
+		})
+		return frames
+	}(), "on a \"thinking\" block")
+
+	mutate("message_stop before the delta", func() []string {
+		var stops, rest []string
+		for _, frame := range wire {
+			if strings.Contains(frame, `"message_stop"`) {
+				stops = append(stops, frame)
+				continue
+			}
+			rest = append(rest, frame)
+		}
+		return append(append([]string{}, rest[0]), append(stops, rest[1:]...)...)
+	}(), "before any message_delta")
+
+	mutate("block left open at message_stop", func() []string {
+		var out []string
+		for _, frame := range wire {
+			if strings.Contains(frame, `"content_block_stop"`) {
+				continue
+			}
+			out = append(out, frame)
+		}
+		return out
+	}(), "still open")
+}
+
+// TestFromCoreStream_MergesStartInputIntoOutputOnlyDelta proves the message_delta
+// usage keeps the prompt count message_start already measured. An Anthropic
+// upstream's delta reports OUTPUT tokens only, so rendering the delta from its own
+// report alone would make the last usage object a client sees claim a zero-token
+// prompt.
+func TestFromCoreStream_MergesStartInputIntoOutputOnlyDelta(t *testing.T) {
+	start := &format.CoreUsage{InputTokens: 42, Reported: true, Source: format.UsageProvenanceUpstream}
+	wire, _ := renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", Usage: start},
+		format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+		format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn",
+			Usage: &format.CoreUsage{OutputTokens: 7, Reported: true, Source: format.UsageProvenanceUpstream}},
+	)
+	delta := frameOfType(wire, "message_delta")
+	for _, want := range []string{`"input_tokens":42`, `"output_tokens":7`} {
+		if !strings.Contains(delta, want) {
+			t.Fatalf("message_delta lost %s from the merged measurement: %s", want, delta)
+		}
+	}
+
+	// A delta report that measured the prompt itself wins over the opening count.
+	wire, _ = renderCoreStream(t,
+		format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", Usage: start},
+		format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}},
+		format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"},
+		format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0},
+		format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn",
+			Usage: &format.CoreUsage{InputTokens: 50, OutputTokens: 7, Reported: true, Source: format.UsageProvenanceUpstream}},
+	)
+	if delta := frameOfType(wire, "message_delta"); !strings.Contains(delta, `"input_tokens":50`) {
+		t.Fatalf("message_delta ignored the measured delta input count: %s", delta)
+	}
+}
+
+// TestUsageNullIsAbsence proves an explicit `"usage": null` is ABSENT usage, not a
+// measured all-zero report: encoding/json routes null through UnmarshalJSON, and
+// treating that as a report would bill an unmeasured turn as zero tokens.
+func TestUsageNullIsAbsence(t *testing.T) {
+	var response MessageResponse
+	body := `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"end_turn","stop_sequence":"","usage":null}`
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if response.Usage.Reported {
+		t.Fatalf("a null usage was decoded as a measurement: %+v", response.Usage)
+	}
+	if response.Usage.InputTokens != 0 || response.Usage.OutputTokens != 0 {
+		t.Fatalf("a null usage fabricated counts: %+v", response.Usage)
+	}
+
+	// A real object is still a report, including one that measured zeros.
+	if err := json.Unmarshal([]byte(`{"usage":{"input_tokens":0,"output_tokens":0}}`), &response); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !response.Usage.Reported {
+		t.Fatalf("a measured all-zero usage object stopped being reported: %+v", response.Usage)
 	}
 }

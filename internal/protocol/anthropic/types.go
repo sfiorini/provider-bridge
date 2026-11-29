@@ -1,6 +1,9 @@
 package anthropic
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 type CacheControl struct {
 	Type string `json:"type"`
@@ -141,14 +144,22 @@ type Usage struct {
 }
 
 // UnmarshalJSON decodes a usage object and marks it as reported. A missing
-// usage field never reaches this method, so absence stays absence.
+// usage field never reaches this method, so absence stays absence — and so does
+// an explicit `"usage": null`, which encoding/json DOES route here. Treating that
+// null as a report would turn "the upstream measured nothing" into a measured
+// all-zero usage, which is exactly the confusion the Reported flag exists to
+// prevent.
 func (u *Usage) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		*u = Usage{}
+		return nil
+	}
 	type usageAlias Usage
-	var decoded usageAlias
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	var value usageAlias
+	if err := json.Unmarshal(data, &value); err != nil {
 		return err
 	}
-	*u = Usage(decoded)
+	*u = Usage(value)
 	u.Reported = true
 	return nil
 }

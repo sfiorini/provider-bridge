@@ -86,6 +86,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sibling instance's certificate), disjoint credential volumes, simultaneous
   turns, denied egress and canary-free logs and metadata.
 
+### Fixed
+
+- Managed Chat Completions and Anthropic Messages streams settle health and
+  completion accounting at the terminal the consumer actually received instead
+  of at the commit: a stream that commits and then dies without its terminal
+  cools the offer, is recorded as an error (never a success) and is not billed,
+  while a delivered terminal clears the cooldown. The half-open probe lease an
+  attempt takes at admission is held until that settlement — or released
+  without a verdict on a downstream disconnect — so a second request cannot
+  probe a scope whose first probe is still in flight.
+- The staged Responses writer settles the FIRST terminal it forwards (not the
+  last one it classifies), dispatches a terminal that arrives without its
+  trailing blank line (SSE clients cannot see an unterminated frame), requires a
+  success terminal to carry the response id the stream opened with, and rejects
+  the Chat Completions `[DONE]` marker as a Responses success.
+- Public-model rewriting reads SSE with the same parser as the terminal gate:
+  `data:` does not require a space after the colon and one event may spread its
+  JSON over several data lines, both of which used to leak the upstream offer
+  model to a consumer that asked for the public alias.
+- Anthropic Messages `message_delta.usage` repeats the measured `message_start`
+  input counts (an upstream delta reports output only), and an upstream
+  `"usage": null` is treated as absent usage instead of a measured zero.
+- The independent upstream capture records unattributable generation attempts
+  (`attributed: false`, with the reason) so "no evidence for this request" is
+  distinguishable from "nothing reached the upstream"; the qualification gate
+  rejects a capture containing attempts for a request the run never made, and
+  validates exact fixture types, an explicit `store: false` for served Responses
+  cases, an integer Messages cap within the fixture ceiling and native Messages
+  stop reasons.
+
+### Added
+
+- `docs/ACP-AND-MODEL-ROUTING-DESIGN.md` records the ordered-routing, health and
+  settlement design as built, including the qualification gate's evidence model
+  and its known limitations.
+
 ## [0.2.5] - 2026-11-08
 
 ### Fixed

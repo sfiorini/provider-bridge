@@ -1278,10 +1278,9 @@ func (h *acpWireHarness) requireMessagesNative(record acpWireCase, model string)
 			h.t.Fatalf("%s content block type = %q, want text (body=%s)", record.Name, block.Type, record.Body)
 		}
 	}
-	switch response.StopReason {
-	case "end_turn", "max_tokens", "stop_sequence", "tool_use":
-	default:
-		h.t.Fatalf("%s stop_reason = %q, want a mapped Messages stop reason", record.Name, response.StopReason)
+	if !nativeAnthropicStopReason(response.StopReason) {
+		h.t.Fatalf("%s stop_reason = %q, want a native Messages stop reason (%v)",
+			record.Name, response.StopReason, nativeAnthropicStopReasons)
 	}
 	// The official SDK Message schema requires a usage OBJECT with both required
 	// integers: null, a missing field, or a non-numeric count is a parse failure.
@@ -1360,6 +1359,10 @@ func (h *acpWireHarness) requireMessagesStreamNative(record acpWireCase, model s
 				}
 			}
 			if reason, _ := delta["stop_reason"].(string); reason != "" {
+				if !nativeAnthropicStopReason(reason) {
+					h.t.Fatalf("%s message_delta stop_reason = %q, want a native Messages stop reason (%v)",
+						record.Name, reason, nativeAnthropicStopReasons)
+				}
 				stopped = true
 			}
 		case "message_stop":
@@ -1775,7 +1778,20 @@ type upstreamCapture struct {
 	Path      string `json:"path"`
 	Status    int    `json:"status"`
 	Served    bool   `json:"served"`
-	Error     string `json:"error"`
+	// Attributed is false when the producer could not tie the attempt to a gate
+	// request (no correlation marker, no parseable model). A producer that
+	// predates the field still records attributed attempts, so an absent flag is
+	// inferred from a complete request_id/model pair.
+	Attributed *bool  `json:"attributed"`
+	Error      string `json:"error"`
+}
+
+// attributedAttempt reports whether this attempt can evidence a gate request.
+func (c upstreamCapture) attributedAttempt() bool {
+	if c.Attributed != nil {
+		return *c.Attributed && c.RequestID != "" && c.Model != ""
+	}
+	return c.RequestID != "" && c.Model != ""
 }
 
 // served reports whether this attempt produced an answer. A producer that predates
@@ -1807,11 +1823,17 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		if err := json.Unmarshal(line, &entry); err != nil {
 			t.Fatalf("decode upstream capture line %q: %v", line, err)
 		}
-		if entry.RequestID == "" || entry.Provider == "" || entry.Model == "" {
-			t.Fatalf("upstream capture line %q has no request_id/provider/model: it cannot evidence a request", line)
+		if entry.Provider == "" {
+			t.Fatalf("upstream capture line %q has no provider: it cannot evidence egress", line)
 		}
 		if entry.Path != "" && !generationPath(entry.Path) {
 			t.Fatalf("upstream capture line %q names the non-generating path %q: it cannot evidence a generation", line, entry.Path)
+		}
+		// An ATTRIBUTED line must name the request and the model it claims;
+		// an unattributed one is kept (it proves egress happened) but can never
+		// evidence a request.
+		if entry.attributedAttempt() && (entry.RequestID == "" || entry.Model == "") {
+			t.Fatalf("upstream capture line %q claims attribution without a request_id/model", line)
 		}
 		out = append(out, entry)
 	}
@@ -1833,31 +1855,83 @@ func validateWireFixture(record acpWireCase) string {
 	if strings.TrimSpace(record.RequestID) == "" {
 		return "the recorded case has no request_id: it cannot be correlated"
 	}
-	var body struct {
-		Model     string   `json:"model"`
-		Stream    *bool    `json:"stream"`
-		MaxTokens *float64 `json:"max_tokens"`
-	}
-	if err := json.Unmarshal(record.Request, &body); err != nil {
+	// Decode with json.Number so a field's JSON TYPE is checked exactly: a cap
+	// sent as 8.0, "8" or 8e0 is not the integer the Messages contract names, and
+	// a `store` sent as a string is not the boolean the Responses contract names.
+	decoder := json.NewDecoder(bytes.NewReader(record.Request))
+	decoder.UseNumber()
+	var body map[string]any
+	if err := decoder.Decode(&body); err != nil {
 		return "the recorded request is not JSON: " + err.Error()
 	}
-	if body.Model != record.Model {
-		return fmt.Sprintf("the recorded request names model %q, but the case claims %q", body.Model, record.Model)
+	model, _ := body["model"].(string)
+	if model != record.Model {
+		return fmt.Sprintf("the recorded request names model %v, but the case claims %q", body["model"], record.Model)
 	}
-	streaming := body.Stream != nil && *body.Stream
+	streaming := false
+	if raw, present := body["stream"]; present {
+		flag, ok := raw.(bool)
+		if !ok {
+			return fmt.Sprintf("the recorded request carries a non-boolean stream %v", raw)
+		}
+		streaming = flag
+	}
 	if streaming != record.Streaming {
 		return fmt.Sprintf("the recorded request has stream=%v, but the case claims streaming=%v", streaming, record.Streaming)
 	}
-	if body.MaxTokens != nil && *body.MaxTokens <= 0 {
-		return "the recorded request declares a non-positive max_tokens"
+	if raw, present := body["store"]; present {
+		if _, ok := raw.(bool); !ok {
+			return fmt.Sprintf("the recorded request carries a non-boolean store %v", raw)
+		}
 	}
-	if record.Endpoint == "/v1/messages" && body.MaxTokens == nil {
+	maxTokens := 0
+	if raw, present := body["max_tokens"]; present {
+		number, ok := raw.(json.Number)
+		if !ok {
+			return fmt.Sprintf("the recorded request carries a non-numeric max_tokens %v", raw)
+		}
+		value, err := number.Int64()
+		if err != nil {
+			return fmt.Sprintf("the recorded request carries a non-integer max_tokens %s", number)
+		}
+		if value <= 0 {
+			return "the recorded request declares a non-positive max_tokens"
+		}
+		if value > qualificationCapTokens {
+			return fmt.Sprintf("the recorded request declares max_tokens %d above the fixture cap %d", value, qualificationCapTokens)
+		}
+		maxTokens = int(value)
+	}
+	if record.Endpoint == "/v1/messages" && maxTokens == 0 {
 		return "a Messages fixture carries no max_tokens: the Messages contract has no valid request without it"
+	}
+	if record.Endpoint == "/v1/responses" {
+		// The API default for an omitted `store` is true, and an ACP turn has no
+		// Responses storage semantics. A case that expects a SERVED turn must
+		// therefore have sent store:false explicitly; a case that expects the
+		// native rejection may omit it (that omission IS what is being rejected).
+		store, present := body["store"].(bool)
+		if !record.ExpectNoTurn && (!present || store) {
+			return "a served Responses fixture must send store:false explicitly: the omitted default (true) has no ACP storage semantics"
+		}
 	}
 	if record.ExpectNoTurn && record.Status < 400 {
 		return fmt.Sprintf("the case is marked as a rejection but its status is %d: a rejection fixture must record the native 4xx", record.Status)
 	}
 	return ""
+}
+
+// nativeAnthropicStopReasons are the values the Messages contract itself emits. A
+// translated foreign reason ("stop", "length", "tool_calls") leaking onto the
+// Anthropic wire is a protocol bug, not a variant.
+var nativeAnthropicStopReasons = []string{
+	"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal",
+}
+
+// nativeAnthropicStopReason reports whether reason is one the Messages contract
+// defines.
+func nativeAnthropicStopReason(reason string) bool {
+	return containsString(nativeAnthropicStopReasons, reason)
 }
 
 // generationPaths are the upstream request paths that generate tokens. A capture
@@ -1895,7 +1969,7 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 	}
 	var mine, served, rejected []upstreamCapture
 	for _, capture := range captures {
-		if capture.RequestID != record.RequestID {
+		if !capture.attributedAttempt() || capture.RequestID != record.RequestID {
 			continue
 		}
 		mine = append(mine, capture)
@@ -1914,9 +1988,14 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 		return
 	}
 	if len(served) < minGenerations {
+		// An attempt the producer could not attribute is NOT evidence for this
+		// request, but it explains why the evidence is missing: the marker never
+		// survived to the upstream body. Reporting both keeps "the agent never
+		// tried" distinct from "the agent tried and we could not tell for whom".
 		h.t.Fatalf("%s (model=%q) has %d served independent upstream generation(s), want at least %d "+
-			"(attempts: %s): the provider/model that generated the answer must be evidenced from the upstream side",
-			record.Name, record.Model, len(served), minGenerations, upstreamAttemptDetail(mine))
+			"(attempts: %s; unattributable attempts in this capture: %d): the provider/model that generated "+
+			"the answer must be evidenced from the upstream side",
+			record.Name, record.Model, len(served), minGenerations, upstreamAttemptDetail(mine), unattributedAttempts(captures))
 	}
 	wantProvider, wantModel, ok := qualifiedUpstreamPair(cfg.ModelOption)
 	if !ok {
@@ -1951,6 +2030,43 @@ func (h *acpWireHarness) requireNoDispatch(cfg wiresEnv, record acpWireCase, tur
 			record.Name, len(turns), turnAttributionHint(record, turns))
 	}
 	h.requireUpstreamCapture(cfg, record, nil, captures, 0)
+}
+
+// unattributedAttempts counts the recorded attempts that could not be tied to any
+// request. They are evidence of egress, never evidence FOR a request: their only
+// use is to explain a missing attribution instead of implying the agent never
+// tried.
+func unattributedAttempts(captures []upstreamCapture) int {
+	count := 0
+	for _, capture := range captures {
+		if !capture.attributedAttempt() {
+			count++
+		}
+	}
+	return count
+}
+
+// validateCaptureRequestIDs enforces that the independent capture belongs to THIS
+// run. A file that already holds attempts for other requests cannot prove which
+// of its lines belong to the requests under test: a stale or shared capture could
+// satisfy a served-generation requirement with evidence from an earlier run.
+// Unattributed lines are allowed (they carry no request id) but never count.
+func validateCaptureRequestIDs(records []acpWireCase, captures []upstreamCapture) string {
+	known := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		known[record.RequestID] = struct{}{}
+	}
+	for _, capture := range captures {
+		if capture.RequestID == "" {
+			continue
+		}
+		if _, ok := known[capture.RequestID]; ok {
+			continue
+		}
+		return fmt.Sprintf("the upstream capture contains an attempt for request %q, which this gate run never made: "+
+			"use a fresh capture file per run so served evidence cannot come from an earlier one", capture.RequestID)
+	}
+	return ""
 }
 
 // upstreamAttemptDetail renders every attempt of one request for a failure
@@ -1990,6 +2106,9 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 		if reason := validateWireFixture(record); reason != "" {
 			h.t.Fatalf("%s: %s (recorded request=%s)", record.Name, reason, record.Request)
 		}
+	}
+	if reason := validateCaptureRequestIDs(records, captures); reason != "" {
+		h.t.Fatalf("%s", reason)
 	}
 
 	byRequest := map[string][]*turnEvidence{}

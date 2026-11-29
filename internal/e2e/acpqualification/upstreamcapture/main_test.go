@@ -164,21 +164,39 @@ func TestCaptureSupportsMultipleGenerationsPerTurn(t *testing.T) {
 	}
 }
 
-// TestCaptureIgnoresUnattributableRequests proves the capture never invents an
-// attribution: a request without a marker, without a model, or on a non-
-// generating path produces no line (and is still forwarded).
-func TestCaptureIgnoresUnattributableRequests(t *testing.T) {
+// TestCaptureRecordsUnattributableAttempts proves the capture never invents an
+// attribution, but never hides egress either: a generation request without a
+// marker or without a parseable model is recorded with attributed=false (and the
+// reason), while a non-generating path is not recorded at all. Without these
+// lines "no evidence for this request" and "nothing reached the upstream" would
+// be indistinguishable.
+func TestCaptureRecordsUnattributableAttempts(t *testing.T) {
 	proxyURL, capturePath, recorder := testProxy(t, "")
 	post(t, proxyURL, "/v1/messages", `{"model":"glm-5","messages":[{"role":"user","content":"no marker here"}]}`, nil)
 	post(t, proxyURL, "/v1/messages", `{"messages":[{"role":"user","content":"qual-bbbbbbbbbbbbbbbb"}]}`, nil)
 	post(t, proxyURL, "/v1/models", `{"model":"glm-5"}`, nil)
 	post(t, proxyURL, "/v1/messages", `not json qual-cccccccccccccccc`, nil)
 
-	// A body without a parseable model cannot name what generated the answer, so
-	// it is forwarded and never attributed — even when it carries a marker.
 	lines := readCapture(t, capturePath)
-	if len(lines) != 0 {
-		t.Fatalf("capture lines = %d, want none for unattributable requests: %+v", len(lines), lines)
+	if len(lines) != 3 {
+		t.Fatalf("capture lines = %d, want 3 unattributed attempts (the model listing is not a generation): %+v",
+			len(lines), lines)
+	}
+	for _, line := range lines {
+		if line.Attributed {
+			t.Fatalf("line %+v claims an attribution it does not have", line)
+		}
+		if line.Error == "" {
+			t.Fatalf("line %+v carries no reason for being unattributed", line)
+		}
+	}
+	if lines[0].Model != "glm-5" || lines[0].RequestID != "" {
+		t.Fatalf("markerless attempt = %+v, want the model and no request id", lines[0])
+	}
+	for _, line := range lines[1:] {
+		if line.Model != "" {
+			t.Fatalf("line %+v has no parseable model, but the capture invented one", line)
+		}
 	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
@@ -364,6 +382,49 @@ func TestCaptureRecordsRejectedAttempts(t *testing.T) {
 	}
 	if lines[0].Error == "" {
 		t.Fatalf("rejected attempt recorded no reason: %+v", lines[0])
+	}
+}
+
+// TestCaptureKeepsEveryReasonOnAFailedUnattributedAttempt proves the two reasons
+// a line can carry are not collapsed: an unattributed attempt that the upstream
+// also rejected records BOTH the attribution failure and the upstream status, so
+// the gate can tell an operator why its evidence is incomplete.
+func TestCaptureKeepsEveryReasonOnAFailedUnattributedAttempt(t *testing.T) {
+	upstream := &recordingUpstream{status: http.StatusTooManyRequests}
+	server := httptest.NewServer(upstream.handler())
+	t.Cleanup(server.Close)
+	proxyURL, capturePath := startCaptureProxy(t, server.URL)
+
+	// A model but no marker: attributable in shape, unattributable in fact.
+	request, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/messages",
+		strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("proxy status = %d, want the upstream 429", response.StatusCode)
+	}
+
+	lines := readCapture(t, capturePath)
+	if len(lines) != 1 {
+		t.Fatalf("capture lines = %d, want the unattributed attempt recorded: %+v", len(lines), lines)
+	}
+	line := lines[0]
+	if line.Attributed || line.RequestID != "" {
+		t.Fatalf("attempt without a marker claimed an attribution: %+v", line)
+	}
+	if line.Served || line.Status != http.StatusTooManyRequests {
+		t.Fatalf("unattributed attempt = %+v, want served=false and the upstream 429", line)
+	}
+	for _, want := range []string{"no correlation marker", "429"} {
+		if !strings.Contains(line.Error, want) {
+			t.Fatalf("unattributed rejected attempt lost %q: %+v", want, line)
+		}
 	}
 }
 

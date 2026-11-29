@@ -19,10 +19,16 @@
 // Correlation is end to end and independent of the bridge: the gate embeds a
 // unique marker (`qual-<16 hex>`) in the prompt of each request it sends, the
 // agent forwards that prompt to the model, and the proxy recovers the marker
-// from the upstream request body. A request whose body carries no marker is
-// forwarded but NOT recorded — it cannot be attributed to a gate request. When
-// -header is set, a correlation header takes precedence (a deployment that
-// propagates request ids itself can use it).
+// from the upstream request body. When -header is set, a correlation header
+// takes precedence (a deployment that propagates request ids itself can use it).
+//
+// A generation request whose body carries no marker, or whose model cannot be
+// parsed, is still RECORDED (`attributed: false`, with the reason): it proves
+// the agent reached the upstream, so a file with no attributable evidence for a
+// request cannot be mistaken for a request that never left the agent. Such a
+// line is never evidence FOR any request. Requests on a non-generating path
+// (model listing, health) are forwarded and not recorded: they cannot have
+// served an answer.
 //
 // A single gate request may produce MORE THAN ONE generation: an agent that calls
 // a tool makes a second model request carrying the tool result. Each is a
@@ -109,6 +115,13 @@ var generationPaths = []string{
 // captureLine is one recorded upstream generation ATTEMPT. `served` distinguishes
 // an attempt that produced an answer (2xx) from one the upstream rejected or that
 // never arrived: both are recorded so a failure cannot masquerade as silence.
+//
+// `attributed` is the third distinction the gate needs. An attempt that reached
+// the upstream but could not be tied to a gate request (no correlation marker in
+// the body, or a body with no parseable model) is recorded too, with
+// `attributed: false`. Omitting it would make "no evidence for this request" and
+// "nothing ever reached the upstream" indistinguishable — the exact confusion the
+// independent capture exists to prevent.
 type captureLine struct {
 	RequestID string `json:"request_id"`
 	TurnID    string `json:"turn_id,omitempty"`
@@ -120,7 +133,11 @@ type captureLine struct {
 	Status int `json:"status"`
 	// Served is true only for a 2xx upstream answer (a real generation).
 	Served bool `json:"served"`
-	// Error records why a non-served attempt failed.
+	// Attributed is false when this attempt could not be tied to a gate request.
+	// Such a line is never evidence FOR a request; it is evidence that egress
+	// happened without a usable correlation marker.
+	Attributed bool `json:"attributed"`
+	// Error records why a non-served or unattributed attempt failed.
 	Error string `json:"error,omitempty"`
 	At    string `json:"at"`
 }
@@ -236,7 +253,7 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 		line.Status = response.StatusCode
 		line.Served = servedStatus(response.StatusCode)
 		if !line.Served {
-			line.Error = strings.TrimSpace(response.Status)
+			line.Error = joinReason(line.Error, strings.TrimSpace(response.Status))
 		}
 		if err := writer.append(line); err != nil {
 			log.Printf("upstream capture: write capture line: %v", err)
@@ -249,6 +266,8 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxCapturedBody))
 		if err != nil {
 			log.Printf("upstream capture: read request body: %v", err)
+			recordUnattributed(writer, r, provider, http.StatusBadRequest,
+				"request body unreadable: "+err.Error())
 			http.Error(w, "request body unreadable", http.StatusBadRequest)
 			return
 		}
@@ -266,16 +285,24 @@ func proxyHandler(upstream *url.URL, provider, headerName string, pattern *regex
 				requestID = extractMarker(body, pattern)
 			}
 			model := requestModel(body)
-			if requestID != "" && model != "" {
-				line := captureLine{
-					RequestID: requestID,
-					Provider:  provider,
-					Model:     model,
-					Path:      r.URL.Path,
-					At:        writer.now().UTC().Format(time.RFC3339Nano),
-				}
-				r = r.WithContext(withPendingLine(r.Context(), line))
+			// EVERY generation path is recorded, attributable or not. An
+			// attempt the proxy could not attribute is still proof that the
+			// agent reached the upstream, so a zero-attempt file stays meaningful.
+			line := captureLine{
+				RequestID:  requestID,
+				Provider:   provider,
+				Model:      model,
+				Path:       r.URL.Path,
+				Attributed: requestID != "" && model != "",
+				At:         writer.now().UTC().Format(time.RFC3339Nano),
 			}
+			switch {
+			case requestID == "":
+				line.Error = "no correlation marker in the request body"
+			case model == "":
+				line.Error = "request body carries no parseable model field"
+			}
+			r = r.WithContext(withPendingLine(r.Context(), line))
 		}
 		proxy.ServeHTTP(w, r)
 	})
@@ -298,9 +325,41 @@ func recordAttempt(writer *captureWriter, r *http.Request, status int, served bo
 	}
 	line.Status = status
 	line.Served = served
-	line.Error = strings.TrimSpace(reason)
+	line.Error = joinReason(line.Error, strings.TrimSpace(reason))
 	if err := writer.append(line); err != nil {
 		log.Printf("upstream capture: write capture line: %v", err)
+	}
+}
+
+// recordUnattributed writes one generation-path attempt that could not even be
+// inspected (an unreadable body). It is recorded so a request that reached the
+// proxy never disappears from the evidence.
+func recordUnattributed(writer *captureWriter, r *http.Request, provider string, status int, reason string) {
+	if r == nil || !isGenerationPath(r.URL.Path) {
+		return
+	}
+	line := captureLine{
+		Provider: provider,
+		Path:     r.URL.Path,
+		Status:   status,
+		Error:    strings.TrimSpace(reason),
+		At:       writer.now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := writer.append(line); err != nil {
+		log.Printf("upstream capture: write capture line: %v", err)
+	}
+}
+
+// joinReason appends one reason to another without losing either.
+func joinReason(existing, added string) string {
+	existing, added = strings.TrimSpace(existing), strings.TrimSpace(added)
+	switch {
+	case existing == "":
+		return added
+	case added == "":
+		return existing
+	default:
+		return existing + "; " + added
 	}
 }
 

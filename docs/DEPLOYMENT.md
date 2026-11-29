@@ -478,10 +478,14 @@ That proxy is also the natural place for the **independent upstream capture** th
 qualification gate requires (`PB_ACP_QUALIFY_UPSTREAM_CAPTURE`): one JSONL line
 per generation ATTEMPT pairing the request id, the turn id, the provider/model
 the agent actually reached and whether the attempt was served (`served: true`
-only for a 2xx answer). Recording rejected attempts too is what lets the gate
-tell "the agent never tried" from "the upstream refused", and only a served line
-counts as a generation. It is independent evidence precisely because the bridge
-does not write it — the gate refuses a capture file that is the bridge log. A
+only for a 2xx answer) and attributed (`attributed: false` when no correlation
+marker or no parseable model reached the upstream). Recording rejected AND
+unattributed attempts is what lets the gate tell "the agent never tried" from
+"the upstream refused" from "the agent tried and the evidence could not be tied
+to a request"; only a served, attributed line counts as a generation, and the
+capture file must be run-scoped (one fresh file per gate run). It is independent
+evidence precisely because the bridge does not write it — the gate refuses a
+capture file that is the bridge log. A
 runnable producer ships with the gate:
 `internal/e2e/acpqualification/upstreamcapture` (see
 [docs/ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md#runnable-upstream-capture-producer)).

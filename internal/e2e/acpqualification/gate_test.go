@@ -690,3 +690,168 @@ func writeTempCapture(t gateT, lines ...string) string {
 	}
 	return file.Name()
 }
+
+// TestWireGateFixtureTypes pins the exact-type rule: a fixture is only the request
+// it claims when every field it asserts has the JSON type the contract names. A
+// cap sent as 8.0 or "8", a store sent as a string, or a stream sent as a string
+// all change what the request means.
+func TestWireGateFixtureTypes(t *testing.T) {
+	base := acpWireCase{
+		Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified",
+		RequestID: "qual-0123456789abcdef", Streaming: true, Status: http.StatusOK,
+		Request: json.RawMessage(`{"model":"qualified","store":false,"input":"Reply OK","stream":true}`),
+	}
+	if reason := validateWireFixture(base); reason != "" {
+		t.Fatalf("valid fixture rejected: %s", reason)
+	}
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"served Responses without store", `{"model":"qualified","input":"Reply OK","stream":true}`, "store:false"},
+		{"served Responses with store true", `{"model":"qualified","store":true,"input":"Reply OK","stream":true}`, "store:false"},
+		{"store as a string", `{"model":"qualified","store":"false","input":"Reply OK","stream":true}`, "non-boolean store"},
+		{"stream as a string", `{"model":"qualified","store":false,"input":"Reply OK","stream":"true"}`, "non-boolean stream"},
+		{"model as a number", `{"model":7,"store":false,"input":"Reply OK","stream":true}`, "names model"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := base
+			mutated.Request = json.RawMessage(tc.body)
+			reason := validateWireFixture(mutated)
+			if !strings.Contains(reason, tc.want) {
+				t.Fatalf("reason %q does not name %q", reason, tc.want)
+			}
+		})
+	}
+
+	// A rejection fixture MAY omit store: the omitted default (true) is what the
+	// native 400 rejects.
+	rejection := acpWireCase{
+		Name: "responses/omit-store", Endpoint: "/v1/responses", Model: "qualified",
+		RequestID: "qual-0123456789abcdef", Status: http.StatusBadRequest, ExpectNoTurn: true,
+		Request: json.RawMessage(`{"model":"qualified","input":"Reply OK"}`),
+	}
+	if reason := validateWireFixture(rejection); reason != "" {
+		t.Fatalf("an omitted-store rejection fixture was rejected: %s", reason)
+	}
+
+	// The Messages cap must be a positive INTEGER within the fixture cap. 8.0,
+	// "8" and an integer above the cap are all different requests than 8.
+	messages := acpWireCase{
+		Name: "messages/mixed", Endpoint: "/v1/messages", Model: "mixed",
+		RequestID: "qual-0123456789abcdef", Status: http.StatusOK,
+		Request: json.RawMessage(`{"model":"mixed","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	if reason := validateWireFixture(messages); reason != "" {
+		t.Fatalf("valid Messages fixture rejected: %s", reason)
+	}
+	for _, tc := range []struct{ name, body, want string }{
+		{"fractional cap", `{"model":"mixed","max_tokens":8.0,"messages":[{"role":"user","content":"hi"}]}`, "non-integer max_tokens"},
+		{"string cap", `{"model":"mixed","max_tokens":"8","messages":[{"role":"user","content":"hi"}]}`, "non-numeric max_tokens"},
+		{"exponent cap", `{"model":"mixed","max_tokens":8e0,"messages":[{"role":"user","content":"hi"}]}`, "non-integer max_tokens"},
+		{"above the fixture cap", `{"model":"mixed","max_tokens":99,"messages":[{"role":"user","content":"hi"}]}`, "above the fixture cap"},
+		{"non-positive cap", `{"model":"mixed","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`, "non-positive max_tokens"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := messages
+			mutated.Request = json.RawMessage(tc.body)
+			reason := validateWireFixture(mutated)
+			if !strings.Contains(reason, tc.want) {
+				t.Fatalf("reason %q does not name %q", reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestWireGateNativeStopReason pins the stop-reason allow-list: only the values
+// the Messages contract itself emits may appear, because a translated foreign
+// reason ("stop", "length", "tool_calls") is a protocol bug on the Anthropic wire.
+func TestWireGateNativeStopReason(t *testing.T) {
+	for _, native := range nativeAnthropicStopReasons {
+		if !nativeAnthropicStopReason(native) {
+			t.Fatalf("%q should be a native Messages stop reason", native)
+		}
+	}
+	for _, foreign := range []string{"", "stop", "length", "tool_calls", "completed", "failed"} {
+		if nativeAnthropicStopReason(foreign) {
+			t.Fatalf("%q was accepted as a native Messages stop reason", foreign)
+		}
+	}
+
+	h := &acpWireHarness{t: t}
+	stream := strings.Join([]string{
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mixed\",\"content\":[],\"stop_reason\":\"\",\"stop_sequence\":\"\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":\"\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":2}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	}, "")
+	h.requireMessagesNative(acpWireCase{Name: "messages/native-stop", Streaming: true,
+		Status: http.StatusOK, Body: stream}, "mixed")
+	h.expectFailure("messages stream with a translated stop reason", func(n *acpWireHarness) {
+		n.requireMessagesNative(acpWireCase{Name: "messages/translated-stop", Streaming: true,
+			Status: http.StatusOK, Body: strings.Replace(stream, `"stop_reason":"end_turn"`, `"stop_reason":"stop"`, 1)}, "mixed")
+	})
+}
+
+// TestWireGateCaptureIsRunScoped proves the independent capture must belong to
+// THIS run: an attempt recorded for a request the gate never made is stale or
+// foreign evidence, and accepting it would let an earlier run satisfy a
+// served-generation requirement.
+func TestWireGateCaptureIsRunScoped(t *testing.T) {
+	records := []acpWireCase{
+		{Name: "responses/wrapper", RequestID: "qual-aaaa"},
+		{Name: "chat/wrapper", RequestID: "qual-bbbb"},
+	}
+	attributed := true
+	known := []upstreamCapture{
+		{RequestID: "qual-aaaa", Provider: "opencode-go", Model: "glm-5", Status: 200, Served: true, Attributed: &attributed},
+		{Provider: "opencode-go", Model: "glm-5", Status: 200, Served: true}, // unattributed
+	}
+	if reason := validateCaptureRequestIDs(records, known); reason != "" {
+		t.Fatalf("a run-scoped capture was rejected: %s", reason)
+	}
+	foreign := append(append([]upstreamCapture{}, known...),
+		upstreamCapture{RequestID: "qual-cccc", Provider: "opencode-go", Model: "glm-5", Status: 200, Served: true})
+	if reason := validateCaptureRequestIDs(records, foreign); !strings.Contains(reason, "fresh capture file") {
+		t.Fatalf("a capture with a foreign request id was accepted: %q", reason)
+	}
+
+	// An unattributed attempt is counted for diagnosis and is NEVER evidence for
+	// a request: it cannot satisfy a served-generation requirement.
+	if got := unattributedAttempts(known); got != 1 {
+		t.Fatalf("unattributedAttempts = %d, want 1", got)
+	}
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	record := acpWireCase{Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified", RequestID: "qual-aaaa"}
+	entry := &turnEvidence{Dispatch: bridgeTurnLine{
+		Msg: "acp turn dispatch", RequestID: "qual-aaaa", TurnID: "turn-1",
+		RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+		CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+	}}
+	h.expectFailure("unattributed attempt counted as a generation", func(n *acpWireHarness) {
+		n.requireUpstreamCapture(cfg, record, entry, []upstreamCapture{
+			{Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true},
+		}, 1)
+	})
+}
+
+// TestWireGateCaptureLoaderKeepsUnattributedAttempts proves the loader accepts an
+// unattributed line (it proves egress) while refusing a contradiction: a line that
+// claims attribution without a request_id/model.
+func TestWireGateCaptureLoaderKeepsUnattributedAttempts(t *testing.T) {
+	path := writeTempCapture(t,
+		`{"provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true,"error":"no correlation marker in the request body"}`,
+		`{"request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true}`,
+	)
+	captures := loadUpstreamCaptures(t, path)
+	if len(captures) != 2 {
+		t.Fatalf("captures = %d, want the unattributed attempt kept beside the attributed one", len(captures))
+	}
+	if captures[0].attributedAttempt() || !captures[1].attributedAttempt() {
+		t.Fatalf("attribution inference is wrong: %+v", captures)
+	}
+}

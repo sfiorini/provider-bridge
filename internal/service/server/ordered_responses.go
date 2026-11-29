@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"providerbridge/internal/config"
@@ -183,12 +184,13 @@ func (s *Server) renderACPResponses(
 ) {
 	ctx := r.Context()
 	if !req.Stream {
-		s.renderACPResponsesCollection(w, ctx, req, outcome, record, requestStart)
+		s.renderACPResponsesCollection(w, ctx, req, outcome, settlement, record, requestStart)
 		return
 	}
 
 	clientStream, ok := s.adapterRegistry.GetClientStream(config.ProtocolOpenAIResponse)
 	if !ok {
+		settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "no client stream adapter is registered for the Responses inbound"})
 		writeOrderedOpenAIError(w, &orderedError{
 			Kind:    orderedErrTerminal,
 			Status:  http.StatusInternalServerError,
@@ -230,19 +232,46 @@ func (s *Server) renderACPResponses(
 	// reports the requested ID, while billing keeps the actual offer.
 	writer := &modelRewriteWriter{dst: w, transform: rewriteResponsesModelFrames(req.Model)}
 	var finalResponse *openai.Response
+	// openedID is the response id the stream OPENED with, and terminal is the
+	// FIRST terminal that reached the client. A managed stream carries exactly
+	// one terminal: settling on the LAST terminal the adapter emitted would let a
+	// late response.failed contradict a response.completed the consumer already
+	// received (and would bill a delivered answer as a failure).
+	openedID := ""
 	terminal := ""
 	// clientGone records that the destination rejected a write: a downstream
 	// disconnect must never penalize member health.
 	clientGone := false
 	for event := range stream.Chan() {
-		switch event.Event {
-		case "response.completed", "response.incomplete", "response.failed":
-			// The LAST terminal wins: response.failed may follow a lifecycle
-			// sequence that was already forwarded.
-			terminal = event.Event
-			if lifecycle, ok := event.Data.(openai.ResponseLifecycleEvent); ok {
-				captured := lifecycle.Response
-				finalResponse = &captured
+		if terminal != "" {
+			// Nothing may follow the single terminal of a managed stream.
+			continue
+		}
+		lifecycle, isLifecycle := event.Data.(openai.ResponseLifecycleEvent)
+		if isLifecycle {
+			if id := strings.TrimSpace(lifecycle.Response.ID); id != "" && openedID == "" {
+				openedID = id
+			}
+		}
+		terminalEvent := event.Event == "response.completed" ||
+			event.Event == "response.incomplete" || event.Event == "response.failed"
+		if terminalEvent && isLifecycle {
+			captured := lifecycle.Response
+			finalResponse = &captured
+		}
+		if terminalEvent && event.Event != "response.failed" {
+			// A success terminal must be the snapshot its event type promises and
+			// must name THIS stream's response: an undecodable or foreign terminal
+			// is never forwarded, and the stream is closed with ONE native failure.
+			if message, ok := validateResponsesLifecycle(event.Event, finalResponse, openedID); !ok {
+				settlement.Fail(&attemptFailure{Kind: failureTransient, Message: message})
+				writePostCommitFailure(w, message)
+				drainResponsesStream(stream)
+				record.Error = map[string]string{"stage": "acp_terminal", "message": message}
+				s.writeTrace(record)
+				s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
+					requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error", message)
+				return
 			}
 		}
 		if err := writeSSE(writer, event); err != nil {
@@ -250,6 +279,14 @@ func (s *Server) renderACPResponses(
 			clientGone = true
 			break
 		}
+		if terminalEvent {
+			terminal = event.Event
+		}
+	}
+	if clientGone {
+		// The adapter goroutine blocks on its output channel until someone reads
+		// it; draining lets the handler finish instead of leaking it.
+		drainResponsesStream(stream)
 	}
 	switch terminal {
 	case "response.completed", "response.incomplete":
@@ -315,11 +352,14 @@ func (s *Server) renderACPResponsesCollection(
 	ctx context.Context,
 	req openai.ResponsesRequest,
 	outcome *coreUpstreamOutcome,
+	settlement *healthSettlement,
 	record mbtrace.Record,
 	requestStart time.Time,
 ) {
 	clientAdapter, ok := s.adapterRegistry.GetClient(config.ProtocolOpenAIResponse)
 	if !ok || outcome.CoreResp == nil {
+		settlement.Fail(&attemptFailure{Kind: failureInternal,
+			Message: "no client adapter is registered for the Responses inbound"})
 		writeOrderedOpenAIError(w, &orderedError{
 			Kind:    orderedErrTerminal,
 			Status:  http.StatusInternalServerError,
@@ -329,6 +369,8 @@ func (s *Server) renderACPResponsesCollection(
 	}
 	rendered, err := clientAdapter.FromCoreResponse(ctx, outcome.CoreResp)
 	if err != nil {
+		settlement.Fail(&attemptFailure{Kind: failureInternal,
+			Message: "the ACP result could not be rendered as a Response"})
 		writeOrderedOpenAIError(w, &orderedError{
 			Kind:    orderedErrTerminal,
 			Status:  http.StatusBadGateway,
@@ -341,6 +383,10 @@ func (s *Server) renderACPResponsesCollection(
 	record.OpenAIResponse = rendered
 	s.writeTrace(record)
 	writeJSON(w, http.StatusOK, rendered)
+	// A buffered attempt settles once its body reached the writer (the whole body
+	// was validated before rendering); the call is a no-op when no settlement is
+	// outstanding.
+	settlement.Success()
 	usage, reported := outcome.ReportedUsage()
 	s.recordACPCompletion(req.Model, outcome, usage, reported, requestStart)
 }
@@ -440,4 +486,37 @@ func stageLimitFor(protocol stageProtocol, base int) int {
 		return 32 << 20
 	}
 	return base
+}
+
+// validateResponsesLifecycle validates a success terminal the ACP renderer is
+// about to forward: the snapshot its event type promises, no error, a response
+// id, and the SAME id the stream opened with. It returns the reason a terminal is
+// not a validated success.
+func validateResponsesLifecycle(eventType string, response *openai.Response, openedID string) (string, bool) {
+	if response == nil {
+		return "terminal frame carried no Response object", false
+	}
+	if response.Error != nil && response.Error.Message != "" {
+		return response.Error.Message, false
+	}
+	want := strings.TrimPrefix(eventType, "response.")
+	if response.Status != want {
+		return fmt.Sprintf("terminal %s carried status %q", eventType, response.Status), false
+	}
+	if strings.TrimSpace(response.ID) == "" {
+		return fmt.Sprintf("terminal %s carried no response id", eventType), false
+	}
+	if openedID != "" && response.ID != openedID {
+		return fmt.Sprintf("terminal named response %q, want the opened %q", response.ID, openedID), false
+	}
+	return "", true
+}
+
+// drainResponsesStream reads and discards an abandoned Responses stream so the
+// adapter goroutine can finish instead of blocking on a full channel.
+func drainResponsesStream(stream *openai.OpenAIStreamResult) {
+	go func() {
+		for range stream.Chan() {
+		}
+	}()
 }

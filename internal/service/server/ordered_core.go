@@ -27,6 +27,12 @@ import (
 // executeOrderedCoreUpstream runs one managed wrapper request for the Messages
 // and Chat inbounds. It returns either a committed Core result (complete
 // response or event stream) or an aggregate terminal error.
+//
+// A committed STREAM also returns a healthSettlement: the commit is not the
+// outcome, so the renderer that owns the consumer wire settles health exactly
+// once, after it knows whether a terminal was actually delivered. The settlement
+// holds the attempt's half-open probe lease until then (or until a disconnect
+// abandons it).
 func (s *Server) executeOrderedCoreUpstream(
 	ctx context.Context,
 	snap *runtime.ConfigSnapshot,
@@ -36,12 +42,12 @@ func (s *Server) executeOrderedCoreUpstream(
 	sess *session.Session,
 	inbound inboundWire,
 	rawBody []byte,
-) (*coreUpstreamOutcome, *orderedError) {
+) (*coreUpstreamOutcome, *healthSettlement, *orderedError) {
 	rt := s.orderedRuntimeFor()
 	plan := s.planOrderedAttempt(snap, inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream, Core: coreReq, RawBody: rawBody})
 
 	var committed *coreUpstreamOutcome
-	_, orderedErr := s.coordinate(ctx, plan, func(attemptCtx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
+	orderedOutcome, orderedErr := s.coordinate(ctx, plan, func(attemptCtx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
 		// Fresh request copy and cancellation scope per attempt.
 		attemptReq := cloneCoreRequest(coreReq)
 		single := &provider.ResolvedRoute{Explicit: true, Candidates: []provider.ProviderCandidate{member.Candidate}}
@@ -70,13 +76,26 @@ func (s *Server) executeOrderedCoreUpstream(
 		// Price the completion through the snapshot this request resolved
 		// against, never a revision that landed while the turn was running.
 		outcome.PricingMgr = plan.snapshotManager()
-		return s.stageCoreOutcome(attemptCtx, outcome, rt, &committed)
+		committedNow, failure := s.stageCoreOutcome(attemptCtx, outcome, rt, &committed)
+		if committedNow && failure == nil && outcome.CoreEvents != nil {
+			// The attempt committed a Core STREAM: the consumer's terminal has not
+			// been rendered yet, so the renderer that owns that wire settles health
+			// exactly once after it knows what was actually delivered. Reporting
+			// success at the commit would clear a cooldown (and bill a completion)
+			// for a turn that may still die unterminated.
+			markAttemptHealthDeferred(attemptCtx)
+		}
+		return committedNow, failure
 	})
 
 	if orderedErr != nil {
-		return nil, orderedErr
+		return nil, nil, orderedErr
 	}
-	return committed, nil
+	var settlement *healthSettlement
+	if orderedOutcome != nil {
+		settlement = orderedOutcome.Settlement
+	}
+	return committed, settlement, nil
 }
 
 // executeCoreMember runs one HTTP Core member (anthropic or openai-chat).

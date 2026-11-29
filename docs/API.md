@@ -279,8 +279,17 @@ Details from `FromCoreStream`:
   synthesizer may emit the complete arguments in a single `input_json_delta`.
 - `message_delta` carries `delta.stop_reason`, `delta.stop_sequence` and a
   `usage` object with `output_tokens` — always present, because the SDK schema
-  requires it; unknown counts are estimates (see above). A stream carries
-  exactly one `message_delta` and one `message_stop`.
+  requires it; unknown counts are estimates (see above). It also repeats the
+  measured `input_tokens`/`cache_read_input_tokens` from `message_start`: an
+  upstream's delta reports output tokens only, so rendering the delta from its
+  own report alone would make the last usage object a consumer reads claim a
+  zero-token prompt. A stream carries exactly one `message_delta` and one
+  `message_stop`.
+- A turn is only a delivered success when BOTH `message_delta` (with a stop
+  reason) and `message_stop` reached the client. A stream that ends earlier is
+  closed with the `error` event and is accounted as a failure.
+- Upstream `"usage": null` is treated as ABSENT usage, not as a measured
+  all-zero report.
 - Errors use the Anthropic error shape `{"type":"error","error":{"type":...,"message":...}}`.
 
 ---

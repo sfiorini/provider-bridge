@@ -342,7 +342,17 @@ ACP member served, the gate requires:
   request, EVERY served line naming the qualified `provider/model` and, when
   present, the same `turn_id`. The capture records every attempt, including a
   rejected one, so a failed attempt is never counted as a generation: the gate
-  requires `served: true` (a 2xx answer) for the qualified pair.
+  requires `served: true` (a 2xx answer) for the qualified pair. An
+  `attributed: false` attempt is never counted for any request;
+- an exact-fixture check before the recorded evidence is trusted: the request
+  must carry the model and streaming mode the case claims with their exact JSON
+  types, a served `/v1/responses` case must have sent `store: false`
+  explicitly, and a Messages case must carry an integer `max_tokens` within the
+  fixture cap (8). An `8.0`, `"8"` or `8e0` cap is a different request, not a
+  variant;
+- native Messages stop reasons only (`end_turn`, `max_tokens`, `stop_sequence`,
+  `tool_use`, `pause_turn`, `refusal`) in both collected and streamed bodies: a
+  translated reason (`stop`, `length`, `tool_calls`) is a protocol bug.
 
 A turn may generate more than once (the model asks for a tool and a second model
 request carries the result). The MCP fixture therefore also requires a SECOND
@@ -396,7 +406,7 @@ its evidence is trusted: the recorded request must name the case's model, carry
 | `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
 | `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to, in `provider/model` form (the gate splits it to check independent upstream evidence) |
 | `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
-| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress — use the shipped producer below, never the bridge log. One line per generation ATTEMPT: `{"request_id","turn_id","provider","model","path","status","served","at"}`; `served` is true only for a 2xx answer, so a rejected or unreachable attempt is visible without being counted as a generation. It is the independent record of which provider/model generated each answer |
+| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress — use the shipped producer below, never the bridge log, and use a **fresh file per run**. One line per generation ATTEMPT: `{"request_id","turn_id","provider","model","path","status","served","attributed","error","at"}`; `served` is true only for a 2xx answer and `attributed` is false when the attempt could not be tied to a request (it is recorded anyway, so missing evidence is visible rather than absent). It is the independent record of which provider/model generated each answer |
 | `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | the fixture's **evidence** endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}`. It requires the bearer token below and should be a private address the agent cannot reach |
 | `PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN` | the evidence bearer token (`PB_MCP_FIXTURE_EVIDENCE_TOKEN` on the fixture). The gate first proves an unauthenticated read is refused |
 | `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt that asks for the tool's output and contains **no** nonce |
@@ -513,11 +523,24 @@ Correlation is end to end and needs no cooperation from the bridge: the gate
 embeds a unique `qual-<16 hex>` token in the prompt of every fixture request,
 the agent forwards that prompt upstream, and the proxy recovers the token from
 the request body (or from `-header <name>` when a deployment propagates request
-ids itself). A request without a token, without a parseable `model`, or on a
-non-generating path is forwarded and NOT recorded — an unattributable request
-must never look like evidence. Every attributable attempt IS recorded, including
-one the upstream rejected (HTTP 4xx/5xx) or that never reached it (the proxy's
-own 502): the line carries `status`, `served: false` and the reason. Because a
+ids itself).
+
+EVERY generation attempt is recorded, and each line says which of three things
+it is:
+
+| `served` | `attributed` | Meaning |
+|---|---|---|
+| `true` | `true` | a real generation, tied to a gate request |
+| `false` | `true` | an attempt for a gate request that produced no answer (`status`, `error`) |
+| any | `false` | an attempt that could **not** be tied to a request: no correlation marker, no parseable `model`, or an unreadable body |
+
+Unattributed lines are never evidence FOR a request, but they are recorded on
+purpose: without them "this request has no upstream evidence" and "nothing ever
+reached the upstream" would be indistinguishable. The gate reports them in a
+failure message and rejects a capture that contains attempts for a request the
+run never made — the file must be **run-scoped** (point the proxy at a fresh
+file, or truncate it, before each run). A non-generating path (model listing,
+health check) is still never recorded: it cannot have served an answer. Because a
 tool round trip issues a second model request, one gate request can legitimately
 produce several lines with the same `request_id`; the proxy appends one line per
 attempt.

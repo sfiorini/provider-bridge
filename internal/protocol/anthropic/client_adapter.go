@@ -525,11 +525,35 @@ func (r *AnthropicStreamResult) Buffer() []any {
 // deltaUsage renders the message_delta usage object. The field is required by the
 // SDK schema, so it is always rendered: a measured report keeps its counts, and
 // no report at all renders the required integers as an estimate.
-func deltaUsage(measured *format.CoreUsage) *Usage {
-	usage := coreWireUsage(measured)
-	if measured != nil && measured.Reported {
-		usage.Reported = true
+//
+// The delta report and the message_start report are merged, because they measure
+// different halves of the same turn: an Anthropic upstream's message_delta
+// carries OUTPUT tokens only, while the prompt count was already reported on
+// message_start. Rendering the delta from its own report alone would erase the
+// input count a consumer reads from the last usage object it received.
+func deltaUsage(start, measured *format.CoreUsage) *Usage {
+	merged := format.CoreUsage{}
+	outputMeasured := false
+	if measured != nil && measured.Present() {
+		merged = *measured
+		outputMeasured = measured.Reported
 	}
+	inputMeasured := false
+	switch {
+	case measured != nil && measured.Present() && (measured.InputTokens != 0 || measured.CachedInputTokens != 0):
+		// The report measured the prompt too: it wins over the opening count.
+		inputMeasured = measured.Reported
+	case start != nil && start.Present():
+		// The delta reported output only: keep the measured opening input counts
+		// so the delta object does not read as a zero-token prompt.
+		merged.InputTokens = start.InputTokens
+		merged.CachedInputTokens = start.CachedInputTokens
+		inputMeasured = start.Reported
+	default:
+		inputMeasured = measured != nil && measured.Reported
+	}
+	usage := coreWireUsage(&merged)
+	usage.Reported = outputMeasured && inputMeasured
 	usage.Estimated = !usage.Reported
 	return &usage
 }
@@ -784,7 +808,7 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(pendingStopReason, "", false)},
-					Usage: deltaUsage(measured),
+					Usage: deltaUsage(startUsage, measured),
 				})
 			}
 
@@ -806,7 +830,7 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(stop, "", false)},
-					Usage: deltaUsage(measured),
+					Usage: deltaUsage(startUsage, measured),
 				})
 			}
 			send(StreamEvent{Type: "message_stop"})
@@ -819,7 +843,7 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: "max_tokens"},
-					Usage: deltaUsage(measured),
+					Usage: deltaUsage(startUsage, measured),
 				})
 			}
 			send(StreamEvent{Type: "message_stop"})

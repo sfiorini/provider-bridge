@@ -138,6 +138,80 @@ func (s *Server) inboundErrorCompletion(modelAlias string, requestStart time.Tim
 	s.onRequestCompleted(modelAlias, "", "", requestStart, zeroUsage("inbound", "none"), 0, "error", errMsg)
 }
 
+// inboundStreamVerdict reports what the consumer ACTUALLY received on a
+// streamed inbound. A commit only proves bytes were staged and flushed; it says
+// nothing about whether the turn reached a validated terminal.
+type inboundStreamVerdict struct {
+	// Terminal names the validated success terminal that reached the client
+	// ("message_stop", "finish_reason"), or "" when none did.
+	Terminal string
+	// Failed records that an upstream failure envelope was delivered.
+	Failed bool
+	// ClientGone records that the destination rejected a write: nothing more
+	// could be delivered, and a downstream disconnect never penalizes health.
+	ClientGone bool
+	// Message is the failure detail, when the upstream supplied one.
+	Message string
+}
+
+// failed reports whether the turn must be accounted as a failure.
+func (v inboundStreamVerdict) failed() bool {
+	return v.ClientGone || v.Failed || v.Terminal == ""
+}
+
+// settleInboundStream settles one committed stream attempt exactly once, from
+// the only evidence that exists: the terminal the consumer received.
+//
+//   - client gone  → the probe lease is released and NOTHING is recorded: a
+//     disconnect is not evidence about the upstream;
+//   - failure or no terminal → the offer cools and the completion is an error;
+//   - validated success terminal → health clears and the measured usage bills.
+//
+// A nil settlement (the single-provider path) only affects completion
+// accounting, which must still never report a failed turn as a success.
+func (s *Server) settleInboundStream(
+	modelAlias string,
+	outcome *coreUpstreamOutcome,
+	settlement *healthSettlement,
+	verdict inboundStreamVerdict,
+	usage format.CoreUsage,
+	reported bool,
+	requestStart time.Time,
+	stream bool,
+) {
+	switch {
+	case verdict.ClientGone:
+		settlement.Abandon()
+		s.inboundStreamFailureCompletion(modelAlias, outcome, requestStart,
+			"client disconnected before the terminal was delivered")
+	case verdict.Failed || verdict.Terminal == "":
+		message := verdict.Message
+		if message == "" {
+			message = "upstream stream ended without a terminal event"
+		}
+		settlement.Fail(&attemptFailure{Kind: failureTransient, Message: message})
+		s.inboundStreamFailureCompletion(modelAlias, outcome, requestStart, message)
+	default:
+		settlement.Success()
+		s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, stream)
+	}
+}
+
+// inboundStreamFailureCompletion records a streamed turn the consumer saw fail.
+// Its usage is never billed: a turn that never delivered a validated terminal is
+// not a completion, so its counts cannot be attributed to a delivered answer.
+func (s *Server) inboundStreamFailureCompletion(modelAlias string, outcome *coreUpstreamOutcome, requestStart time.Time, message string) {
+	protocol := "inbound"
+	upstreamModel, providerKey := "", ""
+	if outcome != nil {
+		protocol = outcome.Preferred.Protocol
+		upstreamModel = outcome.Preferred.UpstreamModel
+		providerKey = outcome.Preferred.ProviderKey
+	}
+	s.onRequestCompleted(modelAlias, upstreamModel, providerKey, requestStart,
+		zeroUsage(protocol, "none"), 0, "error", message)
+}
+
 // ============================================================================
 // Anthropic Messages inbound
 // ============================================================================
@@ -210,12 +284,13 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	var outcome *coreUpstreamOutcome
+	var settlement *healthSettlement
 	if orderedDispatchRequired(route) {
 		// Managed ordered route: the coordinator owns member selection, retry,
 		// the commit boundary and the aggregate terminal error. An ACP-only
 		// route is ineligible for Messages and yields the native 400 naming
 		// max_tokens.
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundMessages, nil)
+		orderedOutcome, orderedSettlement, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundMessages, nil)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
@@ -224,6 +299,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		outcome = orderedOutcome
+		settlement = orderedSettlement
 	} else {
 		outcome, err = s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
 		if err != nil {
@@ -239,23 +315,26 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if anthReq.Stream {
 		streamAdapter, ok := s.adapterRegistry.GetClientStream(anthropic.ClientProtocolID)
 		if !ok {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "inbound stream adapter not available"})
 			writeAnthropicError(w, http.StatusInternalServerError, "api_error", "inbound stream adapter not available")
 			s.inboundErrorCompletion(modelAlias, requestStart, "client_stream_adapter")
 			return
 		}
 		streamAny, err := streamAdapter.FromCoreStream(r.Context(), coreReq, outcome.CoreEvents)
 		if err != nil {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "response rendering failed: " + err.Error()})
 			writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
 			s.inboundErrorCompletion(modelAlias, requestStart, "from_core_stream")
 			return
 		}
 		streamResult, ok := streamAny.(*anthropic.AnthropicStreamResult)
 		if !ok {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "unexpected stream result type"})
 			writeAnthropicError(w, http.StatusInternalServerError, "api_error", "unexpected stream result type")
 			s.inboundErrorCompletion(modelAlias, requestStart, "stream_type")
 			return
 		}
-		usage := s.writeAnthropicSSE(w, r, streamResult, record, outcome, publicModel)
+		usage, verdict := s.writeAnthropicSSE(w, r, streamResult, record, outcome, publicModel)
 		// The Anthropic wire always carries a usage object, so the rendered
 		// counts cannot say whether the upstream measured anything. The Core
 		// stream is the evidence: an upstream that omitted usage (or an ACP turn
@@ -268,7 +347,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			usage = format.CoreUsage{}
 		}
 		reported = reported && !outcome.OmitUsage
-		s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, true)
+		s.settleInboundStream(modelAlias, outcome, settlement, verdict, usage, reported, requestStart, true)
 		return
 	}
 
@@ -276,12 +355,14 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		log.Error("failed to convert response", "error", err)
 		record.Error = traceError("from_core_response", err)
+		settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "response rendering failed: " + err.Error()})
 		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
 		s.inboundErrorCompletion(modelAlias, requestStart, "from_core_response")
 		return
 	}
 	msgResp, ok := respAny.(*anthropic.MessageResponse)
 	if !ok {
+		settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "unexpected response type"})
 		writeAnthropicError(w, http.StatusInternalServerError, "api_error", "unexpected response type")
 		s.inboundErrorCompletion(modelAlias, requestStart, "response_type")
 		return
@@ -303,6 +384,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		usage = outcome.CoreResp.Usage
 		reported = usage.Present()
 	}
+	// A buffered (non-streaming) attempt settles health at its commit: the whole
+	// body was validated before it was rendered.
+	settlement.Success()
 	s.recordInboundCompletion(modelAlias, outcome, usage, reported && !outcome.OmitUsage, requestStart, false)
 }
 
@@ -329,8 +413,9 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": estimate})
 }
 
-// writeAnthropicSSE writes the Anthropic SSE stream and returns the final
-// usage extracted from the stream events.
+// writeAnthropicSSE writes the Anthropic SSE stream and returns the final usage
+// extracted from the stream events plus the verdict on what the consumer
+// actually received.
 func (s *Server) writeAnthropicSSE(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -338,17 +423,50 @@ func (s *Server) writeAnthropicSSE(
 	record mbtrace.Record,
 	outcome *coreUpstreamOutcome,
 	publicModel string,
-) format.CoreUsage {
+) (format.CoreUsage, inboundStreamVerdict) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
+	verdict := inboundStreamVerdict{}
+	// A success terminal is only delivered when BOTH halves of the Anthropic end
+	// of turn reached the client: the message_delta carrying the stop reason and
+	// the message_stop frame. Either one alone is a truncated stream.
+	sawStopReason, sawStop := false, false
 	for ev := range result.Chan() {
 		applyAnthropicPublicModel(publicModel, &ev)
+		if verdict.Terminal != "" {
+			// Nothing follows the validated terminal of a managed stream.
+			continue
+		}
+		if ev.Type == "error" {
+			verdict.Failed = true
+			if ev.Error != nil && ev.Error.Message != "" {
+				verdict.Message = ev.Error.Message
+			}
+		}
 		if err := writeSSE(w, openai.StreamEvent{Event: ev.Type, Data: ev}); err != nil {
 			slog.Default().Warn("SSE write failed; aborting stream", "error", err)
+			verdict.ClientGone = true
 			break
 		}
+		switch ev.Type {
+		case "message_delta":
+			if ev.Delta.StopReason != "" {
+				sawStopReason = true
+			}
+		case "message_stop":
+			sawStop = true
+		}
+		if sawStop && sawStopReason {
+			verdict.Terminal = "message_stop"
+		}
+	}
+	if verdict.ClientGone {
+		// The adapter goroutine blocks on its output channel until someone reads
+		// it; draining lets FinalUsage/Buffer finish instead of hanging the
+		// handler after a disconnected client.
+		drainAnthropicStream(result)
 	}
 
 	finalUsage := result.FinalUsage()
@@ -375,7 +493,16 @@ func (s *Server) writeAnthropicSSE(
 		record.AnthropicStreamEvents = anthBuf
 	}
 
-	return coreUsage
+	return coreUsage, verdict
+}
+
+// drainAnthropicStream reads and discards an abandoned client stream so the
+// adapter goroutine can finish instead of blocking on a full channel.
+func drainAnthropicStream(result *anthropic.AnthropicStreamResult) {
+	go func() {
+		for range result.Chan() {
+		}
+	}()
 }
 
 // cacheChatStreamReasoning extracts reasoning + tool call ids from the chat
@@ -505,8 +632,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var outcome *coreUpstreamOutcome
+	var settlement *healthSettlement
 	if orderedDispatchRequired(route) {
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundChat, body)
+		orderedOutcome, orderedSettlement, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundChat, body)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
@@ -515,6 +643,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		outcome = orderedOutcome
+		settlement = orderedSettlement
 	} else {
 		outcome, err = s.executeCoreUpstream(r.Context(), coreReq, route, modelAlias, sess)
 		if err != nil {
@@ -533,6 +662,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if chatReq.Stream {
 		streamAdapter, ok := s.adapterRegistry.GetClientStream(chat.ClientProtocolID)
 		if !ok {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "inbound stream adapter not available"})
 			payload := openai.ErrorResponse{Error: openai.ErrorObject{
 				Message: "inbound stream adapter not available", Type: "server_error",
 			}}
@@ -542,6 +672,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		streamAny, err := streamAdapter.FromCoreStream(r.Context(), coreReq, outcome.CoreEvents)
 		if err != nil {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "response rendering failed: " + err.Error()})
 			payload := openai.ErrorResponse{Error: openai.ErrorObject{
 				Message: err.Error(), Type: "server_error", Code: "conversion_error",
 			}}
@@ -551,6 +682,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		streamResult, ok := streamAny.(*chat.ChatClientStreamResult)
 		if !ok {
+			settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "unexpected stream result type"})
 			payload := openai.ErrorResponse{Error: openai.ErrorObject{
 				Message: "unexpected stream result type", Type: "server_error",
 			}}
@@ -558,7 +690,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.inboundErrorCompletion(modelAlias, requestStart, "stream_type")
 			return
 		}
-		usage, reported := s.writeChatSSE(w, streamResult, record, publicModel)
+		usage, reported, verdict := s.writeChatSSE(w, streamResult, record, publicModel)
 		if s.tracer != nil && s.tracer.Enabled() && outcome.ProviderBuf != nil {
 			var providerChunks []chat.ChatStreamChunk
 			for _, raw := range outcome.ProviderBuf() {
@@ -571,7 +703,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.cacheChatStreamReasoning(outcome, r)
-		s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, true)
+		s.settleInboundStream(modelAlias, outcome, settlement, verdict, usage, reported, requestStart, true)
 		return
 	}
 
@@ -579,6 +711,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Error("failed to convert response", "error", err)
 		record.Error = traceError("from_core_response", err)
+		settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "response rendering failed: " + err.Error()})
 		payload := openai.ErrorResponse{Error: openai.ErrorObject{
 			Message: err.Error(), Type: "server_error", Code: "conversion_error",
 		}}
@@ -588,6 +721,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	chatResp, ok := respAny.(*chat.ChatResponse)
 	if !ok {
+		settlement.Fail(&attemptFailure{Kind: failureInternal, Message: "unexpected response type"})
 		payload := openai.ErrorResponse{Error: openai.ErrorObject{
 			Message: "unexpected response type", Type: "server_error",
 		}}
@@ -608,6 +742,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if chatResp.Usage != nil {
 		usage = chatUsageToCore(chatResp.Usage)
 	}
+	// A buffered (non-streaming) attempt settles health at its commit: the whole
+	// body was validated before it was rendered.
+	settlement.Success()
 	s.recordInboundCompletion(modelAlias, outcome, usage, chatResp.Usage != nil, requestStart, false)
 }
 
@@ -630,19 +767,21 @@ func chatUsageToCore(usage *chat.Usage) format.CoreUsage {
 }
 
 // writeChatSSE writes the Chat Completions SSE stream and returns the final
-// usage extracted from the stream chunks.
+// usage, whether it was reported, and the verdict on what the consumer actually
+// received.
 func (s *Server) writeChatSSE(
 	w http.ResponseWriter,
 	result *chat.ChatClientStreamResult,
 	record mbtrace.Record,
 	publicModel string,
-) (format.CoreUsage, bool) {
+) (format.CoreUsage, bool, inboundStreamVerdict) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
 	var usage format.CoreUsage
 	reported := false
+	verdict := inboundStreamVerdict{}
 	for chunk := range result.Chan() {
 		chunk = applyChatPublicModel(publicModel, chunk)
 		// Accounting uses the measured usage whether or not the caller asked for
@@ -655,22 +794,42 @@ func (s *Server) writeChatSSE(
 			usage = chatUsageToCore(recorded)
 			reported = true
 		}
+		if chunk.Error != nil {
+			verdict.Failed = true
+			if chunk.Error.Message != "" {
+				verdict.Message = chunk.Error.Message
+			}
+		}
 		payload, err := json.Marshal(chunk)
 		if err != nil {
 			continue
 		}
 		if _, err := w.Write([]byte("data: " + string(payload) + "\n\n")); err != nil {
 			slog.Default().Warn("SSE write failed; aborting stream", "error", err)
+			verdict.ClientGone = true
 			break
 		}
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != "" {
+				verdict.Terminal = "finish_reason"
+			}
+		}
 	}
-	// Terminal marker required by the Chat Completions streaming protocol.
-	_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if verdict.ClientGone {
+		drainChatStream(result)
+	}
+	// Terminal marker required by the Chat Completions streaming protocol. It is
+	// NOT a success signal: a stream that carried an error envelope or never
+	// delivered a finish_reason ends without it, so a client cannot mistake a
+	// failed turn for a completed one.
+	if !verdict.failed() {
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 	}
 
 	// Trace capture.
@@ -684,5 +843,14 @@ func (s *Server) writeChatSSE(
 		record.ChatStreamEvents = chatBuf
 	}
 
-	return usage, reported
+	return usage, reported, verdict
+}
+
+// drainChatStream reads and discards an abandoned client stream so the adapter
+// goroutine can finish instead of blocking on a full channel.
+func drainChatStream(result *chat.ChatClientStreamResult) {
+	go func() {
+		for range result.Chan() {
+		}
+	}()
 }
