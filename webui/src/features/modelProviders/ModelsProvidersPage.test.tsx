@@ -932,3 +932,37 @@ async function submitMaterialForm(container: ParentNode, submitLabel: string) {
     });
   }
 }
+
+test("ACP enrollment uses a write-only key and reports invalid credentials", async () => {
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(configGraphFixture());
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ error: { code: "credential_rejected", message: "Invalid key" } }), { status: 400, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />);
+  await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" });
+  expect(region.querySelector('md-outlined-text-field[label="API key"]')).toHaveAttribute("spellcheck", "false");
+  expect(screen.getByText(/cannot carry tools/)).toBeInTheDocument();
+  setMaterialTextFieldValue(getMaterialTextField(region, "Provider ID"), "agent");
+  setMaterialTextFieldValue(getMaterialTextField(region, "API key"), "bad-key");
+  fireEvent.click(getMaterialButton(region, "Enroll and test key"));
+  expect(await screen.findByText("Invalid key")).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith("/api/v1/acp/providers/agent/enroll", expect.objectContaining({ method: "POST", body: expect.stringContaining('"secret":"bad-key"') }));
+  expect(getMaterialTextField(region, "API key").value).toBe("");
+});
+
+test("ACP discovery refresh retains enabled offers and flags disappeared selections", async () => {
+  const base = configGraphFixture();
+  const provider = base.resources.find(r => r.kind === "provider")!;
+  const offer = base.resources.find(r => r.kind === "provider_offer")!;
+  const graph = configGraphFixture({ resources: [...base.resources, { ...provider, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner", profile_id: "opencode", credential_instance: "agent", credential_version: 1 } } }, { ...offer, id: "agent/model", value: { model: "model", enabled: true } }] });
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ probe: { modelOptions: [{ value: "new/model" }], prompt: { outcome: "success" } }, disappeared: ["model"] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />);
+  await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" });
+  const select = getMaterialSelect(region, "ACP provider");
+  act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "agent" }); select.dispatchEvent(new Event("change")); });
+  fireEvent.click(getMaterialButton(region, "Test and discover"));
+  expect(await screen.findByText(/Previously enabled offers no longer discovered: model/)).toBeInTheDocument();
+  expect(screen.getByText(/agent\/model — enabled/)).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith("/api/v1/acp/runners/runner/probe", expect.objectContaining({ body: expect.stringContaining('"instanceId":"agent"') }));
+});

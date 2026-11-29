@@ -308,4 +308,15 @@ export const sharedResourceStyles = `  .metric-card,
     --md-icon-button-focus-state-layer-opacity: 0.12;
   }
 
+
+  .acp-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+    gap: 12px;
+    margin-block: 16px;
+  }
+  .acp-fields md-outlined-text-field { width: 100%; }
+  [aria-label="ACP management"] > md-outlined-button,
+  [aria-label="Ordered wrappers"] md-outlined-button { margin: 4px; }
+  [aria-label="Ordered wrappers"] li { margin-block: 8px; }
 `;

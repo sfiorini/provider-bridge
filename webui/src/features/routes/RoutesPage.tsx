@@ -1,3 +1,4 @@
+import { OrderedRoutes } from "./OrderedRoutes";
 import { useState } from "react";
 import { LoadingState } from "../../components/LoadingState";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -51,6 +52,8 @@ export function RoutesPage() {
           ))}
         </div>
       </section>
+
+      <OrderedRoutes graph={graph.data} />
 
       {editing ? (
         <ResourceEditorDialog

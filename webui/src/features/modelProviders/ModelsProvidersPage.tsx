@@ -1,3 +1,4 @@
+import { ACPManagement } from "./ACPManagement";
 import { useMemo, useState } from "react";
 import { LoadingState } from "../../components/LoadingState";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -62,6 +63,8 @@ export function ModelsProvidersPage() {
           ))}
         </div>
       </section>
+
+      <ACPManagement graph={graph.data} />
 
       {unmatchedOffers.length > 0 ? (
         <section className="resource-section" aria-labelledby="offers-heading">

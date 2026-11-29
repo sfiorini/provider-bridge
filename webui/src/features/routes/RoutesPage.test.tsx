@@ -317,3 +317,21 @@ async function openRouteEditor() {
   await userEvent.click(getOutlinedButton(document, "Edit Route primary"));
 }
 
+
+test("ordered wrapper preserves disabled members, reorders and reports save conflicts", async () => {
+  const base = configGraphFixture();
+  const route = base.resources.find(r => r.kind === "route")!;
+  const offer = base.resources.find(r => r.kind === "provider_offer")!;
+  const graph = configGraphFixture({ resources: [...base.resources, { ...offer, id: "other/slow", value: { ...offer.value, enabled: false } }, { ...route, id: "wrapper", value: { members: [{ provider: "anthropic", model: "claude-sonnet" }, { provider: "other", model: "slow" }] } }] });
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
+  const patch = vi.spyOn(configGraph, "patchConfigGraph").mockResolvedValue({ result: "revisionConflict", revision: "rev-2" });
+  renderWithConsoleProviders(<RoutesPage />);
+  await screen.findByText("Ordered wrappers");
+  const select = getMaterialSelect(document, "Wrapper");
+  act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "wrapper" }); select.dispatchEvent(new Event("change")); });
+  expect(screen.getByText(/other\/slow \(disabled\)/)).toBeInTheDocument();
+  fireEvent.click(getMaterialOutlinedButton(document, /Move other\/slow up/));
+  fireEvent.click(getMaterialOutlinedButton(document, /Save wrapper/));
+  await waitFor(() => expect(patch).toHaveBeenCalledWith({ baseRevision: "rev-1", changes: [{ kind: "route", id: "wrapper", field: "members", value: [{ provider: "other", model: "slow" }, { provider: "anthropic", model: "claude-sonnet" }] }] }));
+  expect(await screen.findByText(/revisionConflict/)).toBeInTheDocument();
+});
