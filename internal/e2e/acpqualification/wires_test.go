@@ -1200,3 +1200,45 @@ func redactToken(body, token string) string {
 	}
 	return strings.ReplaceAll(body, token, "***redacted***")
 }
+
+// TestWireGateAssertions self-tests the wire assertions on canonical frames, so a
+// broken parser or an impossible assertion fails here instead of making the live
+// gate unusable. It needs no deployment and runs in a plain `-tags=e2e` sweep.
+func TestWireGateAssertions(t *testing.T) {
+	h := &acpWireHarness{t: t, cfg: wiresEnv{ModelOption: "opencode-go/glm-5"}}
+
+	responsesBody := strings.Join([]string{
+		"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"qualified\"}}\n\n",
+		"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"qualified\"}}\n\n",
+		"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+		"event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"OK\"}\n\n",
+		"event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"OK\"}\n\n",
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}}\n\n",
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"qualified\",\"output_text\":\"OK\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\n\n",
+	}, "")
+	h.requireResponsesStream(acpWireCase{Name: "responses/wrapper", Body: responsesBody}, "qualified")
+	collected := `{"object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`
+	h.requireCompletedResponse(acpWireCase{Name: "responses/collected", Body: collected}, "qualified")
+
+	chatStream := strings.Join([]string{
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\n",
+		"data: [DONE]\n\n",
+	}, "")
+	h.requireChatStream(acpWireCase{Name: "chat/wrapper", Body: chatStream}, "qualified")
+
+	chatCollected := `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"qualified","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`
+	h.requireChatCompletion(acpWireCase{Name: "chat/collected", Body: chatCollected}, "qualified")
+
+	frames := parseSSE(t, chatStream)
+	if len(frames) != 5 || frames[4].Data != "[DONE]" {
+		t.Fatalf("parseSSE frames = %d (last=%q), want 5 ending with [DONE]", len(frames), frames[len(frames)-1].Data)
+	}
+	payload := decodeFrame(t, frames[0])
+	if payload["object"] != "chat.completion.chunk" {
+		t.Fatalf("decodeFrame object = %v", payload["object"])
+	}
+}
