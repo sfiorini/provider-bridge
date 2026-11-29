@@ -1678,7 +1678,9 @@ func (s *Server) handleAdapterStream(
 	for ev := range streamChan {
 		if ev.Event == "response.completed" {
 			if lf, ok := ev.Data.(openai.ResponseLifecycleEvent); ok {
-				finalUsage = lf.Response.Usage
+				if lf.Response.Usage != nil {
+					finalUsage = *lf.Response.Usage
+				}
 				lfResp := lf.Response
 				finalResp = &lfResp
 			}

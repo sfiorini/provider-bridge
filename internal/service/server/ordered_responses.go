@@ -20,6 +20,7 @@ import (
 	"providerbridge/internal/format"
 	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/runtime"
 	"providerbridge/internal/service/stats"
 
 	mbtrace "providerbridge/internal/service/trace"
@@ -69,6 +70,7 @@ func effectiveResponsesStore(req openai.ResponsesRequest) bool {
 func (s *Server) serveOrderedResponses(
 	w http.ResponseWriter,
 	r *http.Request,
+	snap *runtime.ConfigSnapshot,
 	req openai.ResponsesRequest,
 	route *provider.ResolvedRoute,
 	record mbtrace.Record,
@@ -76,7 +78,7 @@ func (s *Server) serveOrderedResponses(
 	rawBody []byte,
 ) {
 	rt := s.orderedRuntimeFor()
-	plan := s.planOrderedAttempt(inboundResponses, req.Model, route, attemptOptions{
+	plan := s.planOrderedAttempt(snap, inboundResponses, req.Model, route, attemptOptions{
 		StoreRequested:     effectiveResponsesStore(req),
 		PreviousResponseID: req.PreviousResponseID,
 		Stream:             req.Stream,
@@ -112,6 +114,9 @@ func (s *Server) serveOrderedResponses(
 			if failure != nil {
 				return false, failure
 			}
+			// Completion pricing reads the pinned snapshot, so the actual offer
+			// is billed against the revision that resolved it.
+			outcome.PricingMgr = plan.snapshotManager()
 			return s.stageCoreOutcome(ctx, outcome, rt, &coreOutcome)
 		}
 
@@ -265,20 +270,32 @@ func (s *Server) renderACPResponsesCollection(
 }
 
 // recordACPCompletion records one consumer completion for a committed ACP
-// attempt. Unknown usage stays unknown: it is reported as unmeasured and never
-// priced as zero tokens.
+// attempt. Measured usage is billed; absent usage is reported as unmeasured and
+// never priced as zero tokens.
 func (s *Server) recordACPCompletion(modelAlias string, outcome *coreUpstreamOutcome, usage format.CoreUsage, requestStart time.Time) {
 	if outcome == nil {
 		return
 	}
-	if outcome.OmitUsage {
+	if outcome.OmitUsage || !usage.Present() {
 		s.onRequestCompleted(modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 			requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "success", "")
 		return
 	}
-	pm := s.activeProviderManager()
+	// Price with the snapshot the request pinned, not whatever revision is live
+	// when the response completes: a reload mid-turn must not reprice an offer
+	// under a different provider's prices.
+	pm := s.pricingManager(outcome)
 	billing := acpBillingUsage(usage)
 	cost := computeCostWithProviderPricing(pm, s.stats, modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey, billing)
+	if s.stats != nil {
+		// Accounting records measured usage only. A verified zero is recorded as
+		// the zero it was measured to be; an absent report never reaches here.
+		s.stats.Record(modelAlias, outcome.Preferred.UpstreamModel, stats.Usage{
+			InputTokens:          usage.InputTokens,
+			OutputTokens:         usage.OutputTokens,
+			CacheReadInputTokens: usage.CachedInputTokens,
+		})
+	}
 	s.onRequestCompleted(modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 		requestStart, usageFromAnthropic(config.ProtocolACP, "acp", usage, false), cost, "success", "")
 }
@@ -294,8 +311,10 @@ func acpBillingUsage(usage format.CoreUsage) stats.BillingUsage {
 }
 
 // coreUsageFromOpenAIResponse reads the usage a rendered Response reported.
+// Absent usage stays absent: a Response with no usage object measured nothing,
+// and is never accounting input equal to zero tokens.
 func coreUsageFromOpenAIResponse(response *openai.Response) format.CoreUsage {
-	if response == nil {
+	if response == nil || response.Usage == nil {
 		return format.CoreUsage{}
 	}
 	return format.CoreUsage{
@@ -303,6 +322,8 @@ func coreUsageFromOpenAIResponse(response *openai.Response) format.CoreUsage {
 		OutputTokens:      response.Usage.OutputTokens,
 		TotalTokens:       response.Usage.TotalTokens,
 		CachedInputTokens: response.Usage.InputTokensDetails.CachedTokens,
+		Reported:          true,
+		Source:            format.UsageProvenanceAgentPrompt,
 	}
 }
 

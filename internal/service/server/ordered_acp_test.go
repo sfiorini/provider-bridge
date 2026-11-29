@@ -1449,7 +1449,7 @@ func TestOrderedACPPinnedRuntimeSurvivesGraphChange(t *testing.T) {
 		Messages: []format.CoreMessage{{Role: "user", Content: []format.CoreContentBlock{{Type: "text", Text: "hello"}}}},
 	}
 	rawBody := json.RawMessage(orderedResponsesBody("qualified", false, map[string]any{"store": false}))
-	plan := env.srv.planOrderedAttempt(inboundResponses, "qualified", route, attemptOptions{
+	plan := env.srv.planOrderedAttempt(env.srv.pinRequestSnapshot(), inboundResponses, "qualified", route, attemptOptions{
 		StoreRequested: false,
 		Responses:      &openai.ResponsesRequest{Model: "qualified", Store: boolPtr(false), Input: json.RawMessage(`"hello"`)},
 		Core:           coreReq,

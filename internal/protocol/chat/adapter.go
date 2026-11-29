@@ -251,6 +251,10 @@ func (a *ChatProviderAdapter) ToCoreResponseWithRequest(ctx context.Context, req
 			InputTokens:  chatResp.Usage.PromptTokens,
 			OutputTokens: chatResp.Usage.CompletionTokens,
 			TotalTokens:  chatResp.Usage.TotalTokens,
+			// The upstream reported usage on its wire response: mark it, so a
+			// genuine zero stays distinguishable from absent usage downstream.
+			Reported: true,
+			Source:   format.UsageProvenanceUpstream,
 		}
 		if chatResp.Usage.PromptTokensDetails != nil {
 			coreResp.Usage.CachedInputTokens = chatResp.Usage.PromptTokensDetails.CachedTokens
@@ -578,6 +582,8 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 						InputTokens:  chunk.Usage.PromptTokens,
 						OutputTokens: chunk.Usage.CompletionTokens,
 						TotalTokens:  chunk.Usage.TotalTokens,
+						Reported:     true,
+						Source:       format.UsageProvenanceUpstream,
 					}
 					if chunk.Usage.PromptTokensDetails != nil {
 						finalUsage.CachedInputTokens = chunk.Usage.PromptTokensDetails.CachedTokens

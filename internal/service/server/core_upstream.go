@@ -34,12 +34,20 @@ type coreUpstreamOutcome struct {
 	CoreResp   *format.CoreResponse
 	CoreEvents <-chan format.CoreStreamEvent
 	// OmitUsage marks an outcome whose usage source is unknown (an ACP turn that
-	// reported none). Absent usage must never be recorded as a measured zero.
+	// reported none). Absent usage must never be rendered or recorded as a
+	// measured zero, while a verified report of all zeros is a measurement and
+	// is kept (OmitUsage stays false).
 	OmitUsage bool
 	// ProviderBuf returns the raw upstream stream events for post-stream
 	// processing (trace capture, DeepSeek reasoning replay). Only set for
 	// streaming requests.
 	ProviderBuf func() []any
+	// PricingMgr is the provider manager of the immutable runtime snapshot this
+	// request was resolved against. Completion accounting prices the ACTUAL offer
+	// through it, so a graph reload that lands between resolution and the
+	// completion cannot reprice the turn under another revision's provider,
+	// model metadata or credit.
+	PricingMgr *provider.ProviderManager
 }
 
 // injectCoreWebSearchAlias is the alias-only variant of injectCoreWebSearch

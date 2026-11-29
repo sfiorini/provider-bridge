@@ -195,12 +195,45 @@ type CoreRequest struct {
 // ============================================================================
 
 // CoreUsage represents token usage statistics.
+//
+// Reported records that a verified source actually produced these counts. An
+// unreported CoreUsage is ABSENT usage, not a measured zero: it must never be
+// rendered to a consumer or recorded in accounting as zero tokens. Source names
+// the provenance of the counts; a diagnostic source (agent context-window
+// occupancy) is never billable.
 type CoreUsage struct {
 	InputTokens       int `json:"input_tokens,omitempty"`
 	OutputTokens      int `json:"output_tokens,omitempty"`
 	TotalTokens       int `json:"total_tokens,omitempty"`
 	CachedInputTokens int `json:"cached_input_tokens,omitempty"`
+
+	// Reported marks a usage report from a verified source. It is not part of
+	// any wire shape: a consumer sees usage only when it was measured, and a
+	// real zero report (Reported with all-zero counts) stays distinguishable
+	// from absent usage.
+	Reported bool `json:"-"`
+	// Source names where the counts came from ("upstream", "agent-prompt").
+	// "agent-context" is diagnostic and is never billed.
+	Source string `json:"-"`
 }
+
+// Present reports whether this usage carries counts a consumer may see. A nil
+// usage, or a zero CoreUsage no verified source reported, is absent.
+func (u *CoreUsage) Present() bool {
+	if u == nil {
+		return false
+	}
+	return u.Reported || u.InputTokens != 0 || u.OutputTokens != 0 ||
+		u.TotalTokens != 0 || u.CachedInputTokens != 0
+}
+
+// UsageProvenanceAgentPrompt is the source of usage the agent reported for its
+// prompt turn: verified and billable.
+const UsageProvenanceAgentPrompt = "agent-prompt"
+
+// UsageProvenanceUpstream is the source of usage an upstream HTTP provider
+// reported on its wire response.
+const UsageProvenanceUpstream = "upstream"
 
 // ============================================================================
 // Error

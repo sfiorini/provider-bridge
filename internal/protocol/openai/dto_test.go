@@ -22,7 +22,7 @@ func TestResponseJSONIncludesFunctionCallAndCachedUsage(t *testing.T) {
 				Status:    "completed",
 			},
 		},
-		Usage: openai.Usage{
+		Usage: &openai.Usage{
 			InputTokens:  100,
 			OutputTokens: 10,
 			InputTokensDetails: openai.InputTokensDetails{
@@ -56,7 +56,7 @@ func TestResponseJSONIncludesZeroCachedTokensWhenDetailsPresent(t *testing.T) {
 		Object: "response",
 		Status: "completed",
 		Output: []openai.OutputItem{},
-		Usage: openai.Usage{
+		Usage: &openai.Usage{
 			InputTokens:  100,
 			OutputTokens: 10,
 			InputTokensDetails: openai.InputTokensDetails{

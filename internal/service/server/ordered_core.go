@@ -20,6 +20,7 @@ import (
 	"providerbridge/internal/protocol/anthropic"
 	"providerbridge/internal/protocol/chat"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/runtime"
 	"providerbridge/internal/session"
 )
 
@@ -28,6 +29,7 @@ import (
 // response or event stream) or an aggregate terminal error.
 func (s *Server) executeOrderedCoreUpstream(
 	ctx context.Context,
+	snap *runtime.ConfigSnapshot,
 	coreReq *format.CoreRequest,
 	modelAlias string,
 	route *provider.ResolvedRoute,
@@ -36,7 +38,7 @@ func (s *Server) executeOrderedCoreUpstream(
 	rawBody []byte,
 ) (*coreUpstreamOutcome, *orderedError) {
 	rt := s.orderedRuntimeFor()
-	plan := s.planOrderedAttempt(inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream, Core: coreReq, RawBody: rawBody})
+	plan := s.planOrderedAttempt(snap, inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream, Core: coreReq, RawBody: rawBody})
 
 	var committed *coreUpstreamOutcome
 	_, orderedErr := s.coordinate(ctx, plan, func(attemptCtx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
@@ -65,6 +67,9 @@ func (s *Server) executeOrderedCoreUpstream(
 		if failure != nil {
 			return false, failure
 		}
+		// Price the completion through the snapshot this request resolved
+		// against, never a revision that landed while the turn was running.
+		outcome.PricingMgr = plan.snapshotManager()
 		return s.stageCoreOutcome(attemptCtx, outcome, rt, &committed)
 	})
 

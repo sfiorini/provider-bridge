@@ -417,7 +417,9 @@ func (a *ChatClientAdapter) FromCoreResponse(ctx context.Context, resp *format.C
 			FinishReason: finish,
 		}},
 	}
-	if resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0 {
+	// Usage is emitted only when a verified source measured it. Absent usage is
+	// not the same as a measured zero, and the wire must not conflate them.
+	if resp.Usage.Present() {
 		chatResp.Usage = &Usage{
 			PromptTokens:     resp.Usage.InputTokens,
 			CompletionTokens: resp.Usage.OutputTokens,
@@ -649,7 +651,7 @@ func (a *ChatClientAdapter) chatStreamLoop(
 			if event.StopReason != "" {
 				stopReason = event.StopReason
 			}
-			if event.Usage != nil {
+			if event.Usage.Present() {
 				usage = coreUsageToChat(event.Usage)
 			}
 
@@ -663,7 +665,7 @@ func (a *ChatClientAdapter) chatStreamLoop(
 			if event.StopReason != "" {
 				stopReason = event.StopReason
 			}
-			if event.Usage != nil {
+			if event.Usage.Present() {
 				usage = coreUsageToChat(event.Usage)
 			}
 			if stopReason == "" {
@@ -703,7 +705,7 @@ func (a *ChatClientAdapter) chatStreamLoop(
 			if event.StopReason != "" {
 				stopReason = event.StopReason
 			}
-			if event.Usage != nil {
+			if event.Usage.Present() {
 				usage = coreUsageToChat(event.Usage)
 			}
 			send(ChatStreamChunk{

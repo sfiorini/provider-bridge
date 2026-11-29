@@ -47,7 +47,11 @@ func (server *Server) onRequestCompleted(model, actualModel, providerKey string,
 	)
 }
 func (server *Server) handleResponses(writer http.ResponseWriter, request *http.Request) {
-	log := slog.Default().With("path", request.URL.Path, "method", request.Method, "remote", request.RemoteAddr)
+	// Attach the request correlation id first: everything this request causes
+	// (ACP dispatch, runner acknowledgement, terminal outcome) logs it.
+	request = request.WithContext(withRequestCorrelation(request.Context(), request))
+	log := slog.Default().With("path", request.URL.Path, "method", request.Method,
+		"remote", request.RemoteAddr, "request_id", requestCorrelationFrom(request.Context()))
 	log.Debug("request received")
 	requestStart := time.Now()
 	if request.Method != http.MethodPost {
@@ -94,7 +98,12 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 	}
 
 	record.Model = responsesRequest.Model
-	resolvedRoute, resolveErr := server.resolveModelOrFallback(responsesRequest.Model)
+	// ONE pinned runtime snapshot serves this request end to end: resolution,
+	// planning, execution and pricing. A reload landing after this point cannot
+	// make the request resolve against one graph revision and then dispatch or
+	// bill against another.
+	snap := server.pinRequestSnapshot()
+	resolvedRoute, resolveErr := server.resolveModelInSnapshot(snap, responsesRequest.Model)
 	if resolveErr == nil {
 		var candidateInfo string
 		for i, c := range resolvedRoute.Candidates {
@@ -131,7 +140,7 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 	}
 
 	// Filter candidates by request features (e.g., image input).
-	filteredCandidates, filterReason := server.filterCandidatesByInput(resolvedRoute.Candidates, responsesRequest.Input)
+	filteredCandidates, filterReason := server.filterCandidatesByInput(snap, resolvedRoute.Candidates, responsesRequest.Input)
 	if len(filteredCandidates) == 0 {
 		log.Warn("no available provider after filtering", "model", responsesRequest.Model, "reason", filterReason)
 		// An ordered route filters its members inside the coordinator. If the
@@ -186,7 +195,7 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 	// member protocol. Ordinary single-provider HTTP routes keep their existing
 	// dispatch untouched.
 	if orderedDispatchRequired(resolvedRoute) {
-		server.serveOrderedResponses(writer, request, responsesRequest, resolvedRoute, record, requestStart, body)
+		server.serveOrderedResponses(writer, request, snap, responsesRequest, resolvedRoute, record, requestStart, body)
 		return
 	}
 

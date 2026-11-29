@@ -270,30 +270,33 @@ func (a *OpenAIAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreR
 		}
 	}
 
-	// Map usage.
-	usage := Usage{
-		InputTokens:  resp.Usage.InputTokens,
-		OutputTokens: resp.Usage.OutputTokens,
-		TotalTokens:  resp.Usage.TotalTokens,
-		InputTokensDetails: InputTokensDetails{
-			CachedTokens: resp.Usage.CachedInputTokens,
-		},
-	}
-	// Extract OutputTokensDetails from extensions if available.
-	if resp.Extensions != nil {
-		if otRaw, ok := resp.Extensions["output_tokens_details"]; ok {
-			if otMap, ok := otRaw.(map[string]any); ok {
-				if rt, ok := otMap["reasoning_tokens"]; ok {
-					if rtVal, ok := rt.(float64); ok {
-						usage.OutputTokensDetails = OutputTokensDetails{
-							ReasoningTokens: int(rtVal),
+	// Map usage. Absent usage stays absent: it is never rendered as a measured
+	// zero-token report.
+	if resp.Usage.Present() {
+		usage := Usage{
+			InputTokens:  resp.Usage.InputTokens,
+			OutputTokens: resp.Usage.OutputTokens,
+			TotalTokens:  resp.Usage.TotalTokens,
+			InputTokensDetails: InputTokensDetails{
+				CachedTokens: resp.Usage.CachedInputTokens,
+			},
+		}
+		// Extract OutputTokensDetails from extensions if available.
+		if resp.Extensions != nil {
+			if otRaw, ok := resp.Extensions["output_tokens_details"]; ok {
+				if otMap, ok := otRaw.(map[string]any); ok {
+					if rt, ok := otMap["reasoning_tokens"]; ok {
+						if rtVal, ok := rt.(float64); ok {
+							usage.OutputTokensDetails = OutputTokensDetails{
+								ReasoningTokens: int(rtVal),
+							}
 						}
 					}
 				}
 			}
 		}
+		response.Usage = &usage
 	}
-	response.Usage = usage
 
 	// Map error.
 	if resp.Error != nil {
@@ -853,8 +856,8 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 			// Build output_text from message items, same as FromCoreResponse.
 			setResponseOutputText(response)
 			response.Status = "completed"
-			if event.Usage != nil {
-				response.Usage = Usage{
+			if event.Usage != nil && event.Usage.Present() {
+				response.Usage = &Usage{
 					InputTokens:  event.Usage.InputTokens,
 					OutputTokens: event.Usage.OutputTokens,
 					TotalTokens:  event.Usage.InputTokens + event.Usage.OutputTokens,
@@ -881,8 +884,8 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 			if reason := responsesIncompleteReason(event.StopReason); reason != "" {
 				response.IncompleteDetails = &IncompleteDetails{Reason: reason}
 			}
-			if event.Usage != nil {
-				response.Usage = Usage{
+			if event.Usage != nil && event.Usage.Present() {
+				response.Usage = &Usage{
 					InputTokens:  event.Usage.InputTokens,
 					OutputTokens: event.Usage.OutputTokens,
 					TotalTokens:  event.Usage.InputTokens + event.Usage.OutputTokens,
@@ -995,7 +998,10 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 					},
 				})
 
-				// content_part.done
+				// content_part.done carries the COMPLETE part, not just its
+				// type: the Responses contract is that a content part's done
+				// event is the finished part, so a consumer that only reads
+				// done events (and never replays deltas) still has the text.
 				send(StreamEvent{
 					Event: "response.content_part.done",
 					Data: ContentPartEvent{
@@ -1004,7 +1010,7 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 						ItemID:         itemID,
 						OutputIndex:    outputIndex,
 						ContentIndex:   0,
-						Part:           ContentPart{Type: "output_text"},
+						Part:           ContentPart{Type: "output_text", Text: text},
 					},
 				})
 

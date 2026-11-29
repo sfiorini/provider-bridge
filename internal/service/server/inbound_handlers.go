@@ -59,15 +59,20 @@ func inboundAnthropicErrorType(status int) string {
 }
 
 // recordInboundCompletion logs completion, records stats, and notifies
-// plugins for an inbound request served from a Core result.
+// plugins for an inbound request served from a Core result. reported says the
+// rendered usage (including a real all-zero report) was measured; when it is
+// false the usage is unknown and is never logged, priced or stored as zero
+// tokens.
 func (s *Server) recordInboundCompletion(
 	modelAlias string,
 	outcome *coreUpstreamOutcome,
 	usage format.CoreUsage,
+	reported bool,
 	requestStart time.Time,
 	stream bool,
 ) {
-	pm := s.activeProviderManager()
+	reported = reported && !outcome.OmitUsage
+	pm := s.pricingManager(outcome)
 	if s.pluginRegistry != nil {
 		freshInput := usage.InputTokens - usage.CachedInputTokens
 		if freshInput < 0 {
@@ -77,6 +82,9 @@ func (s *Server) recordInboundCompletion(
 			FreshInputTokens:     freshInput,
 			OutputTokens:         usage.OutputTokens,
 			CacheReadInputTokens: usage.CachedInputTokens,
+		}
+		if !reported {
+			billingUsage = stats.BillingUsage{}
 		}
 		reqCost := computeCostWithProviderPricing(pm, s.stats, modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey, billingUsage)
 
@@ -90,6 +98,7 @@ func (s *Server) recordInboundCompletion(
 			"actual_model", outcome.Preferred.UpstreamModel,
 			"provider", outcome.Preferred.ProviderKey,
 			"inbound", pathLabel,
+			"usage_reported", reported,
 			"input_total", usage.InputTokens,
 			"input_cached_tokens", usage.CachedInputTokens,
 			"output_tokens", usage.OutputTokens,
@@ -98,7 +107,7 @@ func (s *Server) recordInboundCompletion(
 		)
 
 		pluginUsage := usageFromAnthropic(outcome.Preferred.Protocol, "core", usage, true)
-		if outcome.OmitUsage {
+		if !reported {
 			// An ACP turn that reported no usage must not reach consumers as a
 			// measured zero.
 			pluginUsage = zeroUsage(outcome.Preferred.Protocol, "none")
@@ -108,9 +117,10 @@ func (s *Server) recordInboundCompletion(
 			requestStart, pluginUsage, reqCost, status, "",
 		)
 
-		if s.stats != nil && !outcome.OmitUsage {
-			// Unknown usage (an ACP turn that reported none) is never recorded as
-			// a measured zero.
+		if s.stats != nil && reported {
+			// Accounting records measured usage only: absent usage (an ACP turn
+			// that reported none) is never recorded as a measured zero, while a
+			// verified zero report is recorded as the zero it was measured to be.
 			s.stats.Record(modelAlias, outcome.Preferred.UpstreamModel, stats.Usage{
 				InputTokens:          usage.InputTokens,
 				OutputTokens:         usage.OutputTokens,
@@ -131,7 +141,9 @@ func (s *Server) inboundErrorCompletion(modelAlias string, requestStart time.Tim
 
 // handleAnthropicMessages serves POST /v1/messages.
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
-	log := slog.Default().With("path", "/v1/messages", "method", r.Method)
+	r = r.WithContext(withRequestCorrelation(r.Context(), r))
+	log := slog.Default().With("path", "/v1/messages", "method", r.Method,
+		"request_id", requestCorrelationFrom(r.Context()))
 	requestStart := time.Now()
 
 	if r.Method != http.MethodPost {
@@ -164,7 +176,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		s.writeTrace(record)
 	}()
 
-	route, err := s.resolveModelOrFallback(modelAlias)
+	// One pinned runtime snapshot serves the whole request: resolution, member
+	// planning, execution and completion pricing.
+	snap := s.pinRequestSnapshot()
+	route, err := s.resolveModelInSnapshot(snap, modelAlias)
 	if err != nil {
 		log.Warn("model resolution failed", "model", modelAlias, "error", err)
 		if noMember, isNoMember := asNoAvailableMember(err); isNoMember {
@@ -197,7 +212,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		// the commit boundary and the aggregate terminal error. An ACP-only
 		// route is ineligible for Messages and yields the native 400 naming
 		// max_tokens.
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundMessages, nil)
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundMessages, nil)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
@@ -238,7 +253,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		usage := s.writeAnthropicSSE(w, r, streamResult, record, outcome, publicModel)
-		s.recordInboundCompletion(modelAlias, outcome, usage, requestStart, true)
+		// The Anthropic wire always carries usage; an ACP turn that reported
+		// none is flagged on the outcome and never becomes a measured zero.
+		s.recordInboundCompletion(modelAlias, outcome, usage, !outcome.OmitUsage, requestStart, true)
 		return
 	}
 
@@ -269,7 +286,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		OutputTokens:      msgResp.Usage.OutputTokens,
 		TotalTokens:       msgResp.Usage.InputTokens + msgResp.Usage.OutputTokens,
 		CachedInputTokens: msgResp.Usage.CacheReadInputTokens,
-	}, requestStart, false)
+		Reported:          true,
+		Source:            format.UsageProvenanceUpstream,
+	}, !outcome.OmitUsage, requestStart, false)
 }
 
 // handleAnthropicCountTokens serves POST /v1/messages/count_tokens with a
@@ -387,7 +406,9 @@ func (s *Server) cacheChatStreamReasoning(outcome *coreUpstreamOutcome, r *http.
 
 // handleChatCompletions serves POST /v1/chat/completions.
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
-	log := slog.Default().With("path", "/v1/chat/completions", "method", r.Method)
+	r = r.WithContext(withRequestCorrelation(r.Context(), r))
+	log := slog.Default().With("path", "/v1/chat/completions", "method", r.Method,
+		"request_id", requestCorrelationFrom(r.Context()))
 	requestStart := time.Now()
 
 	if r.Method != http.MethodPost {
@@ -429,7 +450,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.writeTrace(record)
 	}()
 
-	route, err := s.resolveModelOrFallback(modelAlias)
+	// One pinned runtime snapshot serves the whole request: resolution, member
+	// planning, execution and completion pricing.
+	snap := s.pinRequestSnapshot()
+	route, err := s.resolveModelInSnapshot(snap, modelAlias)
 	if err != nil {
 		log.Warn("model resolution failed", "model", modelAlias, "error", err)
 		if noMember, isNoMember := asNoAvailableMember(err); isNoMember {
@@ -467,7 +491,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var outcome *coreUpstreamOutcome
 	if orderedDispatchRequired(route) {
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundChat, body)
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), snap, coreReq, modelAlias, route, sess, inboundChat, body)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
@@ -519,7 +543,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.inboundErrorCompletion(modelAlias, requestStart, "stream_type")
 			return
 		}
-		usage := s.writeChatSSE(w, streamResult, record, publicModel)
+		usage, reported := s.writeChatSSE(w, streamResult, record, publicModel)
 		if s.tracer != nil && s.tracer.Enabled() && outcome.ProviderBuf != nil {
 			var providerChunks []chat.ChatStreamChunk
 			for _, raw := range outcome.ProviderBuf() {
@@ -532,7 +556,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.cacheChatStreamReasoning(outcome, r)
-		s.recordInboundCompletion(modelAlias, outcome, usage, requestStart, true)
+		s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, true)
 		return
 	}
 
@@ -575,7 +599,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			usage.CachedInputTokens = chatResp.Usage.PromptTokensDetails.CachedTokens
 		}
 	}
-	s.recordInboundCompletion(modelAlias, outcome, usage, requestStart, false)
+	s.recordInboundCompletion(modelAlias, outcome, usage, chatResp.Usage != nil, requestStart, false)
 }
 
 // chatUsageToCore maps the Chat wire usage shape onto Core usage.
@@ -598,20 +622,24 @@ func (s *Server) writeChatSSE(
 	result *chat.ChatClientStreamResult,
 	record mbtrace.Record,
 	publicModel string,
-) format.CoreUsage {
+) (format.CoreUsage, bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
 	var usage format.CoreUsage
+	reported := false
 	for chunk := range result.Chan() {
 		chunk = applyChatPublicModel(publicModel, chunk)
 		// Accounting uses the measured usage whether or not the caller asked for
-		// it on the wire.
+		// it on the wire. A chunk with no usage means the stream never measured
+		// any: accounting must record absence, not zero.
 		if recorded := chunk.Usage; recorded != nil {
 			usage = chatUsageToCore(recorded)
+			reported = true
 		} else if recorded := chunk.AccountingUsage; recorded != nil {
 			usage = chatUsageToCore(recorded)
+			reported = true
 		}
 		payload, err := json.Marshal(chunk)
 		if err != nil {
@@ -642,5 +670,5 @@ func (s *Server) writeChatSSE(
 		record.ChatStreamEvents = chatBuf
 	}
 
-	return usage
+	return usage, reported
 }

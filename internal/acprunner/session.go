@@ -237,13 +237,33 @@ type PermissionEvent struct {
 }
 
 // TurnUsage is agent-reported usage. It is never synthesized: absent usage is
-// omitted rather than recorded as a measured zero.
+// omitted rather than recorded as a measured zero, and only a billable source
+// may be priced.
 type TurnUsage struct {
 	InputTokens   int    `json:"inputTokens"`
 	OutputTokens  int    `json:"outputTokens"`
 	ThoughtTokens *int   `json:"thoughtTokens,omitempty"`
 	TotalTokens   int    `json:"totalTokens"`
 	Source        string `json:"source"`
+}
+
+// Usage sources. The source is part of the contract, not a label: only
+// UsageSourceAgentReported is a measurement of turn consumption.
+const (
+	// UsageSourceAgentReported is the usage the agent reported for the prompt
+	// turn itself: verified and billable.
+	UsageSourceAgentReported = "agent-reported"
+	// UsageSourceAgentContext is the agent's context-window occupancy update.
+	// It reports how full the model's window is, never how many tokens this turn
+	// consumed, so it is diagnostic and must not be billed or forwarded as
+	// token usage.
+	UsageSourceAgentContext = "agent-context"
+)
+
+// Billable reports whether this usage is a verified measurement of turn
+// consumption. Diagnostic sources are never billable.
+func (u *TurnUsage) Billable() bool {
+	return u != nil && u.Source != UsageSourceAgentContext
 }
 
 // DiagnosticEvent is a runner-side diagnostic, safe to log and forward.
@@ -1291,7 +1311,7 @@ func usageFromACP(usage *acp.Usage) *TurnUsage {
 		OutputTokens:  usage.OutputTokens,
 		ThoughtTokens: usage.ThoughtTokens,
 		TotalTokens:   usage.TotalTokens,
-		Source:        "agent-reported",
+		Source:        UsageSourceAgentReported,
 	}
 }
 
@@ -1826,7 +1846,7 @@ func (c *agentClient) SessionUpdate(_ context.Context, n acp.SessionNotification
 		}})
 	case u.UsageUpdate != nil:
 		// Context-window usage is diagnostic, not billable token usage.
-		turn.emit(TurnUpdate{Kind: UpdateUsage, Usage: &TurnUsage{TotalTokens: u.UsageUpdate.Used, Source: "agent-context"}})
+		turn.emit(TurnUpdate{Kind: UpdateUsage, Usage: &TurnUsage{TotalTokens: u.UsageUpdate.Used, Source: UsageSourceAgentContext}})
 	case u.AvailableCommandsUpdate != nil:
 		turn.emitDiagnostic("agent_commands", "agent advertised available commands")
 	case u.CurrentModeUpdate != nil:

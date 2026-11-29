@@ -86,6 +86,11 @@ type Server struct {
 	googleCache   map[string]*google.Client
 	clientCacheMu sync.RWMutex
 	googleCacheMu sync.RWMutex
+	// planObserver, when set, runs between route resolution and member
+	// planning. It is a test seam only: a test publishes a newer graph revision
+	// in exactly the window the pinned request snapshot must close. Production
+	// never sets it.
+	planObserver func()
 	// clientCacheMgr is the manager the caches above were built from
 	// (guarded by clientCacheMu). invalidateClientCacheOnManagerChange
 	// clears the caches whenever the active manager differs.
@@ -701,6 +706,16 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// pricingManager returns the provider manager the completion must be priced
+// against: the snapshot the request pinned, or the live one when the outcome
+// did not pin a snapshot.
+func (s *Server) pricingManager(outcome *coreUpstreamOutcome) *provider.ProviderManager {
+	if outcome != nil && outcome.PricingMgr != nil {
+		return outcome.PricingMgr
+	}
+	return s.activeProviderManager()
+}
+
 func computeCostWithProviderPricing(pm *provider.ProviderManager, stats *stats.SessionStats, requestModel, actualModel, providerKey string, usage stats.BillingUsage) float64 {
 	if stats == nil {
 		return 0
@@ -783,8 +798,16 @@ func requestHasImage(input json.RawMessage) bool {
 	return false
 }
 
-func (s *Server) filterCandidatesByInput(candidates []provider.ProviderCandidate, input json.RawMessage) ([]provider.ProviderCandidate, string) {
-	pm := s.activeProviderManager()
+func (s *Server) filterCandidatesByInput(snap *runtime.ConfigSnapshot, candidates []provider.ProviderCandidate, input json.RawMessage) ([]provider.ProviderCandidate, string) {
+	// Capability metadata comes from the same pinned revision the route was
+	// resolved against, never from a reloaded one.
+	var pm *provider.ProviderManager
+	if snap != nil {
+		pm = snap.ProviderMgr
+	}
+	if pm == nil {
+		pm = s.activeProviderManager()
+	}
 	if pm == nil {
 		return candidates, ""
 	}

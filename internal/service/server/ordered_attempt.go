@@ -44,6 +44,7 @@ import (
 	"providerbridge/internal/format"
 	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/runtime"
 	"providerbridge/internal/service/store"
 	"providerbridge/internal/session"
 )
@@ -106,6 +107,19 @@ type healthScope struct {
 	Kind       scopeKind
 	Key        string
 	Generation string
+}
+
+// scopeForKind returns the scope of one kind from a member's admitted scope set.
+// Failure reporting reuses this set so it writes exactly the keys admission
+// read; deriving a key again from the live graph could drop (or invent) the
+// pinned credential generation.
+func scopeForKind(scopes []healthScope, kind scopeKind) (healthScope, bool) {
+	for _, scope := range scopes {
+		if scope.Kind == kind {
+			return scope, true
+		}
+	}
+	return healthScope{}, false
 }
 
 // offerScope returns the pair scope for a candidate.
@@ -531,12 +545,13 @@ type orderedMemberExecutor interface {
 // eligibility, so nothing between planning and execution re-reads the graph.
 type orderedMemberRuntimeResolver interface {
 	orderedMemberExecutor
-	// PinMemberRuntime captures the runtime this member must use. A zero runtime
+	// PinMemberRuntime captures the runtime this member must use, read from the
+	// ONE immutable snapshot the request was resolved against. A zero runtime
 	// means the reference is unusable (unbound credential, no profile, no runner
 	// identity); the member stays planned so execution reports it with the same
 	// credential/internal classification — and the same failover — the live
 	// graph read used to produce.
-	PinMemberRuntime(candidate provider.ProviderCandidate) memberRuntime
+	PinMemberRuntime(snap *runtime.ConfigSnapshot, candidate provider.ProviderCandidate) memberRuntime
 }
 
 // orderedCoreMemberExecutor is the execution half of an extension member: it
@@ -627,12 +642,52 @@ type ineligibleMember struct {
 }
 
 // attemptPlan is the immutable, revision-local resolution of one wrapper.
+//
+// Snapshot is the single published runtime revision the request is served from:
+// resolution produced Route from it, planning pins member runtimes out of it,
+// execution reads the pinned runtime, and completion prices the actual offer
+// through its provider manager. A reload that lands anywhere between resolution
+// and completion therefore cannot mix two graph revisions inside one request.
 type attemptPlan struct {
 	Model      string
 	Inbound    inboundWire
 	Members    []attemptMember
 	Ineligible []ineligibleMember
 	Skipped    []provider.SkippedMember
+	Snapshot   *runtime.ConfigSnapshot
+}
+
+// snapshotManager returns the provider manager of the pinned snapshot, or nil
+// when the request was planned without one (a deployment with no runtime).
+func (p *attemptPlan) snapshotManager() *provider.ProviderManager {
+	if p == nil || p.Snapshot == nil {
+		return nil
+	}
+	return p.Snapshot.ProviderMgr
+}
+
+// pinRequestSnapshot captures the published runtime snapshot ONE managed request
+// is served from. Resolution, planning, execution and pricing all read this
+// snapshot, so a reload landing mid-request cannot mix two graph revisions (for
+// example resolving against the old provider set and then pinning a rotated ACP
+// credential generation, or pricing an offer under a revision that no longer
+// contains it).
+func (s *Server) pinRequestSnapshot() *runtime.ConfigSnapshot {
+	if s == nil {
+		return nil
+	}
+	return s.runtimeSnapshot()
+}
+
+// resolveModelInSnapshot resolves a model name against one pinned snapshot.
+// When the snapshot has no provider manager the legacy fallback applies, but a
+// snapshot that exists is never bypassed: `activeProviderManager` would read a
+// SECOND, possibly reloaded revision.
+func (s *Server) resolveModelInSnapshot(snap *runtime.ConfigSnapshot, modelName string) (*provider.ResolvedRoute, error) {
+	if snap != nil && snap.ProviderMgr != nil {
+		return snap.ProviderMgr.ResolveModel(modelName)
+	}
+	return s.resolveModelOrFallback(modelName)
 }
 
 // attemptOptions carry the request features eligibility depends on.
@@ -668,8 +723,14 @@ func (p *attemptPlan) ineligible400Message() string {
 // planOrderedAttempt filters a wrapper's members for one inbound request.
 // Members that cannot honor the complete request are skipped before dispatch —
 // never silently degraded.
-func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *provider.ResolvedRoute, opts attemptOptions) *attemptPlan {
-	plan := &attemptPlan{Model: model, Inbound: inbound, Skipped: route.Skipped}
+func (s *Server) planOrderedAttempt(snap *runtime.ConfigSnapshot, inbound inboundWire, model string, route *provider.ResolvedRoute, opts attemptOptions) *attemptPlan {
+	if s.planObserver != nil {
+		// Test seam: a test publishes a newer graph revision exactly in the
+		// window between resolution and planning, which is the window the pinned
+		// snapshot must close.
+		s.planObserver()
+	}
+	plan := &attemptPlan{Model: model, Inbound: inbound, Skipped: route.Skipped, Snapshot: snap}
 	if plan.Model == "" {
 		plan.Model = "route"
 	}
@@ -689,7 +750,7 @@ func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *pr
 			Mechanism: memberMechanism(inbound, candidate),
 		}
 		if resolver, ok := s.memberExecutorFor(candidate.Protocol).(orderedMemberRuntimeResolver); ok {
-			member.Runtime = resolver.PinMemberRuntime(candidate)
+			member.Runtime = resolver.PinMemberRuntime(snap, candidate)
 		}
 		reason := s.memberIneligibility(inbound, member, opts)
 		if reason == "" && opts.PreviousResponseID != "" {
@@ -1099,7 +1160,10 @@ func (s *Server) orderedRuntimeFor() *orderedRuntime {
 // most one attempt per request, bounded by the request deadline.
 func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt attemptFunc) (*orderedOutcome, *orderedError) {
 	rt := s.orderedRuntimeFor()
-	pm := rt.pm()
+	pm := plan.snapshotManager()
+	if pm == nil {
+		pm = rt.pm()
+	}
 
 	var (
 		quotaWaits   []time.Duration
@@ -1221,31 +1285,59 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 			return nil, deadlineOrCanceledError(ctx, plan.Model)
 		}
 
-		// Record health for the scopes this failure implicates.
+		// Record health for the scopes this failure implicates. The scopes are
+		// the SAME ones admission read (pinned generation included), so a
+		// failure reported by an attempt that started on the old credential
+		// generation can never cool, quarantine or clear the new generation's
+		// entry.
 		switch failure.Kind {
 		case failureQuota:
-			cool := rt.health.reportQuota(quotaScopeFor(pm, candidate), failure.RetryAfter, failure.Message)
+			scope, ok := scopeForKind(scopes, scopeQuota)
+			if !ok {
+				scope = quotaScopeFor(pm, candidate)
+			}
+			cool := rt.health.reportQuota(scope, failure.RetryAfter, failure.Message)
 			quotaWaits = append(quotaWaits, cool)
 			slog.Default().Warn("ordered attempt: quota cooldown",
 				"model", plan.Model, "provider", candidate.ProviderKey,
-				"model_slug", candidate.ModelSlug, "cooldown", cool, "reason", failure.Message)
+				"model_slug", candidate.ModelSlug, "scope", scope.Key,
+				"credential_generation", scope.Generation,
+				"cooldown", cool, "reason", failure.Message)
 		case failureCredential:
-			rt.health.reportQuarantine(providerScope(candidate), failure.Message)
+			scope, ok := scopeForKind(scopes, scopeProvider)
+			if !ok {
+				scope = providerScope(candidate)
+			}
+			rt.health.reportQuarantine(scope, failure.Message)
 			skippedOther++
 			slog.Default().Warn("ordered attempt: credential quarantined",
-				"model", plan.Model, "provider", candidate.ProviderKey, "reason", failure.Message)
+				"model", plan.Model, "provider", candidate.ProviderKey,
+				"scope", scope.Key, "credential_generation", scope.Generation,
+				"reason", failure.Message)
 		case failureModelMissing:
-			rt.health.reportQuarantine(offerScope(candidate), failure.Message)
+			scope, ok := scopeForKind(scopes, scopeOffer)
+			if !ok {
+				scope = offerScope(candidate)
+			}
+			rt.health.reportQuarantine(scope, failure.Message)
 			skippedOther++
 			slog.Default().Warn("ordered attempt: offer quarantined",
 				"model", plan.Model, "provider", candidate.ProviderKey,
-				"model_slug", candidate.ModelSlug, "reason", failure.Message)
+				"model_slug", candidate.ModelSlug,
+				"scope", scope.Key, "credential_generation", scope.Generation,
+				"reason", failure.Message)
 		case failureTransient:
-			cool := rt.health.reportTransient(offerScope(candidate), failure.RetryAfter, failure.Message)
+			scope, ok := scopeForKind(scopes, scopeOffer)
+			if !ok {
+				scope = offerScope(candidate)
+			}
+			cool := rt.health.reportTransient(scope, failure.RetryAfter, failure.Message)
 			otherWaits = append(otherWaits, cool)
 			slog.Default().Warn("ordered attempt: transient cooldown",
 				"model", plan.Model, "provider", candidate.ProviderKey,
-				"model_slug", candidate.ModelSlug, "cooldown", cool, "reason", failure.Message)
+				"model_slug", candidate.ModelSlug,
+				"scope", scope.Key, "credential_generation", scope.Generation,
+				"cooldown", cool, "reason", failure.Message)
 		}
 
 		diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s failed: %s",

@@ -66,7 +66,7 @@ func TestFilterCandidatesByInputNoProviderMgr(t *testing.T) {
 	candidates := []provider.ProviderCandidate{
 		{ProviderKey: "p1", UpstreamModel: "model-a"},
 	}
-	filtered, _ := srv.filterCandidatesByInput(candidates, json.RawMessage(`[{"type":"input_image","image_url":"data:image/png;base64,abc"}]`))
+	filtered, _ := srv.filterCandidatesByInput(nil, candidates, json.RawMessage(`[{"type":"input_image","image_url":"data:image/png;base64,abc"}]`))
 	if len(filtered) != 1 {
 		t.Fatalf("without providerMgr, should return unchanged: got %d", len(filtered))
 	}

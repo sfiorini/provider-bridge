@@ -227,6 +227,8 @@ func (a *GeminiProviderAdapter) ToCoreResponseWithRequest(ctx context.Context, r
 			// cached tokens in prompt_token_count (total), and reports them
 			// separately here.
 			CachedInputTokens: geminiResp.UsageMetadata.CachedContentTokenCount,
+			Reported:          true,
+			Source:            format.UsageProvenanceUpstream,
 		}
 	}
 
@@ -395,6 +397,8 @@ func (a *GeminiProviderAdapter) ToCoreStream(ctx context.Context, src any) (*for
 						OutputTokens:      chunk.UsageMetadata.CandidatesTokenCount,
 						TotalTokens:       chunk.UsageMetadata.TotalTokenCount,
 						CachedInputTokens: chunk.UsageMetadata.CachedContentTokenCount,
+						Reported:          true,
+						Source:            format.UsageProvenanceUpstream,
 					}
 				}
 			}

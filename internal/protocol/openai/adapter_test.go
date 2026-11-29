@@ -439,6 +439,87 @@ func TestFromCoreStream_NoDuplicateDoneForToolUse(t *testing.T) {
 	}
 }
 
+// TestFromCoreStream_ContentPartDoneCarriesFullText proves
+// response.content_part.done carries the complete finished part: a consumer that
+// reads only the done events (never replaying deltas) must still have the text,
+// and the part order must be added → deltas → output_text.done → part.done →
+// item.done.
+func TestFromCoreStream_ContentPartDoneCarriesFullText(t *testing.T) {
+	adapter := openai.NewOpenAIAdapter(format.CorePluginHooks{})
+	coreReq := &format.CoreRequest{Model: "m"}
+	evCh := make(chan format.CoreStreamEvent, 8)
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", ItemID: "resp_1"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventInProgress, Model: "m"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+	evCh <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "Reply "}
+	evCh <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "OK"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0}
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", Model: "m", StopReason: "end_turn"}
+	close(evCh)
+
+	streamAny, err := adapter.FromCoreStream(context.Background(), coreReq, evCh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oaiResult, ok := streamAny.(*openai.OpenAIStreamResult)
+	if !ok {
+		t.Fatalf("expected *openai.OpenAIStreamResult, got %T", streamAny)
+	}
+
+	var order []string
+	var partAdded, partDone *openai.ContentPartEvent
+	var textDoneEvent *openai.OutputTextDoneEvent
+	for ev := range oaiResult.Chan() {
+		order = append(order, ev.Event)
+		switch ev.Event {
+		case "response.content_part.added":
+			data := ev.Data.(openai.ContentPartEvent)
+			partAdded = &data
+		case "response.content_part.done":
+			data := ev.Data.(openai.ContentPartEvent)
+			partDone = &data
+		case "response.output_text.done":
+			data := ev.Data.(openai.OutputTextDoneEvent)
+			textDoneEvent = &data
+		}
+	}
+	if partAdded == nil || partDone == nil || textDoneEvent == nil {
+		t.Fatalf("missing content part lifecycle: %v", order)
+	}
+	if partDone.Part.Type != "output_text" {
+		t.Fatalf("content_part.done part type = %q, want output_text", partDone.Part.Type)
+	}
+	if partDone.Part.Text != "Reply OK" {
+		t.Fatalf("content_part.done text = %q, want the full text %q", partDone.Part.Text, "Reply OK")
+	}
+	if textDoneEvent.Text != "Reply OK" {
+		t.Fatalf("output_text.done text = %q, want the full text", textDoneEvent.Text)
+	}
+	if partDone.ItemID != partAdded.ItemID || partDone.OutputIndex != partAdded.OutputIndex {
+		t.Fatalf("content_part.done identity = %s/%d, want %s/%d",
+			partDone.ItemID, partDone.OutputIndex, partAdded.ItemID, partAdded.OutputIndex)
+	}
+	// Typed ordering: the part is added before its deltas, done after the text
+	// is final, and the item only completes after its part.
+	addedAt := indexOfEvent(order, "response.content_part.added")
+	deltaAt := indexOfEvent(order, "response.output_text.delta")
+	doneAt := indexOfEvent(order, "response.content_part.done")
+	textDoneAt := indexOfEvent(order, "response.output_text.done")
+	itemDoneAt := indexOfEvent(order, "response.output_item.done")
+	if !(addedAt < deltaAt && deltaAt < textDoneAt && textDoneAt < doneAt && doneAt < itemDoneAt) {
+		t.Fatalf("content part lifecycle order = %v, want added<delta<text.done<part.done<item.done", order)
+	}
+}
+
+func indexOfEvent(order []string, event string) int {
+	for index, candidate := range order {
+		if candidate == event {
+			return index
+		}
+	}
+	return -1
+}
+
 // TestFromCoreResponse_IncompleteCarriesReason proves a collected incomplete
 // response states why it stopped and keeps its typed output_text content.
 func TestFromCoreResponse_IncompleteCarriesReason(t *testing.T) {
@@ -514,5 +595,56 @@ func TestFromCoreStream_IncompleteCarriesReason(t *testing.T) {
 	}
 	if len(order) < 2 || order[0] != "response.created" || order[1] != "response.in_progress" {
 		t.Fatalf("lifecycle order = %v, want created then in_progress", order)
+	}
+}
+
+// TestFromCoreResponseUsageAbsentVersusRealZero pins the Responses usage
+// contract: absent usage must not serialize as a zero-token measurement, while a
+// verified zero report keeps its explicit usage object.
+func TestFromCoreResponseUsageAbsentVersusRealZero(t *testing.T) {
+	adapter := openai.NewOpenAIAdapter(format.CorePluginHooks{})
+	render := func(usage format.CoreUsage) []byte {
+		t.Helper()
+		rendered, err := adapter.FromCoreResponse(context.Background(), &format.CoreResponse{
+			ID:     "resp_1",
+			Status: "completed",
+			Model:  "m",
+			Usage:  usage,
+			Messages: []format.CoreMessage{
+				{Role: "assistant", Content: []format.CoreContentBlock{{Type: "text", Text: "OK"}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("FromCoreResponse: %v", err)
+		}
+		response, ok := rendered.(*openai.Response)
+		if !ok {
+			t.Fatalf("unexpected response type %T", rendered)
+		}
+		encoded, err := json.Marshal(response)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return encoded
+	}
+
+	var absent map[string]any
+	if err := json.Unmarshal(render(format.CoreUsage{}), &absent); err != nil {
+		t.Fatalf("unmarshal absent: %v", err)
+	}
+	if _, present := absent["usage"]; present {
+		t.Fatalf("absent usage serialized as %v, want the field omitted", absent["usage"])
+	}
+
+	var zero map[string]any
+	if err := json.Unmarshal(render(format.CoreUsage{Reported: true, Source: format.UsageProvenanceAgentPrompt}), &zero); err != nil {
+		t.Fatalf("unmarshal zero: %v", err)
+	}
+	usage, ok := zero["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("verified zero usage serialized as %v, want an explicit object", zero["usage"])
+	}
+	if total, _ := usage["total_tokens"].(float64); total != 0 {
+		t.Fatalf("verified zero usage total = %v, want 0", usage["total_tokens"])
 	}
 }

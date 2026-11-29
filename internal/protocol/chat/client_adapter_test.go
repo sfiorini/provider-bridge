@@ -183,3 +183,90 @@ func TestInboundChatStreamErrorEnvelopeAndIncomplete(t *testing.T) {
 		}
 	})
 }
+
+// TestFromCoreResponseUsageAbsentVersusRealZero pins the Chat usage contract:
+// absent usage omits the object entirely, a verified zero report emits it.
+func TestFromCoreResponseUsageAbsentVersusRealZero(t *testing.T) {
+	adapter := NewChatClientAdapter(format.CorePluginHooks{}.WithDefaults())
+	response := func(usage format.CoreUsage) *ChatResponse {
+		t.Helper()
+		rendered, err := adapter.FromCoreResponse(context.Background(), &format.CoreResponse{
+			ID:     "chatcmpl-1",
+			Status: "completed",
+			Model:  "m",
+			Usage:  usage,
+			Messages: []format.CoreMessage{
+				{Role: "assistant", Content: []format.CoreContentBlock{{Type: "text", Text: "OK"}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("FromCoreResponse: %v", err)
+		}
+		out, ok := rendered.(*ChatResponse)
+		if !ok {
+			t.Fatalf("unexpected response type %T", rendered)
+		}
+		return out
+	}
+
+	if got := response(format.CoreUsage{}); got.Usage != nil {
+		t.Fatalf("absent usage rendered as %+v, want no usage object", got.Usage)
+	}
+	zero := response(format.CoreUsage{Reported: true, Source: format.UsageProvenanceAgentPrompt})
+	if zero.Usage == nil {
+		t.Fatal("a verified zero report was dropped, want an explicit zero usage object")
+	}
+	if zero.Usage.PromptTokens != 0 || zero.Usage.CompletionTokens != 0 || zero.Usage.TotalTokens != 0 {
+		t.Fatalf("zero usage rendered as %+v, want zeros", zero.Usage)
+	}
+}
+
+// TestFromCoreStreamUsageAbsentVersusRealZero pins the streamed counterpart: no
+// accounting usage is produced for an absent report, and the usage-only chunk
+// appears only for a measured one.
+func TestFromCoreStreamUsageAbsentVersusRealZero(t *testing.T) {
+	run := func(t *testing.T, usage *format.CoreUsage) []ChatStreamChunk {
+		t.Helper()
+		adapter := NewChatClientAdapter(format.CorePluginHooks{}.WithDefaults())
+		events := make(chan format.CoreStreamEvent, 8)
+		events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+		events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "OK"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0}
+		events <- format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", Model: "m", StopReason: "end_turn", Usage: usage}
+		close(events)
+
+		request := &format.CoreRequest{Model: "m", Stream: true,
+			Extensions: map[string]any{"chat": map[string]any{"include_usage": true}}}
+		rendered, err := adapter.FromCoreStream(context.Background(), request, events)
+		if err != nil {
+			t.Fatalf("FromCoreStream: %v", err)
+		}
+		result, ok := rendered.(*ChatClientStreamResult)
+		if !ok {
+			t.Fatalf("unexpected stream result %T", rendered)
+		}
+		var chunks []ChatStreamChunk
+		for chunk := range result.Chan() {
+			chunks = append(chunks, chunk)
+		}
+		return chunks
+	}
+
+	absent := run(t, nil)
+	for _, chunk := range absent {
+		if chunk.Usage != nil || chunk.AccountingUsage != nil {
+			t.Fatalf("absent usage reached a chunk: %+v", chunk)
+		}
+	}
+	measured := run(t, &format.CoreUsage{Reported: true, Source: format.UsageProvenanceAgentPrompt})
+	usageChunks := 0
+	for _, chunk := range measured {
+		if chunk.Usage != nil && len(chunk.Choices) == 0 {
+			usageChunks++
+		}
+	}
+	if usageChunks != 1 {
+		t.Fatalf("measured zero emitted %d usage-only chunk(s), want 1", usageChunks)
+	}
+}

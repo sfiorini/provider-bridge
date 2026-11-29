@@ -69,7 +69,10 @@ type Response struct {
 	Model             string             `json:"model,omitempty"`
 	Output            []OutputItem       `json:"output"`
 	OutputText        string             `json:"output_text,omitempty"`
-	Usage             Usage              `json:"usage,omitempty"`
+	// Usage is a pointer so ABSENT usage stays absent on the wire. A provider
+	// that reported no usage must not become a measured zero-token report; a
+	// provider that reported real zeros keeps an explicit object.
+	Usage             *Usage             `json:"usage,omitempty"`
 	Metadata          map[string]any     `json:"metadata,omitempty"`
 	IncompleteDetails *IncompleteDetails `json:"incomplete_details,omitempty"`
 	Error             *ErrorObject       `json:"error,omitempty"`

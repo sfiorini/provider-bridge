@@ -741,6 +741,8 @@ func (s *streamConverterState) convertEvent(events chan<- format.CoreStreamEvent
 				InputTokens:       totalInput,
 				OutputTokens:      ev.Usage.OutputTokens,
 				CachedInputTokens: ev.Usage.CacheReadInputTokens,
+				Reported:          true,
+				Source:            format.UsageProvenanceUpstream,
 			}
 			s.emit(events, format.CoreStreamEvent{
 				Type:       format.CoreEventInProgress,
@@ -1044,6 +1046,8 @@ func (a *AnthropicProviderAdapter) toCoreUsage(u Usage) format.CoreUsage {
 		OutputTokens:      u.OutputTokens,
 		TotalTokens:       totalInput + u.OutputTokens,
 		CachedInputTokens: cached,
+		Reported:          true,
+		Source:            format.UsageProvenanceUpstream,
 	}
 }
 

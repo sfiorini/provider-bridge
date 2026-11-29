@@ -448,9 +448,14 @@ against the installed profile and fails closed (`not_found`) when a name is not
 installed, so a stale graph entry can never enable an unvetted endpoint. A turn
 may therefore be more capable than a tool-free inference call: agent tool
 notifications stay inside the runner and are never turned into consumer
-function calls. Every dispatched turn is logged as `msg="acp turn dispatch"`
-with the pinned runner/profile/credential generation and model option; that line
-is also what the live wire gate correlates against.
+function calls. Every turn is logged in three
+correlated lines sharing the request's `X-Provider-Bridge-Request-Id` and the
+turn id: `msg="acp turn dispatch"` before the RPC (pinned runner/profile/
+credential generation and requested model option), `msg="acp turn started"` for
+the runner acknowledgement (runner generation and the model option the agent
+actually applied) and `msg="acp turn result"` for the single terminal outcome
+with usage presence and provenance. Those three lines are what the live wire gate
+correlates per request.
 
 ### Egress
 

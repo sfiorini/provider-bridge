@@ -52,6 +52,7 @@ import (
 	"providerbridge/internal/format"
 	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/runtime"
 )
 
 // ============================================================================
@@ -198,8 +199,23 @@ func (e *acpMemberExecutor) Supports(protocol string) bool {
 // identity yields a zero runtime: the member stays planned so the attempt fails
 // closed with the credential/internal classification at execution, which keeps
 // the aggregate 503 and the failover behavior an unusable member always had.
-func (e *acpMemberExecutor) PinMemberRuntime(candidate provider.ProviderCandidate) memberRuntime {
-	def, ok := e.srv.activeProviderManager().ProviderDefForKey(candidate.ProviderKey)
+func (e *acpMemberExecutor) PinMemberRuntime(snap *runtime.ConfigSnapshot, candidate provider.ProviderCandidate) memberRuntime {
+	var pm *provider.ProviderManager
+	if snap != nil {
+		pm = snap.ProviderMgr
+	}
+	if pm == nil {
+		// No pinned snapshot (a deployment without a runtime): fall back to the
+		// live manager, which is then also the only manager the request sees.
+		pm = e.srv.activeProviderManager()
+	}
+	if pm == nil {
+		return memberRuntime{
+			Unusable:     fmt.Sprintf("provider %q has no ACP runner/profile reference", candidate.ProviderKey),
+			UnusableKind: failureInternal,
+		}
+	}
+	def, ok := pm.ProviderDefForKey(candidate.ProviderKey)
 	if !ok || def.ACP == nil {
 		return memberRuntime{
 			Unusable:     fmt.Sprintf("provider %q has no ACP runner/profile reference", candidate.ProviderKey),
@@ -902,8 +918,10 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 	// option so an operator (and the live qualification gate) can correlate a
 	// consumer request with the runner turn it produced. No prompt content and no
 	// credential material is logged.
+	correlation := requestCorrelationFrom(ctx)
 	slog.Default().Info("acp turn dispatch",
 		"request_model", req.Model,
+		"request_id", correlation,
 		"turn_id", turnID,
 		"provider", member.Candidate.ProviderKey,
 		"offer", member.Candidate.ModelSlug,
@@ -934,6 +952,25 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 	}
 
 	started := stream.Start()
+	// The runner acknowledgement closes the dispatch story for this request: it
+	// carries the runner generation and the model option the AGENT actually
+	// applied, which is the only acceptable basis for claiming a model ran.
+	slog.Default().Info("acp turn started",
+		"request_model", req.Model,
+		"request_id", correlation,
+		"turn_id", turnID,
+		"provider", member.Candidate.ProviderKey,
+		"offer", member.Candidate.ModelSlug,
+		"runner_id", acp.RunnerID,
+		"runner_generation", started.RunnerGeneration,
+		"profile_id", acp.ProfileID,
+		"instance_id", acp.CredentialInstance,
+		"credential_version", acp.CredentialVersion,
+		"credential_generation", member.Runtime.Generation,
+		"model_option", turnReq.ModelOption,
+		"applied_model_option", started.AppliedModelOption,
+		"mcp", turnReq.MCP,
+		"stream", acpRequestStream(req))
 	if started.AppliedModelOption != "" && started.AppliedModelOption != turnReq.ModelOption {
 		// The agent served a different model than the offer claims. Never label
 		// unverified output with the requested identity.
@@ -943,19 +980,23 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 	}
 
 	if !acpRequestStream(req) {
-		outcome, failure := e.collectTurn(ctx, stream, member, model)
+		outcome, failure := e.collectTurn(ctx, stream, member, model, correlation)
 		_ = client.Close()
 		return outcome, failure
 	}
 
 	events := make(chan format.CoreStreamEvent, 8)
-	go e.streamTurn(ctx, client, stream, member, model, events)
-	return &coreUpstreamOutcome{ModelAlias: model, Preferred: member.Candidate, CoreEvents: events}, nil
+	outcome := &coreUpstreamOutcome{ModelAlias: model, Preferred: member.Candidate, CoreEvents: events}
+	// streamTurn publishes the verified-usage marker on the outcome before it
+	// closes the event channel, so a reader that observed the close also sees
+	// whether usage was measured (a real zero) or absent.
+	go e.streamTurn(ctx, client, stream, member, model, events, outcome, correlation)
+	return outcome, nil
 }
 
 // collectTurn consumes the turn to its terminal result and returns one complete
 // Core response.
-func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStream, member attemptMember, model string) (*coreUpstreamOutcome, *attemptFailure) {
+func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStream, member attemptMember, model string, correlation string) (*coreUpstreamOutcome, *attemptFailure) {
 	var text strings.Builder
 	var usage *format.CoreUsage
 	for {
@@ -975,7 +1016,7 @@ func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStrea
 				case acprunner.UpdateText:
 					text.WriteString(event.Update.Text)
 				case acprunner.UpdateUsage:
-					usage = mergeACPTurnUsage(usage, event.Update.Usage)
+					usage = mergeACPTurnUsage(usage, event.Update.Usage, model)
 				case acprunner.UpdateReasoning:
 					// Public reasoning is not negotiated for the baseline
 					// profile, and signed thinking is never synthesized.
@@ -988,7 +1029,8 @@ func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStrea
 				continue
 			}
 			terminal := *event.Terminal
-			usage = mergeACPTurnUsage(usage, terminal.Usage)
+			usage = mergeACPTurnUsage(usage, terminal.Usage, model)
+			logACPTurnResult(terminal, model, correlation)
 			return acpCoreOutcomeFor(terminal, member, model, text.String(), usage)
 		}
 	}
@@ -996,7 +1038,7 @@ func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStrea
 
 // streamTurn converts ordered runner updates into Core stream events. It owns
 // the runner connection and closes it when the stream ends.
-func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient, stream acpTurnStream, member attemptMember, model string, out chan<- format.CoreStreamEvent) {
+func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient, stream acpTurnStream, member attemptMember, model string, out chan<- format.CoreStreamEvent, outcome *coreUpstreamOutcome, correlation string) {
 	defer close(out)
 	defer func() { _ = client.Close() }()
 
@@ -1077,7 +1119,7 @@ func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient
 						return
 					}
 				case acprunner.UpdateUsage:
-					usage = mergeACPTurnUsage(usage, event.Update.Usage)
+					usage = mergeACPTurnUsage(usage, event.Update.Usage, model)
 				case acprunner.UpdateReasoning:
 					// Not forwarded: see collectTurn.
 				default:
@@ -1092,7 +1134,11 @@ func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient
 			// The runner produced its single terminal result: nothing is left to
 			// cancel, whatever happens while rendering it.
 			terminalSeen = true
-			usage = mergeACPTurnUsage(usage, terminal.Usage)
+			usage = mergeACPTurnUsage(usage, terminal.Usage, model)
+			logACPTurnResult(terminal, model, correlation)
+			// Publish provenance before the terminal frame: an absent report must
+			// reach accounting as absent, a reported zero as a measurement.
+			outcome.OmitUsage = usage == nil || !usage.Reported
 			switch terminal.Outcome {
 			case acprunner.OutcomeSuccess, acprunner.OutcomeIncomplete:
 				if blockOpen {
@@ -1161,10 +1207,10 @@ func (e *acpMemberExecutor) cancelAndDrain(stream acpTurnStream) {
 func acpCoreOutcomeFor(terminal acprunner.TurnResult, member attemptMember, model, text string, usage *format.CoreUsage) (*coreUpstreamOutcome, *attemptFailure) {
 	// The terminal result is the authoritative usage report; fold it in so a
 	// caller cannot lose it.
-	usage = mergeACPTurnUsage(usage, terminal.Usage)
+	usage = mergeACPTurnUsage(usage, terminal.Usage, model)
 	outcome := &coreUpstreamOutcome{ModelAlias: model, Preferred: member.Candidate}
 	response := &format.CoreResponse{ID: acpResponseID(), Model: model}
-	if usage != nil {
+	if usage != nil && usage.Reported {
 		response.Usage = *usage
 	} else {
 		// No verified usage source: never record absent usage as measured zero.
@@ -1232,6 +1278,34 @@ func acpTerminalMessage(terminal acprunner.TurnResult) string {
 	return message
 }
 
+// logACPTurnResult records the single terminal outcome of one runner turn,
+// correlated to the consumer request that caused it and to the turn the runner
+// acknowledged. Usage is reported by PRESENCE and provenance, never as values
+// that could be mistaken for a measured zero.
+func logACPTurnResult(terminal acprunner.TurnResult, model string, correlation string) {
+	usageSource := "none"
+	if terminal.Usage != nil {
+		usageSource = terminal.Usage.Source
+		if usageSource == "" {
+			usageSource = "unknown"
+		}
+	}
+	slog.Default().Info("acp turn result",
+		"request_model", model,
+		"request_id", correlation,
+		"turn_id", terminal.TurnID,
+		"outcome", terminal.Outcome,
+		"stop_reason", terminal.StopReason,
+		"runner_generation", terminal.RunnerGeneration,
+		"profile_id", terminal.ProfileID,
+		"instance_id", terminal.InstanceID,
+		"credential_version", terminal.CredentialVersion,
+		"model_option", terminal.ModelOption,
+		"usage_reported", terminal.Usage != nil,
+		"usage_source", usageSource,
+		"ended_at", terminal.EndedAt)
+}
+
 // logACPDiagnostic records an agent update that is diagnostic only: tool
 // notifications, permission decisions and runner diagnostics never become
 // consumer tool calls or wire content.
@@ -1242,24 +1316,40 @@ func logACPDiagnostic(update *acprunner.TurnUpdate, model string) {
 }
 
 // mergeACPTurnUsage merges one runner usage report into the accumulated Core
-// usage. Absent fields stay absent instead of becoming measured zeros.
-func mergeACPTurnUsage(dst *format.CoreUsage, usage *acprunner.TurnUsage) *format.CoreUsage {
+// usage. Provenance decides whether a report is billable at all:
+//
+//   - The agent's context-window occupancy (source "agent-context") is a
+//     diagnostic: it says how full the window is, not how many tokens the turn
+//     consumed. It is logged and never merged, so it can neither reach a
+//     consumer as token usage nor be billed.
+//   - A prompt-turn usage report (source "agent-reported") is verified and
+//     billable. It is merged even when every count is zero: a reported zero is a
+//     measurement, and must stay distinguishable from absent usage.
+//
+// Usage is only present in the result when a verified source reported it, which
+// is what makes `absent` and `real zero` different wire outcomes downstream.
+func mergeACPTurnUsage(dst *format.CoreUsage, usage *acprunner.TurnUsage, model string) *format.CoreUsage {
 	if usage == nil {
+		return dst
+	}
+	if !usage.Billable() {
+		slog.Default().Info("acp usage diagnostic",
+			"model", model, "source", usage.Source, "context_window_used", usage.TotalTokens)
 		return dst
 	}
 	if dst == nil {
 		dst = &format.CoreUsage{}
 	}
-	if usage.InputTokens > 0 {
-		dst.InputTokens = usage.InputTokens
-	}
-	if usage.OutputTokens > 0 {
-		dst.OutputTokens = usage.OutputTokens
-	}
+	dst.Reported = true
+	dst.Source = format.UsageProvenanceAgentPrompt
+	dst.InputTokens = usage.InputTokens
+	dst.OutputTokens = usage.OutputTokens
 	if usage.TotalTokens > 0 {
 		dst.TotalTokens = usage.TotalTokens
-	} else if dst.TotalTokens == 0 {
-		dst.TotalTokens = dst.InputTokens + dst.OutputTokens
+	} else {
+		// A verified report without a total: the sum of its own verified counts
+		// is the total, never an estimate of anything unmeasured.
+		dst.TotalTokens = usage.InputTokens + usage.OutputTokens
 	}
 	return dst
 }
