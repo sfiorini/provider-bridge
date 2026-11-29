@@ -426,6 +426,32 @@ enroll a write-only secret instead. Do **not** hand-edit an ACP instance into
 credential lifecycle. HTTP providers are unaffected and keep working exactly
 as documented above.
 
+MCP servers are **not** enabled implicitly. The installed profile declares its
+vetted servers (`mcpServers` in the runner config, HTTP transport only), and the
+bridge provider reference lists the names an administrator approves for turns:
+
+```yaml
+acp:
+  runner_id: runner-1
+  address: runner.internal:7443
+  profile_id: opencode
+  mcp: [docs]          # exact profile names; empty means no MCP server
+```
+
+Set it through the authenticated graph surface (`PATCH/PUT /api/v1/config/graph`
+with the provider's `acp` object) or in the seed/mirror YAML before first start;
+console editing is story 5A. A graph edit that only changes `mcp` does not need a
+new credential.
+
+Every ACP turn presents exactly that list; the runner re-validates each name
+against the installed profile and fails closed (`not_found`) when a name is not
+installed, so a stale graph entry can never enable an unvetted endpoint. A turn
+may therefore be more capable than a tool-free inference call: agent tool
+notifications stay inside the runner and are never turned into consumer
+function calls. Every dispatched turn is logged as `msg="acp turn dispatch"`
+with the pinned runner/profile/credential generation and model option; that line
+is also what the live wire gate correlates against.
+
 ### Egress
 
 The default deployment is deny-all: the runner joins only the `acp-runner`
