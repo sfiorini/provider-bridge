@@ -488,3 +488,47 @@ func TestManagedProviderReservesBareOfferFromSingleTargetAlias(t *testing.T) {
 		t.Fatal("single-target alias shadowed a bare managed offer")
 	}
 }
+
+// TestACPMCPListSurvivesLoadAndMirror proves the administrator-approved MCP
+// server names are parsed from the seed, carried into the internal reference and
+// written back by the mirror instead of being dropped (which would silently
+// disable server-side tools on every save).
+func TestACPMCPListSurvivesLoadAndMirror(t *testing.T) {
+	seed := strings.Replace(orderedRoutingLegacyYAML, "routes:\n", `  agent-acp:
+    protocol: acp
+    managed: true
+    allowed_offers: [fast]
+    offers:
+      - model: fast
+    acp:
+      runner_id: runner-1
+      address: runner.internal:7443
+      profile_id: opencode
+      mcp: [docs, search]
+routes:
+`, 1)
+	cfg, err := config.LoadFromYAML([]byte(seed))
+	if err != nil {
+		t.Fatalf("LoadFromYAML() error = %v", err)
+	}
+	def, ok := cfg.ProviderDefs["agent-acp"]
+	if !ok || def.ACP == nil {
+		t.Fatal("ACP provider reference was lost")
+	}
+	if len(def.ACP.MCP) != 2 || def.ACP.MCP[0] != "docs" || def.ACP.MCP[1] != "search" {
+		t.Fatalf("ACP MCP = %v, want [docs search]", def.ACP.MCP)
+	}
+
+	file := cfg.ToFileConfig()
+	written := file.Providers["agent-acp"]
+	if written.ACP == nil || len(written.ACP.MCP) != 2 {
+		t.Fatalf("mirror dropped the MCP list: %+v", written.ACP)
+	}
+	back, err := config.FromFileConfig(file)
+	if err != nil {
+		t.Fatalf("FromFileConfig() error = %v", err)
+	}
+	if got := back.ProviderDefs["agent-acp"].ACP.MCP; len(got) != 2 || got[0] != "docs" || got[1] != "search" {
+		t.Fatalf("round trip lost the MCP list: %v", got)
+	}
+}

@@ -807,7 +807,7 @@ type fakeMemberExecutor struct {
 
 func (f *fakeMemberExecutor) Supports(protocol string) bool { return protocol == f.protocol }
 
-func (f *fakeMemberExecutor) Ineligible(inbound inboundWire, candidate provider.ProviderCandidate, req orderedMemberRequest) string {
+func (f *fakeMemberExecutor) Ineligible(inbound inboundWire, member attemptMember, req orderedMemberRequest) string {
 	return f.ineligible
 }
 

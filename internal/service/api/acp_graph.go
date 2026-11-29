@@ -155,6 +155,28 @@ type acpBindCommit struct {
 	target   config.ACPProviderConfig
 }
 
+// acpProviderConfigEqual compares two ACP references field by field. The struct
+// carries a slice (the approved MCP server names) so it is no longer comparable
+// with ==; every other coordinate still has to match exactly.
+func acpProviderConfigEqual(a, b config.ACPProviderConfig) bool {
+	if a.RunnerID != b.RunnerID || a.Address != b.Address || a.ServerName != b.ServerName ||
+		a.CAFile != b.CAFile || a.CertFile != b.CertFile || a.KeyFile != b.KeyFile ||
+		a.ProfileID != b.ProfileID || a.CredentialInstance != b.CredentialInstance ||
+		a.CredentialVersion != b.CredentialVersion || a.CredentialRevision != b.CredentialRevision ||
+		a.BridgeID != b.BridgeID || a.StoreID != b.StoreID || a.TrustAnchor != b.TrustAnchor {
+		return false
+	}
+	if len(a.MCP) != len(b.MCP) {
+		return false
+	}
+	for i := range a.MCP {
+		if a.MCP[i] != b.MCP[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func requiresACPBind(old, next *config.ACPProviderConfig) bool {
 	if next == nil || next.CredentialInstance == "" {
 		return false
@@ -189,7 +211,7 @@ func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.F
 		if !requiresACPBind(previous, &next) {
 			continue
 		}
-		if key != bind.provider || next != bind.target || strconv.FormatUint(next.CredentialRevision, 10) != revision {
+		if key != bind.provider || !acpProviderConfigEqual(next, bind.target) || strconv.FormatUint(next.CredentialRevision, 10) != revision {
 			return nil, fmt.Errorf("%w: %s", store.ErrACPCredentialVerification, key)
 		}
 		if prev := acpLocation(previous); prev.storeID != "" && prev.acpRunnerTrust == loc.acpRunnerTrust && prev.instance == loc.instance {

@@ -2079,7 +2079,7 @@ func (r *Router) handleACPProviderRevoke(w http.ResponseWriter, req *http.Reques
 	}
 	_, err = r.configGraphService().CommitACP(ctx, currentRevision, nextRevision, func(fresh *config.Config) error {
 		def := fresh.ProviderDefs[key]
-		if !isACPProviderDef(def) || *def.ACP != acp || acpReferenceShared(fresh, key, acp.RunnerID, acp.StoreID, acp.CredentialInstance, version) {
+		if !isACPProviderDef(def) || !acpProviderConfigEqual(*def.ACP, acp) || acpReferenceShared(fresh, key, acp.RunnerID, acp.StoreID, acp.CredentialInstance, version) {
 			return errACPReferenceChanged
 		}
 		next := acp

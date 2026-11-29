@@ -200,7 +200,7 @@ func TestACPPendingRevocationFailsClosedBehindUnpinnedSurvivor(t *testing.T) {
 
 			removeACPReferenceFromStore(t, f, "legacy")
 			retry(http.StatusOK, false)
-			if got := dials.snapshot(); len(got) != 1 || got[0] != proof.config() {
+			if got := dials.snapshot(); len(got) != 1 || !acpProviderConfigEqual(got[0], proof.config()) {
 				t.Fatalf("cleanup dials = %+v, want only the original pinned transport", got)
 			}
 			revokes := fake.revokeRequests()

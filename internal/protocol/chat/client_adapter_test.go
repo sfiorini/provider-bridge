@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,4 +83,103 @@ collect:
 	if last.FinishReason != "tool_calls" {
 		t.Fatalf("final chunk finish_reason = %q, want tool_calls", last.FinishReason)
 	}
+}
+
+// collectChatStream drains a Chat stream result into chunks.
+func collectChatStream(t *testing.T, req *format.CoreRequest, events <-chan format.CoreStreamEvent) []ChatStreamChunk {
+	t.Helper()
+	adapter := NewChatClientAdapter(format.CorePluginHooks{}.WithDefaults())
+	streamAny, err := adapter.FromCoreStream(context.Background(), req, events)
+	if err != nil {
+		t.Fatalf("FromCoreStream: %v", err)
+	}
+	result := streamAny.(*ChatClientStreamResult)
+	var chunks []ChatStreamChunk
+	for chunk := range result.Chan() {
+		chunks = append(chunks, chunk)
+	}
+	return chunks
+}
+
+// TestInboundChatStreamUsageOnlyFinalChunk pins the include_usage contract: the
+// finish chunk carries no usage, and the measured usage follows in its own chunk
+// with an empty choices array.
+func TestInboundChatStreamUsageOnlyFinalChunk(t *testing.T) {
+	events := make(chan format.CoreStreamEvent, 8)
+	events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
+	events <- format.CoreStreamEvent{Type: format.CoreEventInProgress, Model: "m"}
+	events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+	events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "OK"}
+	events <- format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", Model: "m",
+		StopReason: "end_turn", Usage: &format.CoreUsage{InputTokens: 11, OutputTokens: 2, TotalTokens: 13}}
+	close(events)
+
+	req := &format.CoreRequest{Model: "m", Extensions: map[string]any{"chat": map[string]any{"include_usage": true}}}
+	chunks := collectChatStream(t, req, events)
+	if len(chunks) < 2 {
+		t.Fatalf("chunks = %d, want at least a finish and a usage chunk", len(chunks))
+	}
+	finish := chunks[len(chunks)-2]
+	if len(finish.Choices) != 1 || finish.Choices[0].FinishReason != "stop" {
+		t.Fatalf("finish chunk = %+v, want finish_reason stop", finish)
+	}
+	if finish.Usage != nil {
+		t.Fatalf("finish chunk carried usage; it belongs in its own final chunk")
+	}
+	usage := chunks[len(chunks)-1]
+	if len(usage.Choices) != 0 {
+		t.Fatalf("usage chunk choices = %d, want an empty array", len(usage.Choices))
+	}
+	if usage.Usage == nil || usage.Usage.PromptTokens != 11 || usage.Usage.CompletionTokens != 2 {
+		t.Fatalf("usage chunk = %+v, want the measured 11/2", usage.Usage)
+	}
+	encoded, err := json.Marshal(usage)
+	if err != nil {
+		t.Fatalf("marshal usage chunk: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"choices":[]`) {
+		t.Fatalf("usage chunk wire = %s, want an empty choices array", encoded)
+	}
+}
+
+// TestInboundChatStreamErrorEnvelopeAndIncomplete pins the failure terminal and
+// the incomplete mapping.
+func TestInboundChatStreamErrorEnvelopeAndIncomplete(t *testing.T) {
+	t.Run("failure envelope", func(t *testing.T) {
+		events := make(chan format.CoreStreamEvent, 8)
+		events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+		events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "partial"}
+		events <- format.CoreStreamEvent{Type: format.CoreEventFailed,
+			Error: &format.CoreError{Type: "upstream_error", Code: "runner_stream_incomplete", Message: "runner vanished"}}
+		close(events)
+
+		chunks := collectChatStream(t, &format.CoreRequest{Model: "m"}, events)
+		last := chunks[len(chunks)-1]
+		if last.Error == nil || last.Error.Message != "runner vanished" || last.Error.Code != "runner_stream_incomplete" {
+			t.Fatalf("final chunk = %+v, want the error envelope", last)
+		}
+		encoded, err := json.Marshal(last)
+		if err != nil {
+			t.Fatalf("marshal error chunk: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"error":{`) || strings.Contains(string(encoded), "choices") {
+			t.Fatalf("error wire = %s, want the bare error envelope", encoded)
+		}
+	})
+
+	t.Run("incomplete reports length", func(t *testing.T) {
+		events := make(chan format.CoreStreamEvent, 8)
+		events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+		events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "counted"}
+		events <- format.CoreStreamEvent{Type: format.CoreEventIncomplete, Status: "incomplete", Model: "m", StopReason: "max_turn_requests"}
+		close(events)
+
+		chunks := collectChatStream(t, &format.CoreRequest{Model: "m"}, events)
+		last := chunks[len(chunks)-1]
+		if len(last.Choices) != 1 || last.Choices[0].FinishReason != "length" {
+			t.Fatalf("incomplete finish = %+v, want length", last.Choices)
+		}
+	})
 }

@@ -215,6 +215,10 @@ type ACPProviderFileConfig struct {
 	BridgeID           string `yaml:"bridge_id,omitempty" json:"bridge_id,omitempty"`
 	StoreID            string `yaml:"credential_store_id,omitempty" json:"credential_store_id,omitempty"`
 	TrustAnchor        string `yaml:"credential_trust_anchor,omitempty" json:"credential_trust_anchor,omitempty"`
+	// MCP names the administrator-approved MCP servers from the installed
+	// profile. The runner fails closed on any name the profile does not
+	// declare, so a stale entry can never enable an unvetted endpoint.
+	MCP []string `yaml:"mcp,omitempty" json:"mcp,omitempty"`
 }
 
 // MarshalJSON emits the uint64 credential coordinates as decimal strings.
@@ -828,7 +832,34 @@ func fromACPProviderFileConfig(acp *ACPProviderFileConfig) *ACPProviderConfig {
 		StoreID:            strings.TrimSpace(acp.StoreID),
 		TrustAnchor:        acp.TrustAnchor,
 		BridgeID:           strings.TrimSpace(acp.BridgeID),
+		MCP:                normalizeACPMCP(acp.MCP),
 	}
+}
+
+// normalizeACPMCP trims and de-duplicates administrator-configured MCP server
+// names, dropping empty entries. Order is preserved so an operator's list stays
+// readable in the graph.
+func normalizeACPMCP(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // mergeModelDefOverrides applies ModelDefFileConfig overrides on top of a base ModelDef.

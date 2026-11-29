@@ -431,13 +431,23 @@ func (a *ChatClientAdapter) FromCoreResponse(ctx context.Context, resp *format.C
 }
 
 // inboundFinishReason maps a Core stop reason to the Chat Completions
-// finish_reason vocabulary.
+// finish_reason vocabulary. An incomplete response must never report a clean
+// "stop": the closest documented finish for a truncation is "length".
 func inboundFinishReason(coreReason, status string) string {
-	switch coreReason {
-	case "end_turn", "":
-		if status == "incomplete" {
+	if status == "incomplete" {
+		switch coreReason {
+		case "content_filter", "refusal":
+			return "content_filter"
+		case "tool_use", "tool_calls":
+			return "tool_calls"
+		default:
+			// max_tokens, max_output_tokens, max_turn_requests, length and any
+			// other truncation reason.
 			return "length"
 		}
+	}
+	switch coreReason {
+	case "end_turn", "":
 		return "stop"
 	case "stop":
 		return "stop"
@@ -643,6 +653,9 @@ func (a *ChatClientAdapter) chatStreamLoop(
 				usage = coreUsageToChat(event.Usage)
 			}
 
+		// ==================================================================
+		// Lifecycle: completed
+		// ==================================================================
 		case format.CoreEventCompleted:
 			if event.Model != "" {
 				model = event.Model
@@ -656,7 +669,7 @@ func (a *ChatClientAdapter) chatStreamLoop(
 			if stopReason == "" {
 				stopReason = "end_turn"
 			}
-			final := ChatStreamChunk{
+			send(ChatStreamChunk{
 				ID:      id,
 				Object:  "chat.completion.chunk",
 				Created: created,
@@ -666,21 +679,60 @@ func (a *ChatClientAdapter) chatStreamLoop(
 					Delta:        Delta{},
 					FinishReason: inboundFinishReason(stopReason, "completed"),
 				}},
-			}
+				// Bridge accounting always sees the measured usage; the wire only
+				// carries it in the usage-only chunk below when the caller asked.
+				AccountingUsage: usage,
+			})
 			if includeUsage && usage != nil {
-				final.Usage = usage
+				// OpenAI sends the usage on its own final chunk with an empty
+				// choices array, after the chunk carrying finish_reason.
+				send(ChatStreamChunk{
+					ID:      id,
+					Object:  "chat.completion.chunk",
+					Created: created,
+					Model:   model,
+					Choices: []StreamChoice{},
+					Usage:   usage,
+				})
 			}
-			send(final)
 
 		case format.CoreEventIncomplete:
+			if event.Model != "" {
+				model = event.Model
+			}
+			if event.StopReason != "" {
+				stopReason = event.StopReason
+			}
+			if event.Usage != nil {
+				usage = coreUsageToChat(event.Usage)
+			}
 			send(ChatStreamChunk{
-				ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
-				Choices: []StreamChoice{{Index: 0, Delta: Delta{}, FinishReason: "length"}},
+				ID:      id,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []StreamChoice{{
+					Index:        0,
+					Delta:        Delta{},
+					FinishReason: inboundFinishReason(stopReason, "incomplete"),
+				}},
+				AccountingUsage: usage,
 			})
+			if includeUsage && usage != nil {
+				send(ChatStreamChunk{
+					ID:      id,
+					Object:  "chat.completion.chunk",
+					Created: created,
+					Model:   model,
+					Choices: []StreamChoice{},
+					Usage:   usage,
+				})
+			}
 
 		case format.CoreEventFailed:
 			errType := "server_error"
 			msg := "upstream error"
+			code := ""
 			if event.Error != nil {
 				if event.Error.Message != "" {
 					msg = event.Error.Message
@@ -688,15 +740,11 @@ func (a *ChatClientAdapter) chatStreamLoop(
 				if event.Error.Type != "" {
 					errType = event.Error.Type
 				}
+				code = event.Error.Code
 			}
-			// Mid-stream errors are delivered as an error payload on the
-			// data channel, which OpenAI-compatible clients understand.
-			send(ChatStreamChunk{
-				ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
-				Choices: []StreamChoice{{Index: 0, Delta: Delta{}, FinishReason: "error"}},
-			})
-			_ = errType
-			_ = msg
+			// A committed stream cannot be replaced by an HTTP error. Deliver the
+			// OpenAI SSE error envelope and end without a successful finish.
+			send(ChatStreamChunk{Error: &ChatStreamError{Message: msg, Type: errType, Code: code}})
 
 		case format.CorePing:
 			// Chat Completions has no ping event; ignore.

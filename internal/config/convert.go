@@ -207,6 +207,7 @@ func toACPProviderFileConfig(acp *ACPProviderConfig) *ACPProviderFileConfig {
 		StoreID:            acp.StoreID,
 		TrustAnchor:        acp.TrustAnchor,
 		BridgeID:           acp.BridgeID,
+		MCP:                append([]string(nil), acp.MCP...),
 	}
 }
 

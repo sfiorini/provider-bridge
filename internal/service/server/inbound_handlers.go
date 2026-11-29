@@ -578,6 +578,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.recordInboundCompletion(modelAlias, outcome, usage, requestStart, false)
 }
 
+// chatUsageToCore maps the Chat wire usage shape onto Core usage.
+func chatUsageToCore(usage *chat.Usage) format.CoreUsage {
+	out := format.CoreUsage{
+		InputTokens:  usage.PromptTokens,
+		OutputTokens: usage.CompletionTokens,
+		TotalTokens:  usage.TotalTokens,
+	}
+	if usage.PromptTokensDetails != nil {
+		out.CachedInputTokens = usage.PromptTokensDetails.CachedTokens
+	}
+	return out
+}
+
 // writeChatSSE writes the Chat Completions SSE stream and returns the final
 // usage extracted from the stream chunks.
 func (s *Server) writeChatSSE(
@@ -593,15 +606,12 @@ func (s *Server) writeChatSSE(
 	var usage format.CoreUsage
 	for chunk := range result.Chan() {
 		chunk = applyChatPublicModel(publicModel, chunk)
-		if chunk.Usage != nil {
-			usage = format.CoreUsage{
-				InputTokens:  chunk.Usage.PromptTokens,
-				OutputTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:  chunk.Usage.TotalTokens,
-			}
-			if chunk.Usage.PromptTokensDetails != nil {
-				usage.CachedInputTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
+		// Accounting uses the measured usage whether or not the caller asked for
+		// it on the wire.
+		if recorded := chunk.Usage; recorded != nil {
+			usage = chatUsageToCore(recorded)
+		} else if recorded := chunk.AccountingUsage; recorded != nil {
+			usage = chatUsageToCore(recorded)
 		}
 		payload, err := json.Marshal(chunk)
 		if err != nil {

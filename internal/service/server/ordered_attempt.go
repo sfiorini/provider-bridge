@@ -147,6 +147,44 @@ func scopesForCandidate(pm *provider.ProviderManager, c provider.ProviderCandida
 	return []healthScope{offerScope(c), providerScope(c), quotaScopeFor(pm, c)}
 }
 
+// acpCredentialGeneration derives the health generation of one pinned ACP
+// credential. An ACP provider has no API key to hash, so without this every ACP
+// provider would share the "none" generation and a rotation could never recover
+// its own quota or quarantine scope.
+func acpCredentialGeneration(acp *config.ACPProviderConfig) string {
+	if acp == nil {
+		return ""
+	}
+	coordinate := fmt.Sprintf("acp|%s|%s|%d|%d|%s",
+		acp.RunnerID, acp.CredentialInstance, acp.CredentialVersion, acp.CredentialRevision, acp.StoreID)
+	sum := sha256.Sum256([]byte(coordinate))
+	return hex.EncodeToString(sum[:6])
+}
+
+// scopesForMember returns the health scopes of one planned member. A member
+// whose runtime was pinned at plan time scopes its state to that exact
+// generation, so a graph commit or a credential rotation during the request
+// cannot inherit or clear another generation's cooldown.
+func scopesForMember(pm *provider.ProviderManager, member attemptMember) []healthScope {
+	if member.Runtime.ACP == nil {
+		return scopesForCandidate(pm, member.Candidate)
+	}
+	generation := member.Runtime.Generation
+	if generation == "" {
+		generation = acpCredentialGeneration(member.Runtime.ACP)
+	}
+	offer := offerScope(member.Candidate)
+	offer.Generation = generation
+	providerWide := providerScope(member.Candidate)
+	providerWide.Generation = generation
+	quota := healthScope{
+		Kind:       scopeQuota,
+		Key:        "quota:" + member.Candidate.ProviderKey + ":" + generation,
+		Generation: generation,
+	}
+	return []healthScope{offer, providerWide, quota}
+}
+
 // ============================================================================
 // Parsed Retry-After
 // ============================================================================
@@ -484,8 +522,19 @@ type orderedMemberExecutor interface {
 	Supports(protocol string) bool
 	// Ineligible reports the first requested feature this member cannot honor,
 	// so the coordinator can skip it before dispatch and explain why in the
-	// aggregate 400.
-	Ineligible(inbound inboundWire, candidate provider.ProviderCandidate, req orderedMemberRequest) string
+	// aggregate 400. The member carries the runtime pinned at plan time.
+	Ineligible(inbound inboundWire, member attemptMember, req orderedMemberRequest) string
+}
+
+// orderedMemberRuntimeResolver is an extension executor that pins an immutable
+// per-request runtime for a candidate. The plan calls it once per member, before
+// eligibility, so nothing between planning and execution re-reads the graph.
+type orderedMemberRuntimeResolver interface {
+	orderedMemberExecutor
+	// ResolveMemberRuntime returns the runtime to pin for this candidate, or a
+	// reason the member cannot be used at all (missing reference, no bound
+	// credential generation).
+	ResolveMemberRuntime(candidate provider.ProviderCandidate) (memberRuntime, string)
 }
 
 // orderedCoreMemberExecutor is the execution half of an extension member: it
@@ -543,6 +592,23 @@ type attemptMember struct {
 	Candidate provider.ProviderCandidate
 	Ordinal   int
 	Mechanism attemptMechanism
+	// Runtime is the immutable per-request runtime the member executor pinned
+	// at plan time (an ACP runner/profile/credential reference). Eligibility,
+	// execution and health scopes all read this snapshot, so a graph commit in
+	// the middle of a request can never redirect a turn to a different runner,
+	// profile or credential generation.
+	Runtime memberRuntime
+}
+
+// memberRuntime is the immutable runtime a member attempt uses. Only the ACP
+// executor populates it today; HTTP members resolve their upstream from the
+// candidate itself.
+type memberRuntime struct {
+	// ACP is a copy of the provider's durable runner/profile/credential
+	// reference, taken once at plan time.
+	ACP *config.ACPProviderConfig
+	// Generation is the health-scope generation of the pinned credential.
+	Generation string
 }
 
 // ineligibleMember records a member skipped before dispatch, with the reason.
@@ -610,7 +676,25 @@ func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *pr
 	}
 
 	for ordinal, candidate := range candidates {
-		reason := s.memberIneligibility(inbound, candidate, opts)
+		member := attemptMember{
+			Candidate: candidate,
+			Ordinal:   ordinal,
+			Mechanism: memberMechanism(inbound, candidate),
+		}
+		if resolver, ok := s.memberExecutorFor(candidate.Protocol).(orderedMemberRuntimeResolver); ok {
+			runtime, reason := resolver.ResolveMemberRuntime(candidate)
+			if reason != "" {
+				plan.Ineligible = append(plan.Ineligible, ineligibleMember{
+					Ordinal:  ordinal,
+					Provider: candidate.ProviderKey,
+					Model:    candidate.ModelSlug,
+					Reason:   reason,
+				})
+				continue
+			}
+			member.Runtime = runtime
+		}
+		reason := s.memberIneligibility(inbound, member, opts)
 		if reason == "" && opts.PreviousResponseID != "" {
 			reason = s.continuationIneligibility(candidate, storageMembers)
 		}
@@ -623,11 +707,7 @@ func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *pr
 			})
 			continue
 		}
-		plan.Members = append(plan.Members, attemptMember{
-			Candidate: candidate,
-			Ordinal:   ordinal,
-			Mechanism: memberMechanism(inbound, candidate),
-		})
+		plan.Members = append(plan.Members, member)
 	}
 	return plan
 }
@@ -647,12 +727,13 @@ func memberMechanism(inbound inboundWire, candidate provider.ProviderCandidate) 
 }
 
 // memberIneligibility reports why a member cannot honor this request, or "".
-func (s *Server) memberIneligibility(inbound inboundWire, candidate provider.ProviderCandidate, opts attemptOptions) string {
+func (s *Server) memberIneligibility(inbound inboundWire, member attemptMember, opts attemptOptions) string {
+	candidate := member.Candidate
 	if executor := s.memberExecutorFor(candidate.Protocol); executor != nil {
 		// An extension executor (ACP) declares its own wire guarantees: a
 		// stateful agent turn represents far less than an HTTP completion, so it
 		// decides per request and per inbound instead of accepting everything.
-		return executor.Ineligible(inbound, candidate, orderedMemberRequest{
+		return executor.Ineligible(inbound, member, orderedMemberRequest{
 			Inbound:   inbound,
 			Responses: opts.Responses,
 			Core:      opts.Core,
@@ -795,6 +876,24 @@ func markAttemptSideEffects(ctx context.Context) {
 		}
 		state.sideEffects = true
 	}
+}
+
+// clearAttemptSideEffects reopens the retry window of an attempt whose
+// dispatch was provably rejected before it could produce an external effect.
+// It exists for exactly one case: a typed runner rejection of turn/start, which
+// the runner contract guarantees happens before the prompt is dispatched. A
+// lost acknowledgement, a transport failure or any post-acknowledge failure
+// must never clear the mark.
+func clearAttemptSideEffects(ctx context.Context, reason string) {
+	state := attemptFromContext(ctx)
+	if state == nil || !state.sideEffects {
+		return
+	}
+	state.sideEffects = false
+	slog.Default().Info("ordered attempt: dispatch provably rejected before prompt; retry window reopened",
+		"provider", state.member.Candidate.ProviderKey,
+		"model", state.member.Candidate.ModelSlug,
+		"reason", reason)
 }
 
 // attemptPossiblySideEffecting reports whether the attempt may have produced an
@@ -1028,7 +1127,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 			return nil, deadlineOrCanceledError(ctx, plan.Model)
 		}
 		candidate := member.Candidate
-		scopes := scopesForCandidate(pm, candidate)
+		scopes := scopesForMember(pm, member)
 		// The owner token must be unique per request: a repeated token would
 		// let two requests share one half-open lease.
 		owner := fmt.Sprintf("%s#%d#%d#%d", plan.Model, member.Ordinal, attempts, nextAttemptOwnerID())

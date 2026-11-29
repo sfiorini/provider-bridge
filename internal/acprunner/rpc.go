@@ -101,6 +101,24 @@ type Error struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable,omitempty"`
+	// Transport marks an error the client synthesized locally after the request
+	// may already have reached the runner (write failure, lost response,
+	// cancellation or connection loss while awaiting the reply, undecodable
+	// reply). Delivery is then undetermined: a non-idempotent call such as
+	// turn/start must never be replayed. Errors decoded from a runner error
+	// frame leave this false, because the runner rejected the request without
+	// performing it.
+	//
+	// It is never serialized, so a peer cannot claim (or hide) undetermined
+	// delivery.
+	Transport bool `json:"-"`
+}
+
+// DeliveryUndetermined reports whether the request that produced this error may
+// still have reached the runner. Only an error with determined non-delivery may
+// be replayed by the caller.
+func (e *Error) DeliveryUndetermined() bool {
+	return e != nil && e.Transport
 }
 
 // Error implements error.
@@ -1516,15 +1534,17 @@ func (c *Client) StartTurn(ctx context.Context, req TurnRequest) (*TurnStream, e
 			var result CancelResult
 			_ = c.call(cancelCtx, MethodTurnCancel, CancelTurnRequest{TurnID: req.TurnID, LeaseID: start.LeaseID, Generation: start.RunnerGeneration}, &result)
 		}()
-		return nil, &Error{Code: CodeCanceled, Message: ctx.Err().Error()}
+		return nil, &Error{Code: CodeCanceled, Message: ctx.Err().Error(), Transport: true}
 	}
 	if start.TurnID != req.TurnID {
 		forget()
-		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different turn id"}
+		// The runner accepted a different turn: something was started, so this
+		// attempt cannot be replayed safely.
+		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different turn id", Transport: true}
 	}
 	if start.RunnerGeneration != c.hand.Runner.Generation {
 		forget()
-		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different generation"}
+		return nil, &Error{Code: CodeConflict, Message: "runner acknowledged a different generation", Transport: true}
 	}
 	stream.mu.Lock()
 	stream.start = start
@@ -1605,26 +1625,30 @@ func (c *Client) call(ctx context.Context, method string, req any, out any) erro
 	c.writeMu.Unlock()
 	if err != nil {
 		_ = c.Close()
-		return &Error{Code: CodeUnavailable, Message: err.Error(), Retryable: true}
+		// A failed write may have delivered a complete frame before the failure,
+		// so delivery is undetermined.
+		return &Error{Code: CodeUnavailable, Message: err.Error(), Retryable: true, Transport: true}
 	}
 	select {
 	case <-ctx.Done():
-		return &Error{Code: CodeCanceled, Message: ctx.Err().Error()}
+		return &Error{Code: CodeCanceled, Message: ctx.Err().Error(), Transport: true}
 	case <-c.done:
-		return &Error{Code: CodeUnavailable, Message: "runner connection closed", Retryable: true}
+		return &Error{Code: CodeUnavailable, Message: "runner connection closed", Retryable: true, Transport: true}
 	case f, ok := <-ch:
 		if !ok {
-			return &Error{Code: CodeUnavailable, Message: "runner connection closed", Retryable: true}
+			return &Error{Code: CodeUnavailable, Message: "runner connection closed", Retryable: true, Transport: true}
 		}
 		if f.Kind == frameKindError {
 			if f.Error == nil {
-				return &Error{Code: CodeInternal, Message: "runner returned an empty error"}
+				return &Error{Code: CodeInternal, Message: "runner returned an empty error", Transport: true}
 			}
 			return f.Error
 		}
 		if out != nil && len(f.Result) > 0 {
 			if err := json.Unmarshal(f.Result, out); err != nil {
-				return &Error{Code: CodeInternal, Message: "decode runner response: " + err.Error()}
+				// The runner answered, so the request was delivered even though the
+				// reply is unusable here.
+				return &Error{Code: CodeInternal, Message: "decode runner response: " + err.Error(), Transport: true}
 			}
 		}
 		return nil

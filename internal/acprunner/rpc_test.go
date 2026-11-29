@@ -1018,6 +1018,81 @@ func TestTurnStartIsNotRetried(t *testing.T) {
 	}
 }
 
+func TestTurnStartLostAckIsUndeterminedDelivery(t *testing.T) {
+	peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
+		switch f.Method {
+		case MethodInitialize:
+			fakeInitialize(t, conn, f)
+			return true
+		case MethodTurnStart:
+			// The runner received the request and may already be running the
+			// prompt; the acknowledgement never arrives. Delivery is therefore
+			// undetermined and the caller must not replay the turn.
+			return false
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialConfig{
+		Address:  peer.addr,
+		TLS:      peer.ca.clientTLS(t, "bridge", "runner-1"),
+		BridgeID: "bridge",
+		RunnerID: "runner-1",
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	_, err = client.StartTurn(ctx, rpcTurnRequest("inst-lost-ack"))
+	if err == nil {
+		t.Fatal("turn start unexpectedly succeeded")
+	}
+	var rpcErr *Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("error = %v, want a typed rpc error", err)
+	}
+	if !rpcErr.DeliveryUndetermined() {
+		t.Fatalf("lost acknowledgement is not marked as undetermined delivery: %+v", rpcErr)
+	}
+}
+
+func TestTurnStartRejectionIsDeterminedDelivery(t *testing.T) {
+	peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
+		switch f.Method {
+		case MethodInitialize:
+			fakeInitialize(t, conn, f)
+			return true
+		case MethodTurnStart:
+			// A typed rejection frame: the runner refused before dispatching.
+			_ = writeFrame(conn, 1<<20, frame{Kind: frameKindError, ID: f.ID,
+				Error: &Error{Code: CodeNotFound, Message: "no such profile"}})
+			return true
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialConfig{
+		Address:  peer.addr,
+		TLS:      peer.ca.clientTLS(t, "bridge", "runner-1"),
+		BridgeID: "bridge",
+		RunnerID: "runner-1",
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	_, err = client.StartTurn(ctx, rpcTurnRequest("inst-rejected"))
+	var rpcErr *Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != CodeNotFound {
+		t.Fatalf("error = %v, want not_found", err)
+	}
+	if rpcErr.DeliveryUndetermined() {
+		t.Fatal("a runner rejection frame was misread as undetermined delivery")
+	}
+}
+
 func TestTurnStartErrorIsNotRetried(t *testing.T) {
 	peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
 		switch f.Method {

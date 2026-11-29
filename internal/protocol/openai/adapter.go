@@ -204,7 +204,7 @@ func (a *OpenAIAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreR
 
 	// Convert Messages → Output items.
 	var output []OutputItem
-	for _, msg := range resp.Messages {
+		for _, msg := range resp.Messages {
 		if msg.Role != "assistant" {
 			continue
 		}
@@ -213,7 +213,9 @@ func (a *OpenAIAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreR
 		for _, block := range msg.Content {
 			switch block.Type {
 			case "text":
-				textParts = append(textParts, ContentPart{Type: "text", Text: block.Text})
+				// A Responses output message part is typed output_text. A text part
+				// is not part of that wire and strict SDKs reject it.
+				textParts = append(textParts, ContentPart{Type: "output_text", Text: block.Text})
 
 			case "reasoning":
 				output = append(output, OutputItem{
@@ -258,17 +260,15 @@ func (a *OpenAIAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreR
 	response.Output = output
 
 	// Build output_text from message items.
-	var texts []string
-	for _, item := range output {
-		if item.Type == "message" {
-			for _, part := range item.Content {
-				if part.Type == "text" {
-					texts = append(texts, part.Text)
-				}
-			}
+	setResponseOutputText(response)
+
+	// An incomplete response states why it stopped. Without the reason a client
+	// cannot distinguish a truncation from a clean stop.
+	if response.Status == "incomplete" {
+		if reason := responsesIncompleteReason(resp.StopReason); reason != "" {
+			response.IncompleteDetails = &IncompleteDetails{Reason: reason}
 		}
 	}
-	response.OutputText = strings.Join(texts, "")
 
 	// Map usage.
 	usage := Usage{
@@ -851,17 +851,7 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 		// ==================================================================
 		case format.CoreEventCompleted:
 			// Build output_text from message items, same as FromCoreResponse.
-			var texts []string
-			for _, item := range response.Output {
-				if item.Type == "message" {
-					for _, part := range item.Content {
-						if part.Type == "output_text" || part.Type == "text" {
-							texts = append(texts, part.Text)
-						}
-					}
-				}
-			}
-			response.OutputText = strings.Join(texts, "")
+			setResponseOutputText(response)
 			response.Status = "completed"
 			if event.Usage != nil {
 				response.Usage = Usage{
@@ -887,6 +877,20 @@ func (a *OpenAIAdapter) streamLoopWithBuf(ctx context.Context, coreReq *format.C
 		// ==================================================================
 		case format.CoreEventIncomplete:
 			response.Status = "incomplete"
+			setResponseOutputText(response)
+			if reason := responsesIncompleteReason(event.StopReason); reason != "" {
+				response.IncompleteDetails = &IncompleteDetails{Reason: reason}
+			}
+			if event.Usage != nil {
+				response.Usage = Usage{
+					InputTokens:  event.Usage.InputTokens,
+					OutputTokens: event.Usage.OutputTokens,
+					TotalTokens:  event.Usage.InputTokens + event.Usage.OutputTokens,
+					InputTokensDetails: InputTokensDetails{
+						CachedTokens: event.Usage.CachedInputTokens,
+					},
+				}
+			}
 			send(StreamEvent{
 				Event: "response.incomplete",
 				Data: ResponseLifecycleEvent{
@@ -1579,6 +1583,42 @@ func cloneResponse(r *Response) Response {
 		return Response{}
 	}
 	return *r
+}
+
+// setResponseOutputText rebuilds the Response.output_text convenience field from
+// the message output items, in wire order.
+func setResponseOutputText(response *Response) {
+	if response == nil {
+		return
+	}
+	var texts []string
+	for _, item := range response.Output {
+		if item.Type != "message" {
+			continue
+		}
+		for _, part := range item.Content {
+			if part.Type == "output_text" || part.Type == "text" {
+				texts = append(texts, part.Text)
+			}
+		}
+	}
+	response.OutputText = strings.Join(texts, "")
+}
+
+// responsesIncompleteReason maps a Core stop reason onto the Responses
+// incomplete_details.reason vocabulary. Unknown reasons are passed through
+// rather than silently reported as a clean completion.
+func responsesIncompleteReason(stopReason string) string {
+	switch stopReason {
+	case "", "end_turn", "stop":
+		return ""
+	case "max_tokens", "length", "max_output_tokens":
+		return "max_output_tokens"
+	case "content_filter", "refusal":
+		return "content_filter"
+	default:
+		return stopReason
+	}
 }
 
 func isReasoningModel(model string) bool {

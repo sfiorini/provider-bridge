@@ -438,3 +438,81 @@ func TestFromCoreStream_NoDuplicateDoneForToolUse(t *testing.T) {
 		t.Fatalf("output_item.done (tool) count=%d, want 1", itemDone)
 	}
 }
+
+// TestFromCoreResponse_IncompleteCarriesReason proves a collected incomplete
+// response states why it stopped and keeps its typed output_text content.
+func TestFromCoreResponse_IncompleteCarriesReason(t *testing.T) {
+	adapter := openai.NewOpenAIAdapter(format.CorePluginHooks{})
+	coreResp := &format.CoreResponse{
+		ID:         "resp_incomplete",
+		Status:     "incomplete",
+		Model:      "m",
+		StopReason: "max_tokens",
+		Messages: []format.CoreMessage{
+			{Role: "assistant", Content: []format.CoreContentBlock{{Type: "text", Text: "counted"}}},
+		},
+	}
+	result, err := adapter.FromCoreResponse(context.Background(), coreResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := result.(*openai.Response)
+	if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %+v, want reason max_output_tokens", resp.IncompleteDetails)
+	}
+	if len(resp.Output) != 1 || len(resp.Output[0].Content) != 1 {
+		t.Fatalf("output shape = %+v, want one message with one part", resp.Output)
+	}
+	if resp.Output[0].Content[0].Type != "output_text" || resp.Output[0].Content[0].Text != "counted" {
+		t.Fatalf("output part = %+v, want typed output_text", resp.Output[0].Content[0])
+	}
+	if resp.OutputText != "counted" {
+		t.Fatalf("output_text = %q, want counted", resp.OutputText)
+	}
+}
+
+// TestFromCoreStream_IncompleteCarriesReason proves the streaming incomplete
+// terminal states the reason and the accumulated output text.
+func TestFromCoreStream_IncompleteCarriesReason(t *testing.T) {
+	adapter := openai.NewOpenAIAdapter(format.CorePluginHooks{})
+	coreReq := &format.CoreRequest{Model: "m"}
+	evCh := make(chan format.CoreStreamEvent, 8)
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m", ItemID: "resp_1"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventInProgress, Model: "m"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0, ContentBlock: &format.CoreContentBlock{Type: "text"}}
+	evCh <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "counted"}
+	evCh <- format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0}
+	evCh <- format.CoreStreamEvent{Type: format.CoreEventIncomplete, Status: "incomplete", Model: "m", StopReason: "max_tokens"}
+	close(evCh)
+
+	streamAny, err := adapter.FromCoreStream(context.Background(), coreReq, evCh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oaiResult, ok := streamAny.(*openai.OpenAIStreamResult)
+	if !ok {
+		t.Fatal("expected *openai.OpenAIStreamResult")
+	}
+	var incomplete *openai.Response
+	var order []string
+	for ev := range oaiResult.Chan() {
+		order = append(order, ev.Event)
+		if ev.Event == "response.incomplete" {
+			data := ev.Data.(openai.ResponseLifecycleEvent)
+			response := data.Response
+			incomplete = &response
+		}
+	}
+	if incomplete == nil {
+		t.Fatalf("no response.incomplete event: %v", order)
+	}
+	if incomplete.IncompleteDetails == nil || incomplete.IncompleteDetails.Reason != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %+v, want max_output_tokens", incomplete.IncompleteDetails)
+	}
+	if incomplete.OutputText != "counted" {
+		t.Fatalf("output_text = %q, want counted", incomplete.OutputText)
+	}
+	if len(order) < 2 || order[0] != "response.created" || order[1] != "response.in_progress" {
+		t.Fatalf("lifecycle order = %v, want created then in_progress", order)
+	}
+}

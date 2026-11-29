@@ -31,6 +31,7 @@ import (
 	"providerbridge/internal/acprunner"
 	"providerbridge/internal/config"
 	"providerbridge/internal/format"
+	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
 )
 
@@ -48,6 +49,10 @@ type orderedFakeRunner struct {
 	starts  []acprunner.TurnRequest
 	// startErr makes turn/start fail before any prompt is dispatched.
 	startErr error
+	// startErrAfterDispatch simulates a runner that received turn/start (and may
+	// already be running the prompt) while the acknowledgement never reaches the
+	// bridge: the start is recorded and a transport error is returned.
+	startErrAfterDispatch error
 	// appliedOverride replaces the acknowledged model option (a runner that
 	// cannot confirm the requested selection).
 	appliedOverride string
@@ -159,6 +164,12 @@ type orderedFakeRunnerConn struct {
 func (c *orderedFakeRunnerConn) StartTurn(ctx context.Context, req acprunner.TurnRequest) (acpTurnStream, error) {
 	c.runner.mu.Lock()
 	err := c.runner.startErr
+	afterDispatch := c.runner.startErrAfterDispatch
+	if err == nil && afterDispatch != nil {
+		// The runner accepted the request before the acknowledgement was lost.
+		c.runner.starts = append(c.runner.starts, req)
+		err = afterDispatch
+	}
 	if err == nil {
 		c.runner.starts = append(c.runner.starts, req)
 	}
@@ -294,11 +305,36 @@ func TestOrderedACPResponsesStreamingAndCollected(t *testing.T) {
 			t.Fatalf("stream missing %q:\n%s", want, body)
 		}
 	}
+	// Wire fidelity: the collected message content is typed output_text.
+	output, _ := response["output"].([]any)
+	if len(output) != 1 {
+		t.Fatalf("collected output items = %d, want 1", len(output))
+	}
+	message, _ := output[0].(map[string]any)
+	if message["type"] != "message" || message["role"] != "assistant" {
+		t.Fatalf("collected output item = %v, want an assistant message", message)
+	}
+	parts, _ := message["content"].([]any)
+	if len(parts) != 1 {
+		t.Fatalf("collected content parts = %d, want 1", len(parts))
+	}
+	part, _ := parts[0].(map[string]any)
+	if part["type"] != "output_text" || part["text"] != "OK" {
+		t.Fatalf("collected content part = %v, want output_text OK", part)
+	}
+
 	if strings.Contains(body, acpOfferOption) {
 		t.Fatalf("actual model option leaked onto the wire:\n%s", body)
 	}
 	if count := strings.Count(body, "event: response.completed"); count != 1 {
 		t.Fatalf("response.completed frames = %d, want exactly 1", count)
+	}
+	// Wire fidelity: the Responses stream opens with created then in_progress.
+	if !strings.Contains(body, "event: response.in_progress") {
+		t.Fatalf("stream is missing the response.in_progress lifecycle frame:\n%s", body)
+	}
+	if strings.Index(body, "event: response.created") > strings.Index(body, "event: response.in_progress") {
+		t.Fatalf("response.in_progress precedes response.created:\n%s", body)
 	}
 
 	dials, closes, _, starts := runner.snapshot()
@@ -493,6 +529,83 @@ func TestOrderedACPChatStreamingAndCollected(t *testing.T) {
 	}
 }
 
+// TestOrderedACPChatStreamWireFidelity pins the Chat SSE contract: usage travels
+// in its own final chunk with an empty choices array only when the caller asked,
+// and a committed failure ends with the error envelope instead of a synthetic
+// successful finish.
+func TestOrderedACPChatStreamWireFidelity(t *testing.T) {
+	runner := &orderedFakeRunner{}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp")},
+		Routes:    orderedWrapperRoutes("qualified", []config.RouteMember{{Provider: "acp", Model: "glm-5"}}),
+	}, runner)
+
+	t.Run("usage stays off the wire unless requested", func(t *testing.T) {
+		recorder := env.doChat(context.Background(), orderedChatBody("qualified", true, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+		}
+		body := recorder.Body.String()
+		if strings.Contains(body, `"usage"`) {
+			t.Fatalf("usage leaked without stream_options.include_usage:\n%s", body)
+		}
+		if !strings.Contains(body, `"finish_reason":"stop"`) {
+			t.Fatalf("stream missing the terminal finish_reason:\n%s", body)
+		}
+	})
+
+	t.Run("usage-only final chunk", func(t *testing.T) {
+		recorder := env.doChat(context.Background(), orderedChatBody("qualified", true, map[string]any{
+			"stream_options": map[string]any{"include_usage": true},
+		}))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+		}
+		body := recorder.Body.String()
+		finish := strings.Index(body, `"finish_reason":"stop"`)
+		usageFrame := strings.Index(body, `"choices":[],"usage":{`)
+		if finish < 0 || usageFrame < 0 {
+			t.Fatalf("stream is missing the finish or usage-only chunk:\n%s", body)
+		}
+		if usageFrame < finish {
+			t.Fatalf("the usage-only chunk precedes the finish chunk:\n%s", body)
+		}
+		if !strings.Contains(body[usageFrame:], `"prompt_tokens":11`) {
+			t.Fatalf("usage-only chunk lost the measured usage:\n%s", body)
+		}
+		if strings.Count(body, `"usage":{`) != 1 {
+			t.Fatalf("usage appears more than once on the wire:\n%s", body)
+		}
+	})
+
+	t.Run("committed failure uses the SSE error envelope", func(t *testing.T) {
+		runner.setScript(func(stream *orderedFakeTurnStream) {
+			if !stream.update(acprunner.TurnUpdate{Kind: acprunner.UpdateText, Text: "partial"}) {
+				return
+			}
+			stream.terminal(acprunner.TurnResult{
+				Outcome: acprunner.OutcomeFailure,
+				Failure: &acprunner.TurnError{Code: "agent_prompt_failed", Message: "provider rejected mid-turn"},
+				EndedAt: time.Now().UTC(),
+			})
+		})
+		recorder := env.doChat(context.Background(), orderedChatBody("qualified", true, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 once committed (body=%s)", recorder.Code, recorder.Body.String())
+		}
+		body := recorder.Body.String()
+		if !strings.Contains(body, `"error":{`) {
+			t.Fatalf("committed failure did not deliver the SSE error envelope:\n%s", body)
+		}
+		if !strings.Contains(body, "provider rejected mid-turn") {
+			t.Fatalf("error envelope lost the sanitized cause:\n%s", body)
+		}
+		if strings.Contains(body, `"finish_reason"`) {
+			t.Fatalf("a failed stream reported a finish_reason:\n%s", body)
+		}
+	})
+}
+
 // TestOrderedACPChatRejectsUnsupportedFeatures proves the Chat eligibility matrix
 // fails closed before dispatch for everything a single user text turn cannot
 // represent.
@@ -585,6 +698,101 @@ func TestOrderedACPChatRejectsUnsupportedFeatures(t *testing.T) {
 	}
 	if dials, _, _, starts := runner.snapshot(); dials != 0 || len(starts) != 0 {
 		t.Fatalf("ineligible Chat requests reached the runner: dials=%d turns=%d", dials, len(starts))
+	}
+}
+
+// TestOrderedACPChatRejectsUnmodeledPayload proves the raw Chat body is validated
+// before dispatch, not just the shared DTO. The adapter models a subset of the
+// wire: an unknown content part, an unknown tool variant, an unknown message
+// field or an unknown stream option would otherwise be dropped silently and the
+// agent turn would answer a different request than the caller sent.
+func TestOrderedACPChatRejectsUnmodeledPayload(t *testing.T) {
+	runner := &orderedFakeRunner{}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{acpProviderSpec("acp")},
+		Routes:    orderedWrapperRoutes("qualified", []config.RouteMember{{Provider: "acp", Model: "glm-5"}}),
+	}, runner)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "unknown content part type",
+			body: `{"model":"qualified","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}`,
+			want: "input_audio",
+		},
+		{
+			name: "content as an object",
+			body: `{"model":"qualified","messages":[{"role":"user","content":{"type":"text","text":"hello"}}]}`,
+			want: "content",
+		},
+		{
+			name: "image part without a url",
+			body: `{"model":"qualified","messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}`,
+			want: "image",
+		},
+		{
+			name: "unknown tool variant",
+			body: `{"model":"qualified","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"computer_use_preview","display_width":800}]}`,
+			want: "computer_use_preview",
+		},
+		{
+			name: "function tool without a name",
+			body: `{"model":"qualified","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"parameters":{"type":"object"}}}]}`,
+			want: "tools",
+		},
+		{
+			name: "unknown function tool field",
+			body: `{"model":"qualified","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup","handler":"mutate"}}]}`,
+			want: "handler",
+		},
+		{
+			name: "unknown message field",
+			body: `{"model":"qualified","messages":[{"role":"user","content":"hello","audio":{"id":"a1"}}]}`,
+			want: "audio",
+		},
+		{
+			name: "unknown content part field",
+			body: `{"model":"qualified","messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}`,
+			want: "cache_control",
+		},
+		{
+			name: "unknown stream option",
+			body: `{"model":"qualified","stream":true,"stream_options":{"include_usage":true,"include_obfuscation":false},"messages":[{"role":"user","content":"hello"}]}`,
+			want: "stream_options",
+		},
+		{
+			name: "stream options are not an object",
+			body: `{"model":"qualified","stream":true,"stream_options":true,"messages":[{"role":"user","content":"hello"}]}`,
+			want: "stream_options",
+		},
+		{
+			name: "non-boolean include_usage",
+			body: `{"model":"qualified","stream":true,"stream_options":{"include_usage":"yes"},"messages":[{"role":"user","content":"hello"}]}`,
+			want: "stream_options",
+		},
+		{
+			name: "unknown role",
+			body: `{"model":"qualified","messages":[{"role":"observer","content":"hello"}]}`,
+			want: "observer",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			recorder := env.doChat(context.Background(), testCase.body)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%s)", recorder.Code, recorder.Body.String())
+			}
+			if !strings.Contains(recorder.Body.String(), testCase.want) {
+				t.Fatalf("native 400 does not name %q:\n%s", testCase.want, recorder.Body.String())
+			}
+		})
+	}
+	if dials, _, _, starts := runner.snapshot(); dials != 0 || len(starts) != 0 {
+		t.Fatalf("unmodeled Chat payloads reached the runner: dials=%d turns=%d", dials, len(starts))
 	}
 }
 
@@ -734,6 +942,53 @@ func TestOrderedACPMixedWrapperServesEligibleHTTP(t *testing.T) {
 // ============================================================================
 // Failover, terminal and cancellation boundaries
 // ============================================================================
+
+// TestOrderedACPLostStartAcknowledgementIsTerminal proves the replay window
+// closes before turn/start is written, not after the runner answers. A runner
+// that received the request but whose acknowledgement is lost may already be
+// running the prompt, so the request terminates on the first member, no HTTP
+// fallback runs, and the offer is not penalized for an ambiguous delivery.
+func TestOrderedACPLostStartAcknowledgementIsTerminal(t *testing.T) {
+	runner := &orderedFakeRunner{startErrAfterDispatch: &acprunner.Error{
+		Code:      acprunner.CodeUnavailable,
+		Message:   "runner connection closed",
+		Retryable: true,
+		Transport: true,
+	}}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{
+			acpProviderSpec("acp"),
+			{Key: "raw", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-raw"}},
+		},
+		Routes: map[string]provider.ModelRoute{
+			"coding": {Members: []config.RouteMember{
+				{Provider: "acp", Model: "glm-5"},
+				{Provider: "raw", Model: "m-raw"},
+			}},
+		},
+	}, runner)
+
+	recorder := env.doResponses(context.Background(), orderedResponsesBody("coding", false, map[string]any{"store": false}))
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want a terminal 502 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "side effects") {
+		t.Fatalf("terminal error does not explain the closed replay window:\n%s", recorder.Body.String())
+	}
+	if env.upstreams["raw"].Calls() != 0 {
+		t.Fatalf("an undetermined turn/start delivery fell back to another member (calls=%d)", env.upstreams["raw"].Calls())
+	}
+	dials, closes, _, starts := runner.snapshot()
+	if dials != 1 || len(starts) != 1 {
+		t.Fatalf("runner dials=%d turns=%d, want exactly one dispatched turn", dials, len(starts))
+	}
+	if closes != 1 {
+		t.Fatalf("runner connection closes = %d, want 1 (cancelling the unknown turn)", closes)
+	}
+	if entry := env.healthEntry(offerScope(provider.ProviderCandidate{ProviderKey: "acp", ModelSlug: "glm-5"}).Key); entry != nil {
+		t.Fatalf("an ambiguous delivery cooled the offer (entry=%+v)", entry)
+	}
+}
 
 // TestOrderedACPTurnStartFailureFailsOverBeforePrompt proves a turn/start
 // failure happens before any prompt dispatch, so it is replay-safe: the next
@@ -952,6 +1207,23 @@ func TestOrderedACPTerminalMapping(t *testing.T) {
 		if response["status"] != "incomplete" {
 			t.Fatalf("status field = %v, want incomplete", response["status"])
 		}
+		details, _ := response["incomplete_details"].(map[string]any)
+		if details == nil || details["reason"] != "max_output_tokens" {
+			t.Fatalf("incomplete_details = %v, want reason max_output_tokens", response["incomplete_details"])
+		}
+
+		// The same truncation on the streaming wire states the reason too.
+		streamRecorder := env.doResponses(context.Background(), orderedResponsesBody("qualified", true, map[string]any{"store": false}))
+		if streamRecorder.Code != http.StatusOK {
+			t.Fatalf("streaming status = %d, want 200 (body=%s)", streamRecorder.Code, streamRecorder.Body.String())
+		}
+		streamBody := streamRecorder.Body.String()
+		if !strings.Contains(streamBody, "event: response.incomplete") {
+			t.Fatalf("stream missing response.incomplete:\n%s", streamBody)
+		}
+		if !strings.Contains(streamBody, `"incomplete_details":{"reason":"max_output_tokens"}`) {
+			t.Fatalf("stream incomplete_details does not state the reason:\n%s", streamBody)
+		}
 
 		chatRecorder := env.doChat(context.Background(), orderedChatBody("qualified", false, nil))
 		if chatRecorder.Code != http.StatusOK {
@@ -1145,3 +1417,153 @@ func TestOrderedACPModelOptionMismatchFailsClosed(t *testing.T) {
 		t.Fatalf("status = %d, want 502 for an unverified model option (body=%s)", recorder.Code, recorder.Body.String())
 	}
 }
+
+// TestOrderedACPPinnedRuntimeSurvivesGraphChange proves the immutable runtime
+// pin: once a member is planned, eligibility, execution and billing read that
+// snapshot even if the live graph is replaced before the runner is dialed. A
+// turn can therefore never reach a profile, credential generation or MCP set the
+// administrator never approved for this request.
+func TestOrderedACPPinnedRuntimeSurvivesGraphChange(t *testing.T) {
+	runner := &orderedFakeRunner{}
+	spec := acpProviderSpec("acp")
+	spec.ACP = &config.ACPProviderConfig{
+		RunnerID:           "runner-1",
+		Address:            "127.0.0.1:1",
+		ProfileID:          "opencode",
+		CredentialInstance: "inst-1",
+		CredentialVersion:  3,
+		CredentialRevision: 7,
+		MCP:                []string{"docs"},
+	}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{spec},
+		Routes:    orderedWrapperRoutes("qualified", []config.RouteMember{{Provider: "acp", Model: "glm-5"}}),
+	}, runner)
+
+	route, err := env.pm.ResolveModel("qualified")
+	if err != nil {
+		t.Fatalf("resolve model: %v", err)
+	}
+	coreReq := &format.CoreRequest{
+		Model:    "qualified",
+		Messages: []format.CoreMessage{{Role: "user", Content: []format.CoreContentBlock{{Type: "text", Text: "hello"}}}},
+	}
+	rawBody := json.RawMessage(orderedResponsesBody("qualified", false, map[string]any{"store": false}))
+	plan := env.srv.planOrderedAttempt(inboundResponses, "qualified", route, attemptOptions{
+		StoreRequested: false,
+		Responses:      &openai.ResponsesRequest{Model: "qualified", Store: boolPtr(false), Input: json.RawMessage(`"hello"`)},
+		Core:           coreReq,
+		RawBody:        rawBody,
+	})
+	if len(plan.Members) != 1 {
+		t.Fatalf("planned members = %d, want 1 (ineligible=%+v)", len(plan.Members), plan.Ineligible)
+	}
+	member := plan.Members[0]
+	if member.Runtime.ACP == nil {
+		t.Fatal("the ACP member has no pinned runtime")
+	}
+	if member.Runtime.ACP.ProfileID != "opencode" || member.Runtime.ACP.CredentialInstance != "inst-1" || member.Runtime.ACP.CredentialVersion != 3 {
+		t.Fatalf("pinned runtime = %+v, want the graph reference at plan time", member.Runtime.ACP)
+	}
+	if member.Runtime.Generation == "" || member.Runtime.Generation == "none" {
+		t.Fatalf("pinned generation = %q, want a credential-derived generation", member.Runtime.Generation)
+	}
+
+	// Replace the live manager with one whose ACP reference points at a
+	// different profile, credential generation and MCP set.
+	rotated := spec
+	rotated.ACP = &config.ACPProviderConfig{
+		RunnerID:           "runner-1",
+		Address:            "127.0.0.1:1",
+		ProfileID:          "other-profile",
+		CredentialInstance: "inst-2",
+		CredentialVersion:  9,
+		CredentialRevision: 11,
+		MCP:                []string{"unapproved"},
+	}
+	otherMgr, err := provider.NewProviderManager(map[string]provider.ProviderConfig{
+		"acp": {
+			Protocol:      config.ProtocolACP,
+			ModelNames:    []string{"glm-5"},
+			Managed:       true,
+			Offers:        []config.OfferEntry{{Model: "glm-5", UpstreamName: acpOfferOption}},
+			AllowedOffers: []string{"glm-5"},
+			ACP:           rotated.ACP,
+		},
+	}, orderedWrapperRoutes("qualified", []config.RouteMember{{Provider: "acp", Model: "glm-5"}}))
+	if err != nil {
+		t.Fatalf("build rotated manager: %v", err)
+	}
+	env.srv.providerMgr = otherMgr
+
+	executor := env.srv.memberExecutorFor(config.ProtocolACP)
+	coreExecutor, ok := executor.(orderedCoreMemberExecutor)
+	if !ok {
+		t.Fatal("the ACP executor has no Core member path")
+	}
+	if reason := executor.Ineligible(inboundResponses, member, orderedMemberRequest{
+		Inbound:   inboundResponses,
+		Responses: &openai.ResponsesRequest{Model: "qualified", Store: boolPtr(false), Input: json.RawMessage(`"hello"`)},
+		Core:      coreReq,
+		RawBody:   rawBody,
+	}); reason != "" {
+		t.Fatalf("the planned member became ineligible after the graph change: %s", reason)
+	}
+	outcome, failure := coreExecutor.ExecuteCoreMember(context.Background(), orderedMemberRequest{
+		Inbound: inboundResponses,
+		Model:   "qualified",
+		Core:    coreReq,
+		RawBody: rawBody,
+	}, member)
+	if failure != nil {
+		t.Fatalf("pinned execution failed: %+v", failure)
+	}
+	if outcome == nil || outcome.CoreResp == nil || outcome.CoreResp.Status != "completed" {
+		t.Fatalf("outcome = %+v, want a completed Core response", outcome)
+	}
+	_, _, _, starts := runner.snapshot()
+	if len(starts) != 1 {
+		t.Fatalf("runner turns = %d, want 1", len(starts))
+	}
+	start := starts[0]
+	if start.ProfileID != "opencode" || start.InstanceID != "inst-1" || start.CredentialVersion != 3 {
+		t.Fatalf("turn used the replaced graph reference: %+v", start)
+	}
+	if len(start.MCP) != 1 || start.MCP[0] != "docs" {
+		t.Fatalf("turn MCP = %v, want the approved [docs] pinned at plan time", start.MCP)
+	}
+}
+
+// TestOrderedACPScopesAreCredentialGenerationScoped proves ACP health state is
+// scoped to the pinned credential generation instead of the shared "none" the
+// API-key hash produces for an ACP provider.
+func TestOrderedACPScopesAreCredentialGenerationScoped(t *testing.T) {
+	acp := &config.ACPProviderConfig{RunnerID: "runner-1", CredentialInstance: "inst-1", CredentialVersion: 3}
+	member := attemptMember{
+		Candidate: provider.ProviderCandidate{ProviderKey: "acp", ModelSlug: "glm-5"},
+		Runtime:   memberRuntime{ACP: acp, Generation: acpCredentialGeneration(acp)},
+	}
+	scopes := scopesForMember(nil, member)
+	if len(scopes) != 3 {
+		t.Fatalf("scopes = %d, want 3", len(scopes))
+	}
+	generation := acpCredentialGeneration(acp)
+	if generation == "" || generation == "none" {
+		t.Fatalf("generation = %q, want a credential-derived value", generation)
+	}
+	for _, scope := range scopes {
+		if scope.Generation != generation {
+			t.Fatalf("scope %s generation = %q, want %q", scope.Kind, scope.Generation, generation)
+		}
+	}
+	if !strings.Contains(scopes[2].Key, generation) {
+		t.Fatalf("quota scope key %q does not include the generation", scopes[2].Key)
+	}
+
+	rotated := &config.ACPProviderConfig{RunnerID: "runner-1", CredentialInstance: "inst-1", CredentialVersion: 4}
+	if acpCredentialGeneration(rotated) == generation {
+		t.Fatal("a rotated credential generation kept the previous scope key")
+	}
+}
+
+func boolPtr(value bool) *bool { return &value }

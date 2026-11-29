@@ -164,6 +164,38 @@ type ChatStreamChunk struct {
 	Model   string         `json:"model"`
 	Choices []StreamChoice `json:"choices"`
 	Usage   *Usage         `json:"usage,omitempty"` // only on final chunk when stream_options.include_usage
+	// Error is set on the terminal mid-stream failure payload. When present the
+	// chunk marshals as the OpenAI SSE error envelope ({"error":{...}}) instead
+	// of a completion chunk, because a failure must never be reported as a
+	// successful finish.
+	Error *ChatStreamError `json:"error,omitempty"`
+	// AccountingUsage carries the measured usage for bridge-side accounting
+	// even when the consumer did not ask for it on the wire. It is never
+	// serialized, so a caller that omits stream_options.include_usage does not
+	// receive usage it did not request.
+	AccountingUsage *Usage `json:"-"`
+}
+
+// ChatStreamError is the OpenAI-compatible error object delivered inside an SSE
+// stream after the response has already been committed.
+type ChatStreamError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code,omitempty"`
+}
+
+// MarshalJSON renders either a completion chunk or the SSE error envelope. A
+// committed stream that fails must end with the error object alone: emitting a
+// chunk with a synthetic finish_reason would tell the client the completion
+// succeeded.
+func (c ChatStreamChunk) MarshalJSON() ([]byte, error) {
+	if c.Error != nil {
+		return json.Marshal(struct {
+			Error *ChatStreamError `json:"error"`
+		}{Error: c.Error})
+	}
+	type alias ChatStreamChunk
+	return json.Marshal(alias(c))
 }
 
 // StreamChoice represents a single streaming choice with delta content.

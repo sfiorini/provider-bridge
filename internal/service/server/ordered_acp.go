@@ -190,16 +190,36 @@ func (e *acpMemberExecutor) Supports(protocol string) bool {
 	return protocol == config.ProtocolACP
 }
 
+// ResolveMemberRuntime pins the provider's durable runner/profile/credential
+// reference for one request. Everything after this point — eligibility,
+// execution and health scopes — reads the pinned copy, never the live graph.
+func (e *acpMemberExecutor) ResolveMemberRuntime(candidate provider.ProviderCandidate) (memberRuntime, string) {
+	def, ok := e.srv.activeProviderManager().ProviderDefForKey(candidate.ProviderKey)
+	if !ok || def.ACP == nil {
+		return memberRuntime{}, "provider has no ACP runner/profile reference"
+	}
+	acp := *def.ACP
+	acp.MCP = append([]string(nil), def.ACP.MCP...)
+	if strings.TrimSpace(acp.ProfileID) == "" {
+		return memberRuntime{}, "provider has no installed ACP profile"
+	}
+	if strings.TrimSpace(acp.CredentialInstance) == "" || acp.CredentialVersion == 0 {
+		return memberRuntime{}, fmt.Sprintf("provider %q has no bound ACP credential generation", candidate.ProviderKey)
+	}
+	if strings.TrimSpace(acp.RunnerID) == "" {
+		return memberRuntime{}, "provider has no runner identity"
+	}
+	return memberRuntime{ACP: &acp, Generation: acpCredentialGeneration(&acp)}, ""
+}
+
 // Ineligible returns the first requested feature a pinned ACP turn cannot
 // represent, or "" when the member may serve the request. The reason names the
 // field so the aggregate 400 tells the caller what to change.
-func (e *acpMemberExecutor) Ineligible(inbound inboundWire, candidate provider.ProviderCandidate, req orderedMemberRequest) string {
-	def, ok := e.srv.activeProviderManager().ProviderDefForKey(candidate.ProviderKey)
-	if !ok || def.ACP == nil {
-		return "provider has no ACP runner/profile reference"
-	}
-	if strings.TrimSpace(def.ACP.ProfileID) == "" {
-		return "provider has no installed ACP profile"
+func (e *acpMemberExecutor) Ineligible(inbound inboundWire, member attemptMember, req orderedMemberRequest) string {
+	if member.Runtime.ACP == nil {
+		// The plan pins the runtime before eligibility; a missing pin means the
+		// member cannot be served, never that it silently degrades.
+		return "provider has no pinned ACP runtime"
 	}
 	switch inbound {
 	case inboundMessages:
@@ -218,10 +238,14 @@ func (e *acpMemberExecutor) Ineligible(inbound inboundWire, candidate provider.P
 		if req.Core == nil {
 			return "missing Core request"
 		}
-		if reason := acpCoreIneligibility(req.Core); reason != "" {
+		// Validate the original wire payload first: Core conversion drops fields
+		// and content parts it does not model, so a Core-only check would report a
+		// misleading reason (or none at all) for a request the caller did not
+		// send.
+		if reason := acpUnsupportedChatPayload(req.RawBody); reason != "" {
 			return reason
 		}
-		return acpUnmodeledChatField(req.RawBody)
+		return acpCoreIneligibility(req.Core)
 	default:
 		return fmt.Sprintf("inbound %q has no ACP executor", inbound)
 	}
@@ -326,9 +350,188 @@ var acpKnownChatFields = map[string]bool{
 }
 
 // acpUnmodeledChatField returns the first raw Chat body field the ACP path cannot
-// represent.
+// represent. Kept for the top-level allowlist; acpUnsupportedChatPayload adds the
+// nested validation a shared DTO silently flattens.
 func acpUnmodeledChatField(raw json.RawMessage) string {
 	return acpUnmodeledField(raw, acpKnownChatFields)
+}
+
+// acpKnownChatMessageFields lists the message fields the ACP path can represent,
+// per role. Every other field would be dropped by the shared DTO, so it is
+// refused instead of silently changing the request.
+var acpKnownChatMessageFields = map[string]map[string]bool{
+	"user":      {"role": true, "content": true, "name": true},
+	"assistant": {"role": true, "content": true, "name": true, "tool_calls": true},
+	"system":    {"role": true, "content": true, "name": true},
+	"developer": {"role": true, "content": true, "name": true},
+	"tool":      {"role": true, "content": true, "tool_call_id": true},
+}
+
+// acpKnownChatContentPartFields lists the fields of one accepted content part.
+var acpKnownChatContentPartFields = map[string]bool{"type": true, "text": true}
+
+// acpKnownChatToolFields lists the fields of one function tool declaration.
+var acpKnownChatToolFields = map[string]bool{"name": true, "description": true, "parameters": true, "strict": true}
+
+// acpUnsupportedChatPayload validates the original nested Chat body before an ACP
+// dispatch. The shared Chat DTO models a subset of the wire: unknown content
+// parts, unknown tool variants, unknown message fields and unknown stream
+// options are dropped during Core conversion, so validating only the top-level
+// field names (or only the converted Core request) would let an agent answer a
+// different request than the one the caller sent.
+func acpUnsupportedChatPayload(raw json.RawMessage) string {
+	if !rawJSONPresent(raw) {
+		return ""
+	}
+	if reason := acpUnmodeledChatField(raw); reason != "" {
+		return reason
+	}
+	var body struct {
+		Messages      []json.RawMessage `json:"messages"`
+		Tools         []json.RawMessage `json:"tools"`
+		StreamOptions json.RawMessage   `json:"stream_options"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "unparsable request body"
+	}
+	if reason := acpChatStreamOptionsReason(body.StreamOptions); reason != "" {
+		return reason
+	}
+	for index, rawMessage := range body.Messages {
+		if reason := acpChatMessageReason(rawMessage, index); reason != "" {
+			return reason
+		}
+	}
+	for index, rawTool := range body.Tools {
+		if reason := acpChatToolReason(rawTool, index); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+// acpChatStreamOptionsReason validates stream_options. Only the documented
+// include_usage flag exists; anything else would be ignored by both the adapter
+// and the ACP path.
+func acpChatStreamOptionsReason(raw json.RawMessage) string {
+	if !rawJSONPresent(raw) {
+		return ""
+	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &options); err != nil {
+		return "stream_options must be an object"
+	}
+	for key, value := range options {
+		if key != "include_usage" {
+			return fmt.Sprintf("stream_options.%s", key)
+		}
+		trimmed := strings.TrimSpace(string(value))
+		if trimmed != "true" && trimmed != "false" {
+			return "stream_options.include_usage must be a boolean"
+		}
+	}
+	return ""
+}
+
+// acpChatMessageReason validates one message: its role, its own fields and its
+// content parts.
+func acpChatMessageReason(raw json.RawMessage, index int) string {
+	var message map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &message); err != nil {
+		return fmt.Sprintf("messages[%d] must be an object", index)
+	}
+	var role string
+	if rawRole, ok := message["role"]; ok {
+		_ = json.Unmarshal(rawRole, &role)
+	}
+	allowed, known := acpKnownChatMessageFields[role]
+	if !known {
+		return fmt.Sprintf("message role %q", role)
+	}
+	for field := range message {
+		if !allowed[field] {
+			return fmt.Sprintf("messages[%d].%s", index, field)
+		}
+	}
+	return acpChatContentReason(message["content"], index)
+}
+
+// acpChatContentReason validates one message content value: a string, or an
+// array of text parts. Images and unknown part types are refused, as is the
+// object form the adapter would otherwise drop.
+func acpChatContentReason(raw json.RawMessage, index int) string {
+	if !rawJSONPresent(raw) {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return ""
+	}
+	var parts []json.RawMessage
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return fmt.Sprintf("messages[%d].content must be a string or an array of parts", index)
+	}
+	for partIndex, rawPart := range parts {
+		var part map[string]json.RawMessage
+		if err := json.Unmarshal(rawPart, &part); err != nil {
+			return fmt.Sprintf("messages[%d].content[%d] must be an object", index, partIndex)
+		}
+		var partType string
+		if rawType, ok := part["type"]; ok {
+			_ = json.Unmarshal(rawType, &partType)
+		}
+		switch partType {
+		case "text":
+			for field := range part {
+				if !acpKnownChatContentPartFields[field] {
+					return fmt.Sprintf("messages[%d].content[%d].%s", index, partIndex, field)
+				}
+			}
+		case "image_url", "input_image":
+			return fmt.Sprintf("messages[%d].content[%d] is image input (images are not verified for this ACP profile)", index, partIndex)
+		default:
+			return fmt.Sprintf("messages[%d].content[%d] type %q", index, partIndex, partType)
+		}
+	}
+	return ""
+}
+
+// acpChatToolReason validates one tool declaration. ACP members cannot execute
+// consumer tools, so a function tool is refused later by the Core check; what
+// matters here is that the shared DTO does not silently drop one. An unknown
+// tool type or a nameless function would produce zero Core tools and look
+// eligible.
+func acpChatToolReason(raw json.RawMessage, index int) string {
+	var tool map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &tool); err != nil {
+		return fmt.Sprintf("tools[%d] must be an object", index)
+	}
+	var toolType string
+	if rawType, ok := tool["type"]; ok {
+		_ = json.Unmarshal(rawType, &toolType)
+	}
+	switch toolType {
+	case "web_search", "web_search_preview":
+		return ""
+	case "function":
+		var function map[string]json.RawMessage
+		if err := json.Unmarshal(tool["function"], &function); err != nil {
+			return fmt.Sprintf("tools[%d].function must be an object", index)
+		}
+		var name string
+		_ = json.Unmarshal(function["name"], &name)
+		if strings.TrimSpace(name) == "" {
+			return fmt.Sprintf("tools[%d].function.name", index)
+		}
+		for field := range function {
+			if !acpKnownChatToolFields[field] {
+				return fmt.Sprintf("tools[%d].function.%s", index, field)
+			}
+		}
+		return ""
+	default:
+		return fmt.Sprintf("tools[%d] type %q", index, toolType)
+	}
 }
 
 // acpUnmodeledResponsesField returns the first raw body field the ACP path cannot
@@ -559,6 +762,33 @@ func acpRequestPrompt(req orderedMemberRequest) (string, string) {
 	return "", "missing request"
 }
 
+// acpMCPNames copies the administrator-approved MCP server names pinned on the
+// provider reference into the turn request. The runner re-validates every name
+// against the installed profile, so an unknown or removed server fails closed
+// before the agent starts.
+func acpMCPNames(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // acpRequestStream reports whether the member attempt must stream.
 func acpRequestStream(req orderedMemberRequest) bool {
 	if req.Responses != nil {
@@ -574,22 +804,16 @@ func acpRequestStream(req orderedMemberRequest) bool {
 // Execution
 // ============================================================================
 
-// referenceFor returns the provider's durable ACP reference.
-func (e *acpMemberExecutor) referenceFor(candidate provider.ProviderCandidate) (*config.ACPProviderConfig, *attemptFailure) {
-	def, ok := e.srv.activeProviderManager().ProviderDefForKey(candidate.ProviderKey)
-	if !ok || def.ACP == nil {
+// referenceFor returns the runtime pinned for this member. It never re-reads the
+// graph: a commit during the request cannot swap the runner, profile or
+// credential generation under an attempt that already passed eligibility.
+func (e *acpMemberExecutor) referenceFor(member attemptMember) (*config.ACPProviderConfig, *attemptFailure) {
+	if member.Runtime.ACP == nil {
 		return nil, &attemptFailure{Kind: failureInternal,
-			Message: fmt.Sprintf("provider %q has no ACP runner/profile reference", candidate.ProviderKey)}
+			Message: fmt.Sprintf("provider %q has no pinned ACP runtime", member.Candidate.ProviderKey)}
 	}
-	acp := *def.ACP
-	if strings.TrimSpace(acp.ProfileID) == "" {
-		return nil, &attemptFailure{Kind: failureInternal,
-			Message: fmt.Sprintf("provider %q has no installed ACP profile", candidate.ProviderKey)}
-	}
-	if strings.TrimSpace(acp.CredentialInstance) == "" || acp.CredentialVersion == 0 {
-		return nil, &attemptFailure{Kind: failureCredential,
-			Message: fmt.Sprintf("provider %q has no bound ACP credential generation", candidate.ProviderKey)}
-	}
+	acp := *member.Runtime.ACP
+	acp.MCP = append([]string(nil), member.Runtime.ACP.MCP...)
 	return &acp, nil
 }
 
@@ -606,7 +830,7 @@ func (e *acpMemberExecutor) dial(ctx context.Context, acp config.ACPProviderConf
 // Core response (collected) or a Core event stream (streaming). The coordinator
 // owns staging, commit and failover around it.
 func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (*coreUpstreamOutcome, *attemptFailure) {
-	acp, failure := e.referenceFor(member.Candidate)
+	acp, failure := e.referenceFor(member)
 	if failure != nil {
 		return nil, failure
 	}
@@ -642,17 +866,31 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 		// the profile default is to deny permission prompts. A request that
 		// needs either is ineligible above.
 		PermissionMode: acprunner.PermissionDeny,
+		MCP:            acpMCPNames(acp.MCP),
 		TurnTimeout:    acpTurnTimeout(ctx),
 	}
+	// turn/start is the RPC that authorizes the runner to execute the prompt, so
+	// the retry window closes before the frame is written — not after the
+	// acknowledgement. A lost acknowledgement, a runner crash during delivery or
+	// any ambiguous transport outcome is therefore terminal, never a failover.
+	// Only a determined rejection (a typed runner error frame, or a local
+	// pre-write refusal) reopens the window.
+	markAttemptSideEffects(ctx)
 	stream, err := client.StartTurn(ctx, turnReq)
 	if err != nil {
 		_ = client.Close()
-		return nil, classifyACPTurnStartFailure(err, ctx)
+		failure := classifyACPTurnStartFailure(err, ctx)
+		if acpStartConfirmedPrePrompt(err) {
+			// The runner owns the contract that an error return means no
+			// generation was dispatched; replaying is then safe.
+			clearAttemptSideEffects(ctx, failure.Message)
+		} else {
+			// Delivery is undetermined: keep the window closed and report the
+			// attempt as ambiguous so the coordinator answers terminally.
+			failure = ambiguousACPTurnStartFailure(failure, err)
+		}
+		return nil, failure
 	}
-	// The runner acknowledged the turn, which means the prompt has been (or is
-	// about to be) dispatched to the agent. From here on a retry could duplicate
-	// an external effect, so the attempt's replay window is closed.
-	markAttemptSideEffects(ctx)
 
 	started := stream.Start()
 	if started.AppliedModelOption != "" && started.AppliedModelOption != turnReq.ModelOption {
@@ -741,6 +979,11 @@ func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient
 	}
 
 	if !send(format.CoreStreamEvent{Type: format.CoreEventCreated, Model: model, ItemID: acpResponseID()}) {
+		return
+	}
+	// The Responses wire expects response.created then response.in_progress
+	// before any item lifecycle; the Chat adapter ignores it.
+	if !send(format.CoreStreamEvent{Type: format.CoreEventInProgress, Model: model}) {
 		return
 	}
 
@@ -1048,10 +1291,47 @@ func classifyACPDialFailure(err error) *attemptFailure {
 	return &attemptFailure{Kind: failureTransient, Message: err.Error()}
 }
 
-// classifyACPTurnStartFailure maps a turn/start failure. The call fails before
-// any prompt reaches the agent, so these failures are replay-safe: an unknown
+// acpStartConfirmedPrePrompt reports whether a turn/start failure provably
+// happened before the runner could dispatch the prompt, which is the only case
+// in which another member may serve the request.
+//
+// A typed error decoded from the runner's own error frame is a determined
+// rejection: the runner guarantees that its turn/start handler returns an error
+// only when no generation was dispatched. Local errors raised before the frame
+// was written (closed connection, turn limit, duplicate turn id, unsupported
+// request shape) are equally determined. Everything the client synthesized
+// after the frame may have been written is undetermined delivery.
+func acpStartConfirmedPrePrompt(err error) bool {
+	if err == nil {
+		return true
+	}
+	var rpcErr *acprunner.Error
+	if errors.As(err, &rpcErr) {
+		return !rpcErr.DeliveryUndetermined()
+	}
+	// StartTurn's remaining local refusals are all pre-write: net.ErrClosed,
+	// ErrTurnLimit and ErrTurnDuplicate.
+	return true
+}
+
+// ambiguousACPTurnStartFailure marks a turn/start failure whose delivery is
+// undetermined. The prompt may be running at the runner, so the coordinator must
+// terminate instead of replaying.
+func ambiguousACPTurnStartFailure(failure *attemptFailure, err error) *attemptFailure {
+	message := "ACP turn/start delivery could not be confirmed; the prompt may already have run"
+	if failure != nil && failure.Message != "" {
+		message = fmt.Sprintf("%s (%s)", message, failure.Message)
+	} else if err != nil {
+		message = fmt.Sprintf("%s (%s)", message, err.Error())
+	}
+	return &attemptFailure{Kind: failureAmbiguous, Status: http.StatusBadGateway, Message: message}
+}
+
+// classifyACPTurnStartFailure maps a turn/start failure. A determined rejection
+// happens before any prompt reaches the agent, so it is replay-safe: an unknown
 // profile, a rejected credential generation or a missing model option
-// quarantines the affected scope and the next eligible member may serve.
+// quarantines the affected scope and the next eligible member may serve. The
+// caller reads acpStartConfirmedPrePrompt to know which case it holds.
 func classifyACPTurnStartFailure(err error, ctx context.Context) *attemptFailure {
 	if err == nil {
 		return nil

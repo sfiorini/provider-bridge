@@ -7,6 +7,8 @@ import (
 
 	"providerbridge/internal/config"
 	"providerbridge/internal/extension/visual"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestConfigToFileConfigRoundtrip(t *testing.T) {
@@ -492,5 +494,47 @@ func TestACPProviderFileConfigJSONAcceptsNumberForm(t *testing.T) {
 	}
 	if back.CredentialVersion != 7 || back.CredentialRevision != uint64(1)<<53+1 {
 		t.Fatalf("legacy decode lost precision: %+v", back)
+	}
+}
+
+// TestACPProviderMCPRoundTrip proves the administrator-approved MCP server list
+// survives the JSON graph form and the YAML mirror, and that an absent list
+// stays absent instead of becoming an empty allowlist.
+func TestACPProviderMCPRoundTrip(t *testing.T) {
+	file := config.ACPProviderFileConfig{
+		RunnerID:  "runner-1",
+		ProfileID: "opencode",
+		MCP:       []string{"docs", "search"},
+	}
+	raw, err := json.Marshal(file)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"mcp":["docs","search"]`) {
+		t.Fatalf("MCP names missing from the graph form: %s", raw)
+	}
+	var back config.ACPProviderFileConfig
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(back.MCP) != 2 || back.MCP[0] != "docs" || back.MCP[1] != "search" {
+		t.Fatalf("MCP round trip = %v, want [docs search]", back.MCP)
+	}
+
+	yamlOut, err := yaml.Marshal(file)
+	if err != nil {
+		t.Fatalf("yaml marshal: %v", err)
+	}
+	if !strings.Contains(string(yamlOut), "- docs") {
+		t.Fatalf("MCP names missing from the YAML mirror: %s", yamlOut)
+	}
+
+	empty := config.ACPProviderFileConfig{RunnerID: "runner-1"}
+	raw, err = json.Marshal(empty)
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(raw), `"mcp"`) {
+		t.Fatalf("an absent MCP list was serialized as present: %s", raw)
 	}
 }

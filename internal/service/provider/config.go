@@ -43,6 +43,7 @@ func copyACPProviderConfig(acp *config.ACPProviderConfig) *config.ACPProviderCon
 		return nil
 	}
 	copy := *acp
+	copy.MCP = append([]string(nil), acp.MCP...)
 	return &copy
 }
 

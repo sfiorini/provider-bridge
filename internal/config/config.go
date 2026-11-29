@@ -167,6 +167,11 @@ type ACPProviderConfig struct {
 	// TLS root observed at enrollment. The PEM contains a public certificate.
 	StoreID     string
 	TrustAnchor string
+	// MCP lists the administrator-approved MCP server names (as installed on
+	// the profile at the runner) that every turn may present. It is empty by
+	// default: no MCP server is enabled implicitly, and the runner rejects any
+	// name the installed profile does not declare.
+	MCP []string
 }
 
 // ProviderDef defines a single upstream provider.
