@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"providerbridge/internal/config"
@@ -450,5 +452,45 @@ func checkFloatEqual(t *testing.T, name string, got, want float64) {
 	t.Helper()
 	if got != want {
 		t.Errorf("%s: got %f, want %f", name, got, want)
+	}
+}
+
+func TestACPProviderFileConfigJSONPreservesUint64Precision(t *testing.T) {
+	// 2^53+1 cannot be represented as a float64: a JSON number would silently
+	// round it when a client (web UI or patch) re-submitted the value.
+	precise := config.ACPProviderFileConfig{
+		RunnerID:           "runner-1",
+		Address:            "127.0.0.1:9",
+		ProfileID:          "profile-1",
+		CredentialInstance: "agent-a",
+		CredentialVersion:  2,
+		CredentialRevision: uint64(1)<<53 + 1,
+	}
+	raw, err := json.Marshal(precise)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"credential_revision":"9007199254740993"`) {
+		t.Fatalf("revision was not emitted as a decimal string: %s", raw)
+	}
+	var back config.ACPProviderFileConfig
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.CredentialRevision != precise.CredentialRevision || back.CredentialVersion != 2 {
+		t.Fatalf("round trip lost precision: %+v", back)
+	}
+}
+
+func TestACPProviderFileConfigJSONAcceptsNumberForm(t *testing.T) {
+	// Older rows and older clients emitted plain JSON numbers; decoding must
+	// keep accepting them.
+	raw := `{"runner_id":"runner-1","address":"127.0.0.1:9","credential_version":7,"credential_revision":9007199254740993}`
+	var back config.ACPProviderFileConfig
+	if err := json.Unmarshal([]byte(raw), &back); err != nil {
+		t.Fatalf("unmarshal legacy number form: %v", err)
+	}
+	if back.CredentialVersion != 7 || back.CredentialRevision != uint64(1)<<53+1 {
+		t.Fatalf("legacy decode lost precision: %+v", back)
 	}
 }

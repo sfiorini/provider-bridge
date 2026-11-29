@@ -55,6 +55,13 @@ type ConfigStore interface {
 	// optimistic write precondition of the graph editor.
 	SaveConfigIfRevision(ctx context.Context, cfg *config.Config, expectedRevision string) (string, error)
 
+	// SaveConfigAtRevision commits a caller-pinned revision: it replaces the
+	// persisted graph only when the persisted revision still equals
+	// expectedRevision, and then advances the revision to exactly nextRevision.
+	// ACP enrollment stages a runner credential against that exact next
+	// revision before committing, so the commit must install the same value.
+	SaveConfigAtRevision(ctx context.Context, cfg *config.Config, expectedRevision, nextRevision string) (string, error)
+
 	// CurrentRevision returns the current persisted graph revision.
 	CurrentRevision() (string, error)
 

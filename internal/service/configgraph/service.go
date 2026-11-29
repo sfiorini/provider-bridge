@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 
 	"providerbridge/internal/config"
@@ -18,6 +19,10 @@ type Store interface {
 	// SaveConfigIfRevision is the compare-and-swap write used by every graph
 	// edit: it only commits when the persisted revision still matches.
 	SaveConfigIfRevision(context.Context, *config.Config, string) (string, error)
+	// SaveConfigAtRevision commits a caller-pinned revision. ACP credential
+	// enrollment stages a runner credential against the exact next revision
+	// before committing, so the commit must install that same revision.
+	SaveConfigAtRevision(context.Context, *config.Config, string, string) (string, error)
 	CurrentRevision() (string, error)
 }
 
@@ -87,6 +92,78 @@ func (s *Service) Graph(ctx context.Context) (Graph, error) {
 		}
 	}
 	return Graph{}, ctx.Err()
+}
+
+// CommitACPResult reports one committed ACP revision.
+type CommitACPResult struct {
+	Config    config.Config
+	Revision  uint64
+	Published bool
+}
+
+// CommitACP applies one ACP credential mutation through the same serialized
+// "validate -> prepare -> commit -> publish" lifecycle as ordinary graph
+// edits, but pins the exact nextRevision the caller already staged a runner
+// credential against. The mutation runs against a freshly loaded graph inside
+// the writer lock, so a concurrent graph edit either commits first (and this
+// call fails the revision precondition without touching the runner or the
+// graph) or is preserved in the committed snapshot. Publication keys off the
+// durable commit, never off a later runner bind.
+func (s *Service) CommitACP(ctx context.Context, expectedRevision string, nextRevision uint64, mutate func(*config.Config) error) (CommitACPResult, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	revision, err := s.store.CurrentRevision()
+	if err != nil {
+		return CommitACPResult{}, fmt.Errorf("config graph revision: %w", err)
+	}
+	if revision != expectedRevision {
+		return CommitACPResult{}, fmt.Errorf("%w: expected revision %q, current revision %q", storepkg.ErrRevisionConflict, expectedRevision, revision)
+	}
+	cfg, err := s.store.LoadAll()
+	if err != nil {
+		return CommitACPResult{}, fmt.Errorf("load config for acp commit: %w", err)
+	}
+	if err := mutate(cfg); err != nil {
+		return CommitACPResult{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return CommitACPResult{}, fmt.Errorf("validate acp candidate: %w", err)
+	}
+
+	// Prepare the whole immutable runtime snapshot before the write
+	// transaction opens, so nothing between commit and publication can fail.
+	var prepared *runtimepkg.ConfigSnapshot
+	if preparedRuntime, ok := s.runtime.(PreparedRuntime); ok {
+		snapshot, err := preparedRuntime.Prepare(*cfg)
+		if err != nil {
+			return CommitACPResult{}, fmt.Errorf("prepare runtime snapshot: %w", err)
+		}
+		prepared = snapshot
+	} else if err := s.runtime.ValidateCandidate(*cfg); err != nil {
+		return CommitACPResult{}, fmt.Errorf("runtime candidate rejected: %w", err)
+	}
+
+	if _, err := s.store.SaveConfigAtRevision(ctx, cfg, expectedRevision, strconv.FormatUint(nextRevision, 10)); err != nil {
+		if errors.Is(err, storepkg.ErrRevisionConflict) {
+			return CommitACPResult{}, fmt.Errorf("%w: base revision %q was superseded before the ACP change committed", storepkg.ErrRevisionConflict, expectedRevision)
+		}
+		return CommitACPResult{}, fmt.Errorf("save config graph: %w", err)
+	}
+
+	result := CommitACPResult{Config: *cfg, Revision: nextRevision, Published: true}
+	if s.restartPending {
+		// A restart-bound change is already committed but deliberately
+		// unpublished; keep that invariant instead of installing a newer
+		// snapshot that would silently activate it.
+		result.Published = false
+		return result, nil
+	}
+	if err := s.publish(prepared, *cfg); err != nil {
+		s.logger.Error("acp config committed but runtime publish failed", "revision", nextRevision, "error", err)
+		return CommitACPResult{}, fmt.Errorf("publish committed acp revision: %w", err)
+	}
+	return result, nil
 }
 
 func (s *Service) ApplyPending(ctx context.Context) error {

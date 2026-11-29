@@ -662,6 +662,53 @@ func (s *CredentialStore) AcquireLease(req LeaseRequest) (Lease, error) {
 	default:
 		return Lease{}, ErrCredentialNotBound
 	}
+	return s.issueLeaseLocked(inst, ver, req)
+}
+
+// AcquireStagedLease leases a staged version for one management probe. The
+// caller must present the exact StageID issued by Stage, so only the
+// management flow that wrote the secret can verify it before the graph
+// commits. A staged lease never serves turns: probes are disposable sessions
+// and the version stays staged (unbound) until the gateway binds it.
+func (s *CredentialStore) AcquireStagedLease(req LeaseRequest, stageID string) (Lease, error) {
+	if req.TTL <= 0 || req.TTL > s.maxLease {
+		return Lease{}, ErrLeaseTTL
+	}
+	if strings.TrimSpace(req.Owner) == "" {
+		return Lease{}, fmt.Errorf("%w: lease owner is empty", ErrCredentialStore)
+	}
+	if strings.TrimSpace(stageID) == "" {
+		return Lease{}, fmt.Errorf("%w: staged probes require the stage id", ErrCredentialNotStaged)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Lease{}, ErrCredentialStore
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		return Lease{}, ErrCredentialNotFound
+	}
+	ver := inst.versions[req.Version]
+	if ver == nil {
+		return Lease{}, ErrCredentialNotFound
+	}
+	switch ver.State {
+	case credentialStaged:
+		if stageID != ver.StageID {
+			return Lease{}, ErrCredentialNotStaged
+		}
+	case credentialRevoked:
+		return Lease{}, ErrCredentialRevoked
+	default:
+		return Lease{}, ErrCredentialNotBound
+	}
+	return s.issueLeaseLocked(inst, ver, req)
+}
+
+// issueLeaseLocked records one lease on a validated version. The caller
+// holds s.mu and has already checked the version state and profile.
+func (s *CredentialStore) issueLeaseLocked(inst *instanceCredentials, ver *credentialVersion, req LeaseRequest) (Lease, error) {
 	if req.ProfileID != "" && ver.ProfileID != req.ProfileID {
 		return Lease{}, ErrCredentialProfile
 	}

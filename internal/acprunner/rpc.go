@@ -1055,11 +1055,14 @@ type ShutdownResponse struct {
 
 // ProbeRequest discovers the exact options of one profile. A probe with an
 // empty Prompt creates a disposable session only; a non-empty Prompt performs
-// one real generation for an authentication test.
+// one real generation for an authentication test. StageID probes the staged
+// (not yet bound) credential written by the management flow, so rotation can
+// verify a replacement key before the graph commits it.
 type ProbeRequest struct {
 	InstanceID        string        `json:"instanceId"`
 	ProfileID         string        `json:"profileId"`
 	CredentialVersion uint64        `json:"credentialVersion,omitempty"`
+	StageID           string        `json:"stageId,omitempty"`
 	ModelOption       string        `json:"modelOption,omitempty"`
 	Prompt            string        `json:"prompt,omitempty"`
 	MCP               []string      `json:"mcp,omitempty"`

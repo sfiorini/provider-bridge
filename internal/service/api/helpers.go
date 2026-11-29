@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -77,13 +78,41 @@ func AuthMiddleware(tokenProvider func() string, storeAvailable func() bool) fun
 					respondError(w, http.StatusUnauthorized, "invalid_auth", "authentication failed: missing Authorization header")
 					return
 				}
-				if strings.TrimSpace(auth[7:]) != token {
+				if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[7:])), []byte(token)) != 1 {
 					respondError(w, http.StatusUnauthorized, "invalid_auth", "authentication failed: invalid token")
 					return
 				}
 			}
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// ---- ACP management guard ----
+
+// acpGuard fails closed for ACP management. These routes own the credential
+// lifecycle (enrollment, rotation, revocation, reconciliation), so a bridge
+// without a configured management token must deny access instead of letting
+// the general middleware pass anonymous requests through.
+func acpGuard(tokenProvider func() string) func(http.HandlerFunc) http.HandlerFunc {
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			token := tokenProvider()
+			if token == "" {
+				respondError(w, http.StatusForbidden, "acp_auth_not_configured", "ACP management requires a configured server auth token; refusing anonymous access")
+				return
+			}
+			auth := r.Header.Get("Authorization")
+			if !strings.HasPrefix(auth, "Bearer ") {
+				respondError(w, http.StatusUnauthorized, "invalid_auth", "authentication failed: missing Authorization header")
+				return
+			}
+			if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[7:])), []byte(token)) != 1 {
+				respondError(w, http.StatusUnauthorized, "invalid_auth", "authentication failed: invalid token")
+				return
+			}
+			next(w, r)
+		}
 	}
 }
 

@@ -2058,13 +2058,23 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 		if strings.TrimSpace(req.InstanceID) == "" {
 			return nil, fmt.Errorf("%w: instance id is required with a credential version", ErrCredentialStore)
 		}
-		acquired, err := m.creds.AcquireLease(LeaseRequest{
+		leaseReq := LeaseRequest{
 			InstanceID: req.InstanceID,
 			Version:    req.CredentialVersion,
 			ProfileID:  profile.ID,
 			Owner:      "probe-" + suffix,
 			TTL:        m.limits.LeaseTTL,
-		})
+		}
+		var acquired Lease
+		var err error
+		if req.StageID != "" {
+			// A staged probe verifies a not-yet-bound secret before the
+			// gateway commits its graph reference. It requires the exact
+			// stage identity and leaves the version staged.
+			acquired, err = m.creds.AcquireStagedLease(leaseReq, req.StageID)
+		} else {
+			acquired, err = m.creds.AcquireLease(leaseReq)
+		}
 		if err != nil {
 			return nil, err
 		}

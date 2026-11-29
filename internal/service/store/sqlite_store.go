@@ -172,11 +172,25 @@ func (s *SQLiteConfigStore) SaveConfigAtRevision(ctx context.Context, cfg *confi
 		if err != nil {
 			return err
 		}
-		current, err := currentRevisionTx(ctx, tx, settingsTable)
-		if err != nil {
-			return err
+		// An empty expected revision is never a valid precondition: an
+		// unseeded graph must be initialized through the normal save path.
+		if expectedRevision == "" {
+			return ErrRevisionConflict
 		}
-		if expectedRevision == "" || current != expectedRevision {
+		// One conditional UPDATE both takes SQLite's write lock and verifies
+		// the expected revision atomically, mirroring bumpRevisionTx. A deferred
+		// read-then-write would surface SQLITE_BUSY under concurrent editors
+		// and could pair a stale snapshot with a fresh revision.
+		pin := "UPDATE " + settingsTable + " SET value = ? WHERE key = ? AND value = ?"
+		result, err := tx.ExecContext(ctx, pin, nextRevision, graphRevisionSettingKey, expectedRevision)
+		if err != nil {
+			return fmt.Errorf("pin graph revision: %w", err)
+		}
+		pinned, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("pin graph revision: %w", err)
+		}
+		if pinned != 1 {
 			return ErrRevisionConflict
 		}
 		return replaceConfigTx(ctx, tx, fc, nextRevision)

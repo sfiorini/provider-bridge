@@ -829,3 +829,72 @@ func TestReconcileRetriesFailedSecretDeletion(t *testing.T) {
 		t.Fatalf("successful cleanup did not remove tombstone: %+v, %v", status, err)
 	}
 }
+
+func TestAcquireStagedLeaseRequiresStageIdentity(t *testing.T) {
+	store := newCredentialStore(t, "", 1, newFakeClock())
+	staged, err := store.Stage(StageRequest{
+		InstanceID: "inst", ProfileID: "profile-1", AuthMethod: "api-key",
+		Secret: "sk-secret", GraphRevision: 42,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	// A staged lease needs the exact stage identity: probes of not-yet-bound
+	// credentials are management operations, not turn execution.
+	lease, err := store.AcquireStagedLease(LeaseRequest{
+		InstanceID: "inst", Version: staged.Version, ProfileID: "profile-1",
+		Owner: "probe-1", TTL: time.Minute,
+	}, staged.StageID)
+	if err != nil {
+		t.Fatalf("staged lease: %v", err)
+	}
+	secret, info, err := store.Secret(lease.ID)
+	if err != nil {
+		t.Fatalf("staged secret: %v", err)
+	}
+	if string(secret) != "sk-secret" {
+		t.Fatalf("staged secret = %q", string(secret))
+	}
+	if info.State != credentialStaged {
+		t.Fatalf("staged lease changed state to %q", info.State)
+	}
+
+	// Wrong stage identity is refused.
+	if _, err := store.AcquireStagedLease(LeaseRequest{
+		InstanceID: "inst", Version: staged.Version, ProfileID: "profile-1",
+		Owner: "probe-2", TTL: time.Minute,
+	}, "wrong-stage"); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("wrong stage id = %v, want %v", err, ErrCredentialNotStaged)
+	}
+
+	// Bound versions refuse staged leases: a probe after bind uses the
+	// ordinary lease path.
+	if _, err := store.Bind(BindRequest{InstanceID: "inst", Version: staged.Version, StageID: staged.StageID, GraphRevision: 42}); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err := store.AcquireStagedLease(LeaseRequest{
+		InstanceID: "inst", Version: staged.Version, ProfileID: "profile-1",
+		Owner: "probe-3", TTL: time.Minute,
+	}, staged.StageID); !errors.Is(err, ErrCredentialNotBound) {
+		t.Fatalf("staged lease on bound version = %v, want %v", err, ErrCredentialNotBound)
+	}
+
+	// Revoked stages refuse every lease.
+	other, err := store.Stage(StageRequest{
+		InstanceID: "inst", ProfileID: "profile-1", AuthMethod: "api-key",
+		Secret: "sk-other", GraphRevision: 43,
+	})
+	if err != nil {
+		t.Fatalf("stage other: %v", err)
+	}
+	if _, err := store.Revoke(RevokeRequest{InstanceID: "inst", Version: other.Version}); err != nil {
+		t.Fatalf("revoke other: %v", err)
+	}
+	if _, err := store.AcquireStagedLease(LeaseRequest{
+		InstanceID: "inst", Version: other.Version, ProfileID: "profile-1",
+		Owner: "probe-4", TTL: time.Minute,
+	}, other.StageID); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("staged lease on revoked version = %v, want %v", err, ErrCredentialRevoked)
+	}
+}

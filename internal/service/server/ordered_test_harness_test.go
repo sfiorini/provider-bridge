@@ -520,6 +520,9 @@ func (orderedStaticConfigStore) SaveConfig(context.Context, *config.Config) (str
 func (orderedStaticConfigStore) SaveConfigIfRevision(context.Context, *config.Config, string) (string, error) {
 	return "", nil
 }
+func (orderedStaticConfigStore) SaveConfigAtRevision(context.Context, *config.Config, string, string) (string, error) {
+	return "", nil
+}
 func (orderedStaticConfigStore) CurrentRevision() (string, error) { return "", nil }
 func (orderedStaticConfigStore) ExportYAML(bool) ([]byte, error)  { return nil, nil }
 func (orderedStaticConfigStore) LoadProviderKeyIndexes(context.Context) (map[string]int, error) {

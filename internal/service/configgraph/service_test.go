@@ -8,6 +8,7 @@ import (
 	"providerbridge/internal/config"
 	dbsqlite "providerbridge/internal/extension/db/sqlite"
 	runtimepkg "providerbridge/internal/service/runtime"
+	storepkg "providerbridge/internal/service/store"
 )
 
 func TestBuildGraphIncludesAllConfigSections(t *testing.T) {
@@ -364,6 +365,20 @@ func (s *fakeStore) SaveConfigIfRevision(_ context.Context, cfg *config.Config, 
 	return s.SaveConfig(context.Background(), cfg)
 }
 
+func (s *fakeStore) SaveConfigAtRevision(_ context.Context, cfg *config.Config, expected, next string) (string, error) {
+	s.lastExpectedRevision = expected
+	s.saveCalls++
+	if s.saveErr != nil {
+		return "", s.saveErr
+	}
+	if s.revision != expected || expected == "" {
+		return "", storepkg.ErrRevisionConflict
+	}
+	s.cfg = *cfg
+	s.revision = next
+	return next, nil
+}
+
 func (s *fakeStore) CurrentRevision() (string, error) {
 	return s.revision, nil
 }
@@ -464,5 +479,100 @@ func testConfig() config.Config {
 			ProviderVersion: "2023-06-01",
 			Model:           "anthropic-model",
 		},
+	}
+}
+
+func TestCommitACPPinsExactRevisionAndPublishes(t *testing.T) {
+	store := &fakeStore{cfg: testConfig()}
+	store.revision = "900"
+	rt := &fakeRuntime{}
+	svc := NewService(store, rt, nil)
+
+	res, err := svc.CommitACP(context.Background(), "900", 905, func(cfg *config.Config) error {
+		def := cfg.ProviderDefs["anthropic"]
+		def.Protocol = config.ProtocolACP
+		def.ACP = &config.ACPProviderConfig{
+			RunnerID:           "runner-1",
+			Address:            "127.0.0.1:9",
+			ProfileID:          "profile-1",
+			CredentialInstance: "anthropic",
+			CredentialVersion:  3,
+			CredentialRevision: 905,
+		}
+		cfg.ProviderDefs["anthropic"] = def
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("CommitACP: %v", err)
+	}
+	if res.Revision != 905 {
+		t.Fatalf("committed revision = %d, want 905", res.Revision)
+	}
+	if !res.Published {
+		t.Fatal("CommitACP did not publish the committed configuration")
+	}
+	if store.revision != "905" {
+		t.Fatalf("store revision = %q, want the pinned 905", store.revision)
+	}
+	if rt.reloadCalls != 1 {
+		t.Fatalf("reload calls = %d, want 1", rt.reloadCalls)
+	}
+	acp := store.cfg.ProviderDefs["anthropic"].ACP
+	if acp == nil || acp.CredentialVersion != 3 || acp.CredentialRevision != 905 {
+		t.Fatalf("committed ACP reference = %+v, want version 3 revision 905", acp)
+	}
+}
+
+func TestCommitACPConflictsWhenRevisionMoved(t *testing.T) {
+	store := &fakeStore{cfg: testConfig()}
+	store.revision = "901"
+	rt := &fakeRuntime{}
+	svc := NewService(store, rt, nil)
+
+	_, err := svc.CommitACP(context.Background(), "900", 905, func(cfg *config.Config) error {
+		return nil
+	})
+	if !errors.Is(err, storepkg.ErrRevisionConflict) {
+		t.Fatalf("CommitACP with a moved revision = %v, want %v", err, storepkg.ErrRevisionConflict)
+	}
+	if store.saveCalls != 0 {
+		t.Fatalf("conflicting CommitACP saved %d times, want 0", store.saveCalls)
+	}
+	if rt.reloadCalls != 0 {
+		t.Fatalf("conflicting CommitACP reloaded %d times, want 0", rt.reloadCalls)
+	}
+}
+
+func TestCommitACPMutatesFreshGraphNotStaleSnapshot(t *testing.T) {
+	store := &fakeStore{cfg: testConfig()}
+	store.revision = "900"
+	// A concurrent editor committed a change before the ACP commit began.
+	store.cfg.Defaults.SystemPrompt = "concurrent edit"
+	rt := &fakeRuntime{}
+	svc := NewService(store, rt, nil)
+
+	_, err := svc.CommitACP(context.Background(), "900", 905, func(cfg *config.Config) error {
+		def := cfg.ProviderDefs["anthropic"]
+		def.Protocol = config.ProtocolACP
+		def.ACP = &config.ACPProviderConfig{
+			RunnerID:           "runner-1",
+			Address:            "127.0.0.1:9",
+			ProfileID:          "profile-1",
+			CredentialInstance: "anthropic",
+			CredentialVersion:  3,
+			CredentialRevision: 905,
+		}
+		cfg.ProviderDefs["anthropic"] = def
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("CommitACP: %v", err)
+	}
+	// The committed graph carries both the concurrent edit and the ACP change.
+	if got := store.cfg.Defaults.SystemPrompt; got != "concurrent edit" {
+		t.Fatalf("committed graph lost the concurrent edit: %q", got)
+	}
+	if rt.current.Defaults.SystemPrompt != "concurrent edit" {
+		t.Fatalf("published runtime lost the concurrent edit: %q", rt.current.Defaults.SystemPrompt)
 	}
 }

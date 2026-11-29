@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -212,6 +213,83 @@ type ACPProviderFileConfig struct {
 	CredentialVersion  uint64 `yaml:"credential_version,omitempty" json:"credential_version,omitempty"`
 	CredentialRevision uint64 `yaml:"credential_revision,omitempty" json:"credential_revision,omitempty"`
 	BridgeID           string `yaml:"bridge_id,omitempty" json:"bridge_id,omitempty"`
+}
+
+// MarshalJSON emits the uint64 credential coordinates as decimal strings.
+// The graph revision is a nanosecond timestamp far beyond float64's exact
+// integer range, so a JSON number would silently lose precision whenever a
+// client read the graph and re-submitted the value through a patch or
+// import. YAML (the seed/mirror format) is unaffected and keeps its native
+// numeric form.
+func (c ACPProviderFileConfig) MarshalJSON() ([]byte, error) {
+	type plain ACPProviderFileConfig
+	aux := struct {
+		plain
+		CredentialVersion  string `json:"credential_version,omitempty"`
+		CredentialRevision string `json:"credential_revision,omitempty"`
+	}{
+		plain:              plain(c),
+		CredentialVersion:  formatUintCoord(c.CredentialVersion),
+		CredentialRevision: formatUintCoord(c.CredentialRevision),
+	}
+	return json.Marshal(aux)
+}
+
+// UnmarshalJSON accepts both the decimal-string form emitted by MarshalJSON
+// and the legacy plain-number form stored by earlier versions.
+func (c *ACPProviderFileConfig) UnmarshalJSON(data []byte) error {
+	type plain ACPProviderFileConfig
+	aux := struct {
+		*plain
+		CredentialVersion  jsonUint64 `json:"credential_version,omitempty"`
+		CredentialRevision jsonUint64 `json:"credential_revision,omitempty"`
+	}{plain: (*plain)(c)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.CredentialVersion = uint64(aux.CredentialVersion)
+	c.CredentialRevision = uint64(aux.CredentialRevision)
+	return nil
+}
+
+func formatUintCoord(v uint64) string {
+	if v == 0 {
+		return ""
+	}
+	return strconv.FormatUint(v, 10)
+}
+
+// jsonUint64 decodes from a JSON number or a decimal string.
+type jsonUint64 uint64
+
+func (u *jsonUint64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		*u = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		text, err := strconv.Unquote(string(trimmed))
+		if err != nil {
+			return fmt.Errorf("decode uint64 coordinate %s: %w", trimmed, err)
+		}
+		if text == "" {
+			*u = 0
+			return nil
+		}
+		n, err := strconv.ParseUint(text, 10, 64)
+		if err != nil {
+			return fmt.Errorf("decode uint64 coordinate %q: %w", text, err)
+		}
+		*u = jsonUint64(n)
+		return nil
+	}
+	n, err := strconv.ParseUint(string(trimmed), 10, 64)
+	if err != nil {
+		return fmt.Errorf("decode uint64 coordinate %s: %w", trimmed, err)
+	}
+	*u = jsonUint64(n)
+	return nil
 }
 
 // MarshalYAML preserves an explicitly empty allowlist in backup mirrors.

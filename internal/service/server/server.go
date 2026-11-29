@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -411,6 +412,14 @@ func New(cfg Config) *Server {
 	if cfg.Runtime != nil && cfg.Store != nil {
 		apiRouter := api.NewRouter(s.store, s.runtime, s.stats, s.pluginRegistry, s)
 		s.mux.Handle("/api/v1/", http.StripPrefix("/api/v1", apiRouter))
+		// Startup reconciliation is automatic and best-effort: it realigns
+		// every configured ACP runner with the committed graph and recovers
+		// credential binds interrupted by a crash between commit and bind.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			apiRouter.ReconcileACPAtStartup(ctx)
+		}()
 	}
 	return s
 }

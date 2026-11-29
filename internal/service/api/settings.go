@@ -281,6 +281,11 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 	// Create pending changes from the parsed config so that POST /changes/apply can apply them.
 	var staged []store.ChangeRow
 
+	// The ACP reference is stored in its file-config (snake_case) form: the
+	// staged row is written verbatim into the providers.acp column and read
+	// back through the same JSON shape.
+	fileCfg := cfg.ToFileConfig()
+
 	for key, def := range cfg.ProviderDefs {
 		apiKey := def.APIKey
 		if looksMaskedSecret(apiKey) {
@@ -311,6 +316,7 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 			"version":        def.Version,
 			"protocol":       def.Protocol,
 			"user_agent":     def.UserAgent,
+			"acp":            fileCfg.Providers[key].ACP,
 		})
 		staged = append(staged, store.ChangeRow{
 			Action:    "create",

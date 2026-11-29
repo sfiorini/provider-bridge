@@ -1233,6 +1233,15 @@ func (s *fakeConfigStore) SaveConfigIfRevision(ctx context.Context, cfg *config.
 	return s.SaveConfig(ctx, cfg)
 }
 
+func (s *fakeConfigStore) SaveConfigAtRevision(ctx context.Context, cfg *config.Config, expected, next string) (string, error) {
+	if expected != "" && expected != s.revision {
+		return "", store.ErrRevisionConflict
+	}
+	s.cfg = *cfg
+	s.revision = next
+	return next, nil
+}
+
 func (s *fakeConfigStore) CurrentRevision() (string, error) {
 	return s.revision, nil
 }

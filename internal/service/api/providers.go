@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"providerbridge/internal/config"
 	"providerbridge/internal/protocol/anthropic"
 	"providerbridge/internal/service/store"
 )
@@ -264,6 +265,15 @@ func (r *Router) handleTestProvider(w http.ResponseWriter, req *http.Request) {
 	def, ok := cfg.Config.ProviderDefs[key]
 	if !ok {
 		respondError(w, http.StatusNotFound, "not_found", fmt.Sprintf("provider %q does not exist", key))
+		return
+	}
+
+	// ACP providers have no HTTP upstream: the legacy test would build an
+	// Anthropic client from their empty base URL and API key and report a
+	// misleading failure. Point the caller at the runner probe instead.
+	if def.Protocol == config.ProtocolACP {
+		respondError(w, http.StatusBadRequest, "acp_provider_unsupported",
+			fmt.Sprintf("provider %q uses the ACP protocol; test it with POST /acp/runners/{runner}/probe", key))
 		return
 	}
 
