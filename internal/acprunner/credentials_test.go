@@ -494,15 +494,44 @@ func TestReconcileAndSweepExpireLeases(t *testing.T) {
 		t.Fatalf("acquire: %v", err)
 	}
 	clock.Advance(2 * time.Minute)
-	res, err := store.Reconcile(ReconcileRequest{References: []CredentialReference{{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 1}}})
+	refs := []CredentialReference{{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 1}}
+	res, err := store.Reconcile(ReconcileRequest{References: refs})
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	if len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].Owner != "turn-expired" && res.ExpiredLeases[0].ID != lease.ID {
 		t.Fatalf("expired leases = %+v", res.ExpiredLeases)
 	}
+	// The expired identity stays recorded - access is denied by expiry, not
+	// by removal - so a failed cancellation can still be retried.
+	if _, _, err := store.Secret(lease.ID); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("expired lease secret error = %v, want ErrLeaseExpired while the identity is preserved", err)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].Leases != 1 {
+		t.Fatalf("status after reconcile expiry = %+v, %v; want the recorded identity", status, err)
+	}
+	// A repeated reconcile re-reports the same identity until cleanup
+	// releases it (the cancellation retry path).
+	res, err = store.Reconcile(ReconcileRequest{References: refs})
+	if err != nil {
+		t.Fatalf("repeat reconcile: %v", err)
+	}
+	if len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].ID != lease.ID {
+		t.Fatalf("repeat reconcile expired = %+v, want the preserved identity retried", res.ExpiredLeases)
+	}
+	// The manager confirmed the process cleanup: the identity is cleared and
+	// nothing is reported afterwards.
+	store.ReleaseLease(lease.ID)
+	res, err = store.Reconcile(ReconcileRequest{References: refs})
+	if err != nil {
+		t.Fatalf("reconcile after release: %v", err)
+	}
+	if len(res.ExpiredLeases) != 0 {
+		t.Fatalf("expired leases after release = %+v, want none", res.ExpiredLeases)
+	}
 	if _, _, err := store.Secret(lease.ID); !errors.Is(err, ErrLeaseNotFound) {
-		t.Fatalf("expired lease secret error = %v", err)
+		t.Fatalf("released lease secret error = %v, want ErrLeaseNotFound", err)
 	}
 
 	lease2, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-sweep", TTL: time.Minute})
@@ -513,6 +542,13 @@ func TestReconcileAndSweepExpireLeases(t *testing.T) {
 	expired := store.Sweep()
 	if len(expired) != 1 || expired[0].ID != lease2.ID {
 		t.Fatalf("sweep expired = %+v", expired)
+	}
+	if expired := store.Sweep(); len(expired) != 1 || expired[0].ID != lease2.ID {
+		t.Fatalf("repeat sweep expired = %+v, want the preserved identity retried", expired)
+	}
+	store.ReleaseLease(lease2.ID)
+	if expired := store.Sweep(); len(expired) != 0 {
+		t.Fatalf("sweep after release = %+v, want none", expired)
 	}
 }
 
@@ -1515,4 +1551,423 @@ func TestStartupFailsClosedWhenTempCleanupFails(t *testing.T) {
 	if _, err := os.Stat(store.secretPath(store.instanceDir(credInstanceA), 1)); err != nil {
 		t.Fatalf("live secret did not survive the startup sweep: %v", err)
 	}
+}
+
+// ----------------------------------------------------------------------------
+// Security recheck: expired-lease identity preservation (P1), bound-version
+// retirement pin and staged-cleanup stage identity (P2), orphan temp
+// directories (P3)
+// ----------------------------------------------------------------------------
+
+// TestSweepPreservesExpiredLeaseUntilReapConfirmed: an expired lease on a
+// draining predecessor must keep its cancellation identity - the sweep
+// re-reports it every pass so a failed cancellation is retried - and the
+// version's reap stays delayed until the manager confirms the process
+// cleanup by releasing the lease.
+func TestSweepPreservesExpiredLeaseUntilReapConfirmed(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 5, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 9)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-drain", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true}); err != nil {
+		t.Fatalf("retire the predecessor: %v", err)
+	}
+	clock.Advance(2 * time.Minute)
+
+	expired := store.Sweep()
+	if len(expired) != 1 || expired[0].ID != lease.ID {
+		t.Fatalf("sweep expired = %+v, want the expired lease reported", expired)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRetired || status.Versions[0].Leases != 1 {
+		t.Fatalf("status after expiry = %+v, %v; want the drained predecessor holding the recorded identity (delayed reap)", status, err)
+	}
+	if again := store.Sweep(); len(again) != 1 || again[0].ID != lease.ID {
+		t.Fatalf("repeat sweep = %+v, want the preserved identity re-reported for the cancellation retry", again)
+	}
+	if _, _, err := store.Secret(lease.ID); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("expired lease secret error = %v, want ErrLeaseExpired while the identity is recorded", err)
+	}
+
+	// The manager confirmed the actual process cleanup: the identity is
+	// cleared and the delayed reap completes.
+	store.ReleaseLease(lease.ID)
+	if expired := store.Sweep(); len(expired) != 0 {
+		t.Fatalf("sweep after the confirmed cleanup = %+v, want none", expired)
+	}
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("status after the confirmed cleanup = %+v, %v; want the predecessor reaped", status, err)
+	}
+}
+
+// TestRetireRetryReReportsExpiredProbeLease: a staged cleanup's probe lease
+// that expired before its cancellation completed must stay recorded, so the
+// retire retry re-reports the identity (with its process reap retried by the
+// caller) and the revoked tombstone's reap stays delayed until the release.
+func TestRetireRetryReReportsExpiredProbeLease(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, t.TempDir(), 5, clock)
+	staged := stageProtectedForProbe(t, store, credInstanceA, 9)
+	// The protected stage holds an hour-long probe lease; expire it so the
+	// retire below meets an already-expired identity.
+	clock.Advance(2 * time.Hour)
+
+	res, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil {
+		t.Fatalf("retire with the expired probe lease: %v", err)
+	}
+	if res.Info.State != credentialRevoked || len(res.CancelledLeases) != 1 {
+		t.Fatalf("retire = %+v, want the expired probe identity re-reported", res)
+	}
+	leaseID := res.CancelledLeases[0].ID
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked || status.Versions[0].Leases != 1 {
+		t.Fatalf("tombstone after retire = %+v, %v; want the identity recorded on the tombstone (delayed reap)", status, err)
+	}
+
+	// The periodic sweep keeps retrying the expired probe cancellation and
+	// never reaps the tombstone while the identity is unreleased.
+	for i := 0; i < 2; i++ {
+		expired := store.Sweep()
+		if len(expired) != 1 || expired[0].ID != leaseID {
+			t.Fatalf("sweep %d = %+v, want the preserved expired identity", i, expired)
+		}
+		status, err := store.Status(credInstanceA)
+		if err != nil || len(status.Versions) != 1 || status.Versions[0].Leases != 1 {
+			t.Fatalf("tombstone reaped before cleanup confirmed: %+v, %v", status, err)
+		}
+	}
+
+	// A pinned retire retry still re-reports the identity after expiry.
+	retry, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil || !retry.AlreadyRevoked || len(retry.CancelledLeases) != 1 || retry.CancelledLeases[0].ID != leaseID {
+		t.Fatalf("retire retry after expiry = %+v, %v; want the preserved identity", retry, err)
+	}
+
+	// The caller confirmed the probe's process cleanup: the identity clears
+	// and the delayed reap completes.
+	store.ReleaseLease(leaseID)
+	if expired := store.Sweep(); len(expired) != 0 {
+		t.Fatalf("sweep after the confirmed cleanup = %+v, want none", expired)
+	}
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("tombstone after the confirmed cleanup = %+v, %v; want it reaped", status, err)
+	}
+}
+
+// TestReconcileDelaysReapOfUnreferencedVersionUntilRelease: a full
+// reconcile that finds an unreferenced draining version with an expired
+// lease must report the lease for cancellation, keep the version's
+// tombstone, and delay the reap until the release confirms the cleanup.
+func TestReconcileDelaysReapOfUnreferencedVersionUntilRelease(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 5, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 7)
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, Owner: "turn-lost", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	clock.Advance(2 * time.Minute)
+
+	// The version is unreferenced by the durable graph but its expired lease
+	// identity must survive: the reconcile retires it and reports the lease
+	// instead of revoking and reaping it.
+	res, err := store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(res.ExpiredLeases) != 1 || res.ExpiredLeases[0].ID != lease.ID {
+		t.Fatalf("reconcile expired = %+v, want the expired identity reported", res.ExpiredLeases)
+	}
+	if len(res.Retained) != 1 || res.Retained[0].State != credentialRetired {
+		t.Fatalf("reconcile retained = %+v, want the version retired, not reaped", res.Retained)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRetired || status.Versions[0].Leases != 1 {
+		t.Fatalf("status after reconcile = %+v, %v; want the tombstone holding the identity", status, err)
+	}
+	if again, err := store.Reconcile(ReconcileRequest{}); err != nil || len(again.ExpiredLeases) != 1 {
+		t.Fatalf("repeat reconcile = %+v, %v; want the identity re-reported", again, err)
+	}
+
+	// Cleanup confirmed: the release completes the delayed reap (its drain
+	// collection) and the next reconcile has nothing left to report or reap.
+	store.ReleaseLease(lease.ID)
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("status after the confirmed cleanup = %+v, %v; want the version reaped", status, err)
+	}
+	res, err = store.Reconcile(ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile after release: %v", err)
+	}
+	if len(res.ExpiredLeases) != 0 || len(res.Removed) != 0 || len(res.Retained) != 0 {
+		t.Fatalf("reconcile after release = %+v, want nothing left to report or reap", res)
+	}
+}
+
+// TestSweepReconcileReleaseRace: concurrent sweeps and reconciles against
+// releasers (the manager's cleanup confirmations) must stay consistent - no
+// identity is lost or duplicated and the store settles with nothing left to
+// report. Run with -race to exercise the locking.
+func TestSweepReconcileReleaseRace(t *testing.T) {
+	clock := newFakeClock()
+	store := newCredentialStore(t, "", 7, clock)
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 5)
+	const lessees = 8
+	leases := make([]Lease, 0, lessees)
+	for i := 0; i < lessees; i++ {
+		lease, err := store.AcquireLease(LeaseRequest{
+			InstanceID: credInstanceA, Version: bound.Version,
+			Owner: fmt.Sprintf("turn-%d", i), TTL: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		leases = append(leases, lease)
+	}
+	// Expire every lease before the race.
+	clock.Advance(2 * time.Minute)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				store.Sweep()
+				if _, err := store.Reconcile(ReconcileRequest{References: []CredentialReference{{
+					InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 5,
+				}}}); err != nil {
+					t.Errorf("concurrent reconcile: %v", err)
+					return
+				}
+				store.Status(credInstanceA)
+			}
+		}()
+	}
+	for i := range leases {
+		wg.Add(1)
+		go func(l Lease) {
+			defer wg.Done()
+			store.ReleaseLease(l.ID)
+		}(leases[i])
+	}
+	wg.Wait()
+
+	// Every release confirmed a cleanup, so the store settles empty.
+	if expired := store.Sweep(); len(expired) != 0 {
+		t.Fatalf("sweep after the settled race = %+v, want no identities left", expired)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].Leases != 0 {
+		t.Fatalf("status after the settled race = %+v, %v; want the bound version without recorded identities", status, err)
+	}
+}
+
+// TestRetireBoundVersionRequiresExactRevisionPin: retirement of a bound
+// version - and the idempotent retry of its drain - is only reachable behind
+// an exact matchGraphRevision pin. A revision without the pin flag, a
+// mismatching revision and revision zero never authorize the drain.
+func TestRetireBoundVersionRequiresExactRevisionPin(t *testing.T) {
+	store := newCredentialStore(t, "", 5, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 9)
+
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("unpinned retire of a bound version = %v, want ErrGraphRevision", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("retire with a revision but without the pin flag = %v, want ErrGraphRevision", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 8, MatchGraphRevision: true}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("retire with a mismatching pinned revision = %v, want ErrGraphRevision", err)
+	}
+	// Revision zero pins a revision-zero version exactly: it can never pin a
+	// committed bound version.
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 0, MatchGraphRevision: true}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("revision-zero pinned retire = %v, want ErrGraphRevision", err)
+	}
+	res, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil || res.Info.State != credentialRetired {
+		t.Fatalf("exact pinned retire = %+v, %v; want the drain", res, err)
+	}
+	// The idempotent drain retry keeps the pin requirement.
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("unpinned retry of the drain = %v, want ErrGraphRevision", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("flagless retry of the drain = %v, want ErrGraphRevision", err)
+	}
+	second, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil || !second.AlreadyDraining {
+		t.Fatalf("pinned retry of the drain = %+v, %v; want AlreadyDraining", second, err)
+	}
+}
+
+// TestRetireStageIDAlternativeOnlyForStagedCleanup: the stage ID
+// alternative identifies only staged cleanup - a staged version or the
+// revoked tombstone a previous staged cleanup left behind - and can never
+// retire a bound or draining version regardless of the revision it carries.
+func TestRetireStageIDAlternativeOnlyForStagedCleanup(t *testing.T) {
+	store := newCredentialStore(t, "", 5, newFakeClock())
+	staged, err := store.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 4, StageID: mustStageID(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundStaged, err := store.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretB, GraphRevision: 9, StageID: mustStageID(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := store.Bind(BindRequest{InstanceID: credInstanceA, Version: boundStaged.Version, StageID: boundStaged.StageID, GraphRevision: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The stage ID alternative cleans a staged version without a pin.
+	res, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID})
+	if err != nil || res.Info.State != credentialRevoked {
+		t.Fatalf("staged cleanup by stage ID = %+v, %v", res, err)
+	}
+	// ... including the idempotent retry on the revoked tombstone it left.
+	retry, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: staged.StageID})
+	if err != nil || !retry.AlreadyRevoked {
+		t.Fatalf("staged cleanup retry by stage ID = %+v, %v; want AlreadyRevoked", retry, err)
+	}
+	// A wrong stage ID never matches.
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, StageID: mustStageID()}); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("retire with a foreign stage ID = %v, want ErrCredentialNotStaged", err)
+	}
+
+	// The bound version's own stage identity must not authorize its
+	// retirement - not even with the exact revision pin attached.
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, StageID: boundStaged.StageID}); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("stage-ID retire of a bound version = %v, want ErrCredentialNotStaged", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, StageID: boundStaged.StageID, GraphRevision: 9, MatchGraphRevision: true}); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("stage-ID retire of a bound version with the pin = %v, want ErrCredentialNotStaged", err)
+	}
+	// The bound version drains only behind the exact pin without the stage
+	// ID, and the draining version stays unreachable by stage ID too.
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true}); err != nil {
+		t.Fatalf("pinned retire of the bound version: %v", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, StageID: boundStaged.StageID, GraphRevision: 9, MatchGraphRevision: true}); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("stage-ID retire of a draining version = %v, want ErrCredentialNotStaged", err)
+	}
+
+	// Revision zero pins a revision-zero version exactly: a locally staged
+	// version with no graph revision is reachable by its stage ID behind the
+	// zero pin, while the same pin never reaches a committed version.
+	local, err := store.Stage(StageRequest{
+		InstanceID: credInstanceB, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = store.Retire(RetireRequest{InstanceID: credInstanceB, Version: local.Version, StageID: local.StageID, GraphRevision: 0, MatchGraphRevision: true})
+	if err != nil || res.Info.State != credentialRevoked {
+		t.Fatalf("revision-zero pinned staged cleanup = %+v, %v", res, err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, StageID: boundStaged.StageID, GraphRevision: 0, MatchGraphRevision: true}); !errors.Is(err, ErrCredentialNotStaged) {
+		t.Fatalf("stage-ID retire reaching through revision zero = %v", err)
+	}
+}
+
+// TestStartupSweepsTemporaryDirectoriesInOrphanedInstanceDir: the startup
+// orphan sweep must inspect temporary and secret names even when they are
+// directories - an abandoned directory-shaped temporary is removed when
+// empty and fails the open closed when it cannot be removed.
+func TestStartupSweepsTemporaryDirectoriesInOrphanedInstanceDir(t *testing.T) {
+	dir := t.TempDir()
+	store := newCredentialStore(t, dir, 3, newFakeClock())
+	if _, err := store.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before restart: %v", err)
+	}
+
+	orphan := filepath.Join(dir, "i-orphantemp")
+	if err := os.Mkdir(orphan, 0o700); err != nil {
+		t.Fatalf("create orphaned instance directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, "v000001.secret"), []byte("leftover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, "crash.tmp"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(orphan, "empty.tmp"), 0o700); err != nil {
+		t.Fatalf("create abandoned temporary directory: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(orphan, "keepdir"), 0o700); err != nil {
+		t.Fatalf("create non-matching directory: %v", err)
+	}
+
+	reopened, err := OpenCredentialStore(dir, 3)
+	if err != nil {
+		t.Fatalf("startup with directory-shaped temporaries in the orphan: %v", err)
+	}
+	for _, name := range []string{"v000001.secret", "crash.tmp", "empty.tmp"} {
+		if _, err := os.Stat(filepath.Join(orphan, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphaned %q survived the startup sweep: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(orphan, "keepdir")); err != nil {
+		t.Fatalf("non-matching entry did not survive the name-filtered sweep: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened store: %v", err)
+	}
+
+	// A non-empty temporary directory inside the orphan cannot be removed:
+	// startup fails closed instead of leaving it uninspected.
+	blocked := filepath.Join(orphan, "blocked.tmp")
+	if err := os.MkdirAll(filepath.Join(blocked, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "nested", "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCredentialStore(dir, 3); err == nil {
+		t.Fatal("startup succeeded although an orphaned temporary directory cannot be removed")
+	}
+	if err := os.RemoveAll(blocked); err != nil {
+		t.Fatalf("clear the directory fault: %v", err)
+	}
+
+	// The same fail-closed rule holds for a live instance directory.
+	liveTemp := filepath.Join(store.instanceDir(credInstanceA), "live.tmp")
+	if err := os.MkdirAll(filepath.Join(liveTemp, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(liveTemp, "nested", "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCredentialStore(dir, 3); err == nil {
+		t.Fatal("startup succeeded although a live instance's temporary directory cannot be removed")
+	}
+	if err := os.RemoveAll(liveTemp); err != nil {
+		t.Fatalf("clear the live instance fault: %v", err)
+	}
+	final, err := OpenCredentialStore(dir, 3)
+	if err != nil {
+		t.Fatalf("startup after the faults cleared: %v", err)
+	}
+	defer final.Close()
 }

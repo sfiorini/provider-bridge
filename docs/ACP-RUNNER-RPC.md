@@ -223,10 +223,17 @@ must re-handshake before starting turns.
   already hold leases and refuses new ones.
 - **Retire**: the predecessor cleanup action. A bound version transitions to
   retired - its live leases keep serving until cleanup, exactly like the
-  implicit retirement a bind performs - and it refuses new leases. A staged
+  implicit retirement a bind performs - and it refuses new leases. Retirement
+  of a bound version, including the idempotent retry of its drain, is only
+  reachable behind an exact `matchGraphRevision` pin of the predecessor's own
+  commit revision: a revision sent without the pin never authorizes a drain,
+  and revision zero pins a revision-zero version exactly. A staged
   version that lost the commit race is revoked instead (only a disposable
   probe can hold its lease, and those leases are reported for cancellation).
-  Retiring is idempotent (`alreadyDraining`, `alreadyRevoked`), a missing
+  The stage ID alternative identifies only staged cleanup - a staged version,
+  or the revoked tombstone a previous staged cleanup left behind - and can
+  never retire a bound or draining version. Retiring
+  is idempotent (`alreadyDraining`, `alreadyRevoked`), a missing
   version answers `not_found`, and `matchGraphRevision` pins the
   predecessor's own commit revision so a retire can never touch an
   in-flight enrollment's stage. A protected stage - probe-verified,
@@ -244,7 +251,11 @@ must re-handshake before starting turns.
   revoked versions refuse new leases. `leaseTTL` must cover `turnTimeout`,
   cancellation grace, and the bounded cleanup window (session close, interrupt,
   and process kill/reap); configuration validation rejects a shorter lease.
-  Expired leases are reclaimed by `Reconcile`/`Sweep`.
+  An expired lease is reported by `Reconcile`/`Sweep` for cancellation, but
+  its identity stays recorded on the version until the manager confirms the
+  owning process was actually cancelled and reaped by releasing the lease:
+  until then every pass re-reports it (a failed cancellation is retried) and
+  the version's reap is delayed.
 - **Revoke**: erases the secret, marks the version revoked, and returns the
   matching leases until cleanup releases them. Only turns on that
   instance/version are cancelled; a rotated replacement keeps running. If
@@ -268,7 +279,10 @@ must re-handshake before starting turns.
   entirely when the runner has no recorded store proof. References pinned
   elsewhere are reported in the same response. Durable recovery intents
   still use their own recorded store proof. Failed secret-file deletion
-  retains a revoked manifest tombstone for the next reconciliation retry. On
+  retains a revoked manifest tombstone for the next reconciliation retry,
+  and an unreferenced version holding an expired lease is retired and
+  reported instead of being reaped - its reap waits for the cleanup release.
+  On
   load, a retired version is dropped
   (leases are in-memory), and a bound version whose
   secret file is gone is downgraded to revoked and reported.

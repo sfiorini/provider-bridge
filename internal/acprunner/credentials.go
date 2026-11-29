@@ -169,7 +169,10 @@ type ReconcileRequest struct {
 
 // ReconcileResult reports what crash reconciliation removed, retained and
 // found missing or mismatched. ExpiredLeases names turns whose lease outlived
-// its TTL and must be cancelled by the caller.
+// its TTL and must be cancelled by the caller; the identities stay recorded
+// on the version until the caller's cleanup releases them, so a failed
+// cancellation can be retried and the version's reap stays delayed until the
+// process cleanup is confirmed.
 type ReconcileResult struct {
 	Removed        []CredentialInfo      `json:"removed"`
 	Retained       []CredentialInfo      `json:"retained"`
@@ -505,13 +508,13 @@ func (s *CredentialStore) load() error {
 		for _, file := range files {
 			if strings.HasSuffix(file.Name(), ".tmp") {
 				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
-					return err
+					return fmt.Errorf("%w: remove abandoned manifest temporary %q of %q: %v", ErrCredentialStore, file.Name(), manifest.InstanceID, err)
 				}
 				continue
 			}
 			if strings.HasSuffix(file.Name(), ".secret") && !live[file.Name()] {
 				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
-					return err
+					return fmt.Errorf("%w: remove unaccounted secret %q of %q: %v", ErrCredentialStore, file.Name(), manifest.InstanceID, err)
 				}
 			}
 		}
@@ -531,13 +534,15 @@ func (s *CredentialStore) removeOrphanSecrets(dir string) error {
 		return fmt.Errorf("%w: read orphaned credential directory: %v", ErrCredentialStore, err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
+		// Temporary and secret names are inspected regardless of shape: a
+		// directory named like an abandoned temporary or a secret must not
+		// survive the sweep, and a cleanup failure fails startup closed - an
+		// empty directory is removed, one that cannot be removed stops the
+		// open instead of leaving uninspected material for the next process.
 		name := entry.Name()
 		if strings.HasSuffix(name, ".secret") || strings.HasSuffix(name, ".tmp") {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%w: remove orphaned credential file %q: %v", ErrCredentialStore, name, err)
+				return fmt.Errorf("%w: remove orphaned credential %q: %v", ErrCredentialStore, name, err)
 			}
 		}
 	}
@@ -815,7 +820,13 @@ type RetireResult struct {
 // lease, it only stops the version from accepting new work. Callers drive
 // it from the durable predecessor intent recorded when a rotation's commit
 // replaced the reference, so the request must pin the predecessor's own
-// graph revision with MatchGraphRevision.
+// graph revision with MatchGraphRevision. Retirement of a bound version -
+// including the idempotent retry of its drain - enforces that exact pin: a
+// revision without the pin flag never authorizes a drain, and revision zero
+// pins a revision-zero version exactly. The stage ID alternative identifies
+// only staged cleanup: a staged version, or the revoked tombstone a previous
+// staged cleanup left behind; it can never retire a bound or draining
+// version.
 func (s *CredentialStore) Retire(req RetireRequest) (RetireResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -833,11 +844,25 @@ func (s *CredentialStore) Retire(req RetireRequest) (RetireResult, error) {
 	if ver == nil {
 		return RetireResult{}, ErrCredentialNotFound
 	}
+	// The stage ID alternative only authorizes staged cleanup: a staged
+	// version, or the revoked tombstone a previous staged cleanup left behind.
+	// It can never identify a bound or draining version - whose retirement is
+	// reachable only behind an exact revision pin - so a caller holding the
+	// stage identity cannot bypass that pin.
+	if req.StageID != "" && (req.StageID != ver.StageID || (ver.State != credentialStaged && ver.State != credentialRevoked)) {
+		return RetireResult{}, ErrCredentialNotStaged
+	}
+	// Any explicit revision pin must match the version's own revision exactly,
+	// including zero.
 	if (req.MatchGraphRevision || req.GraphRevision != 0) && req.GraphRevision != ver.GraphRevision {
 		return RetireResult{}, ErrGraphRevision
 	}
-	if req.StageID != "" && req.StageID != ver.StageID {
-		return RetireResult{}, ErrCredentialNotStaged
+	// Retirement of a bound version - and the idempotent retry of its drain -
+	// requires the exact matchGraphRevision pin: a revision sent without the
+	// pin flag never authorizes a drain, and revision zero pins a revision-zero
+	// version exactly (it can never pin a committed bound version).
+	if (ver.State == credentialBound || ver.State == credentialRetired) && (!req.MatchGraphRevision || req.GraphRevision != ver.GraphRevision) {
+		return RetireResult{}, ErrGraphRevision
 	}
 	// A protected stage - one a management probe verified, a committed graph
 	// reference confirmed, or a lease still holds - may only be retired behind
@@ -1055,7 +1080,11 @@ func (s *CredentialStore) RenewLease(leaseID string, ttl time.Duration) (Lease, 
 }
 
 // ReleaseLease releases a lease and garbage-collects a retired version whose
-// last lease just drained.
+// last lease just drained. It is the manager's confirmation that the owning
+// process was actually cancelled and reaped: the only event that clears a
+// recorded lease identity - including an expired one reported by Sweep or
+// Reconcile - so both the cancellation retry and the delayed reap of the
+// version end here.
 func (s *CredentialStore) ReleaseLease(leaseID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1128,7 +1157,10 @@ func (s *CredentialStore) StatusAll() []CredentialStatus {
 // Reconcile checks the store against the durable references the gateway holds.
 // It removes abandoned stages and unreferenced versions that have no live
 // lease, reports references the runner cannot satisfy, and returns leases that
-// outlived their TTL so the caller can cancel those turns.
+// outlived their TTL so the caller can cancel those turns. An expired lease
+// identity is preserved on its version until the manager's cleanup releases
+// it (ReleaseLease after the reap): until then every reconcile re-reports it
+// and the version's reap is delayed.
 func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1226,10 +1258,13 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 			if _, ok := referenced[refKey(id, ver.Version)]; req.ReferencesOnly && !ok {
 				continue
 			}
-			for leaseID, lease := range ver.leases {
+			for _, lease := range ver.leases {
+				// An expired lease is reported, never dropped: the identity stays
+				// recorded until the manager's cleanup releases it, so a failed
+				// cancellation or reap can be retried, and a version holding an
+				// unreleased expired lease is never reaped (delayed reap).
 				if !now.Before(lease.ExpiresAt) {
 					local.ExpiredLeases = append(local.ExpiredLeases, *lease)
-					delete(ver.leases, leaseID)
 				}
 			}
 		}
@@ -1294,7 +1329,11 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 }
 
 // Sweep expires overdue leases, reclaims stale stages and removes drained
-// retired versions. The server calls it periodically.
+// retired versions. The server calls it periodically. An expired lease is
+// reported for cancellation but its identity stays recorded on the version
+// until the manager confirms the owning process was actually cancelled and
+// reaped (ReleaseLease): until then every sweep re-reports it - a failed
+// cancellation is retried - and the version's reap is delayed.
 func (s *CredentialStore) Sweep() []Lease {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1308,10 +1347,14 @@ func (s *CredentialStore) Sweep() []Lease {
 		var removed []uint64
 		var expiredHere []Lease
 		for _, ver := range inst.versions {
-			for id, lease := range ver.leases {
+			for _, lease := range ver.leases {
+				// Expired lease identities are preserved until cleanup releases
+				// them: deleting the record here would drop the cancellation
+				// identity before the manager confirmed the process reap, so a
+				// failed cancellation could never be retried and the version
+				// could be reaped while its turn still runs.
 				if !now.Before(lease.ExpiresAt) {
 					expiredHere = append(expiredHere, *lease)
-					delete(ver.leases, id)
 				}
 			}
 			stageExpired := !ver.ProbeVerified && !ver.graphConfirmed && (!ver.recovered || ver.BridgeStageID) && len(ver.leases) == 0 && now.Sub(ver.StagedAt) >= s.stagedTTL
