@@ -1720,3 +1720,52 @@ func TestVerifiedStageSurvivesInterruptedBindAndRunnerRestart(t *testing.T) {
 		t.Fatalf("recovery bind: %v", err)
 	}
 }
+
+// TestRetireOverRPCDrainsPredecessor covers the predecessor cleanup RPC end
+// to end: retiring a bound version never cancels its live turn (the turn
+// streams to its own terminal), the staged-predecessor revoke reports the
+// probe leases it cancelled, a wrong revision is refused, and the legacy
+// runner guard rejects a scoped retire before it is sent.
+func TestRetireOverRPCDrainsPredecessor(t *testing.T) {
+	tr := startTestRunner(t, "stall", nil)
+	client := tr.dial(t)
+	bindTestCredential(t, client, "inst-retire")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	stream, err := client.StartTurn(ctx, rpcTurnRequest("inst-retire"))
+	if err != nil {
+		t.Fatalf("start turn: %v", err)
+	}
+	if _, err := waitHelperEvent(t, helperLogPath(tr.profile), "prompt", 10*time.Second), error(nil); err != nil {
+		t.Fatalf("prompt never started")
+	}
+	waitActiveTurns(t, tr.server, 1, 10*time.Second)
+
+	if _, err := client.Retire(ctx, RetireRequest{InstanceID: "inst-retire", Version: 1, GraphRevision: testRevision + 1, MatchGraphRevision: true}); !isRPCError(err, CodeConflict) {
+		t.Fatalf("retire with wrong revision = %v, want conflict", err)
+	}
+	res, err := client.Retire(ctx, RetireRequest{InstanceID: "inst-retire", Version: 1, GraphRevision: testRevision, MatchGraphRevision: true})
+	if err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if res.Info.State != credentialRetired || len(res.CancelledTurns) != 0 {
+		t.Fatalf("retire result = %+v, want a drain without cancelled turns", res)
+	}
+	// The draining predecessor keeps serving its live turn to completion.
+	if _, err := client.CancelTurn(ctx, stream.TurnID()); err != nil {
+		t.Fatalf("cancel the draining turn: %v", err)
+	}
+	if terminal, err := stream.Wait(ctx); err != nil || terminal.Outcome != OutcomeCancelled {
+		t.Fatalf("terminal = %+v, %v; want the drained turn to finish on its own cancellation", terminal, err)
+	}
+	// The drained predecessor was collected once its last turn finished, so
+	// an idempotent re-retire answers not_found (the store-level AlreadyDraining
+	// path is covered in credentials_test).
+	if _, err := client.Retire(ctx, RetireRequest{InstanceID: "inst-retire", Version: 1, GraphRevision: testRevision, MatchGraphRevision: true}); !isRPCError(err, CodeNotFound) {
+		t.Fatalf("re-retire after drain = %v, want not_found", err)
+	}
+	if _, err := client.Retire(ctx, RetireRequest{InstanceID: "inst-retire", Version: 9, GraphRevision: testRevision, MatchGraphRevision: true}); !isRPCError(err, CodeNotFound) {
+		t.Fatalf("retire of a missing version = %v, want not_found", err)
+	}
+}

@@ -787,9 +787,16 @@ func TestACPRunnerIdentitySpansTransports(t *testing.T) {
 		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
 	}
 	requests := fake.reconcileRequests()
-	if len(requests) != 1 || len(requests[0].References) != 2 ||
-		requests[0].References[0].InstanceID != "different" || requests[0].References[1].InstanceID != "shared" {
-		t.Fatalf("reconcile did not send the complete, deduplicated identity references: %+v", requests)
+	// References are partitioned by the verified store proof: only the
+	// pinned "different" reference is sent to the verified store. The legacy
+	// unpinned "shared" references are reported instead of being authorized
+	// at a store they do not prove.
+	if len(requests) != 1 || len(requests[0].References) != 1 ||
+		requests[0].References[0].InstanceID != "different" || requests[0].References[0].Version != 3 {
+		t.Fatalf("reconcile did not send the partitioned identity references: %+v", requests)
+	}
+	if !strings.Contains(resp.Body.String(), "shared") {
+		t.Fatalf("reconcile did not report the unpinned references: %s", resp.Body.String())
 	}
 
 	cfg, err := f.store.LoadAll()

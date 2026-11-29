@@ -112,11 +112,13 @@ func TestStageIsWriteOnly(t *testing.T) {
 	}
 
 	// The secret exists only in the protected volume, with owner-only modes.
+	// The volume holds the identity key, the cross-process lock file and the
+	// per-instance directory - nothing else, and no world-readable mode.
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatalf("read volume: %v", err)
 	}
-	if len(entries) != 2 || !entries[0].IsDir() || entries[1].Name() != storeIdentityFile {
+	if len(entries) != 3 || !entries[0].IsDir() || entries[1].Name() != storeIdentityFile || entries[2].Name() != credentialVolumeLockFile {
 		t.Fatalf("volume entries = %+v", entries)
 	}
 	info, err := os.Stat(filepath.Join(root, entries[0].Name()))
@@ -980,4 +982,184 @@ func TestPreallocatedStageIDRecoversLostStageResponseAcrossRestart(t *testing.T)
 	if err != nil || len(result.Info) != 1 || result.Info[0].State != credentialRevoked {
 		t.Fatalf("could not reclaim the orphan by its preallocated identity: %+v, %v", result, err)
 	}
+}
+
+// ----------------------------------------------------------------------------
+// Startup hygiene: abandoned temporary files, exclusive volume ownership
+// ----------------------------------------------------------------------------
+
+// TestStartupRemovesAbandonedTemporarySecretFiles proves a crash between the
+// atomic write and its rename cannot leave secret-bearing temporary files on
+// the volume: the next open sweeps them while live secrets survive.
+func TestStartupRemovesAbandonedTemporarySecretFiles(t *testing.T) {
+	root := t.TempDir()
+	clock := newFakeClock()
+	first := newCredentialStore(t, root, 1, clock)
+	bound := stageAndBind(t, first, credInstanceA, credProfile, credSecretA, 9)
+	dir := first.instanceDir(credInstanceA)
+	if err := os.WriteFile(filepath.Join(dir, "v000009.secret.tmp"), []byte(credSecretB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json.tmp"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".store-identity-abandoned"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second := newCredentialStore(t, root, 2, clock)
+	if _, err := os.Stat(filepath.Join(dir, "v000009.secret.tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned secret temporary survived startup: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json.tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned manifest temporary survived startup: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".store-identity-abandoned")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned identity temporary survived startup: %v", err)
+	}
+	// The live credential and the volume identity survive the sweep.
+	secret, info, err := second.Secret(mustLease(t, second, bound))
+	if err != nil || string(secret) != credSecretA || info.State != credentialBound {
+		t.Fatalf("live credential damaged by startup sweep: %v %v", err, info)
+	}
+	if _, err := os.Stat(filepath.Join(root, storeIdentityFile)); err != nil {
+		t.Fatalf("volume identity removed by startup sweep: %v", err)
+	}
+}
+
+func mustLease(t *testing.T, store *CredentialStore, info CredentialInfo) string {
+	t.Helper()
+	lease, err := store.AcquireLease(LeaseRequest{InstanceID: info.InstanceID, Version: info.Version, ProfileID: info.ProfileID, Owner: "turn", TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	return lease.ID
+}
+
+// TestCredentialVolumeLockIsExclusiveAcrossProcesses proves two runner
+// processes can never share one credential directory: the platform lock
+// fails closed for a second holder while the first stays alive, and a
+// takeover after release works.
+func TestCredentialVolumeLockIsExclusiveAcrossProcesses(t *testing.T) {
+	dir := t.TempDir()
+	release, err := lockCredentialVolumeFile(dir)
+	if err != nil {
+		t.Fatalf("first lock: %v", err)
+	}
+	if _, err := lockCredentialVolumeFile(dir); !errors.Is(err, ErrCredentialStoreHeld) {
+		t.Fatalf("second holder error = %v, want ErrCredentialStoreHeld", err)
+	}
+	release()
+	releaseAgain, err := lockCredentialVolumeFile(dir)
+	if err != nil {
+		t.Fatalf("lock after release: %v", err)
+	}
+	releaseAgain()
+}
+
+// TestCredentialStoreRejectsForeignOwnedDirectory fails closed when the
+// credential directory belongs to another user: a runner must never serve
+// (or overwrite) a volume another account owns.
+func TestCredentialStoreRejectsForeignOwnedDirectory(t *testing.T) {
+	if !directoryOwnershipCheckable {
+		t.Skip("directory ownership is not enforced on this platform")
+	}
+	dir := t.TempDir()
+	previous := verifyCredentialVolumeOwner
+	verifyCredentialVolumeOwner = func(string) error { return ErrCredentialStoreOwner }
+	t.Cleanup(func() { verifyCredentialVolumeOwner = previous })
+	if _, err := OpenCredentialStore(dir, 3); !errors.Is(err, ErrCredentialStoreOwner) {
+		t.Fatalf("foreign-owned directory error = %v, want ErrCredentialStoreOwner", err)
+	}
+	// A rejected open must not leave a lock behind that blocks the next
+	// legitimate open.
+	verifyCredentialVolumeOwner = previous
+	if store, err := OpenCredentialStore(dir, 3); err != nil {
+		t.Fatalf("open after the ownership rejection: %v", err)
+	} else {
+		_ = store.Close()
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Retire: predecessor cleanup with lease drain
+// ----------------------------------------------------------------------------
+
+// TestRetireDrainsBoundPredecessor proves the predecessor cleanup action: a
+// bound version retires (keeps serving its live turns) and refuses new
+// leases, exactly like a rotation's implicit retirement, and the drain is
+// collected once the last lease releases.
+func TestRetireDrainsBoundPredecessor(t *testing.T) {
+	store := newCredentialStore(t, "", 5, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 9)
+	leaseID := mustLease(t, store, bound)
+
+	res, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if res.Info.State != credentialRetired || res.AlreadyDraining {
+		t.Fatalf("retire result = %+v, want a fresh drain", res)
+	}
+	// The in-flight turn keeps its secret until cleanup releases the lease.
+	secret, _, err := store.Secret(leaseID)
+	if err != nil || string(secret) != credSecretA {
+		t.Fatalf("retired predecessor stopped serving a live lease: %v", err)
+	}
+	if _, err := store.AcquireLease(LeaseRequest{InstanceID: credInstanceA, Version: bound.Version, ProfileID: credProfile, Owner: "turn-2", TTL: time.Minute}); !errors.Is(err, ErrCredentialNotBound) {
+		t.Fatalf("retired predecessor granted a new lease: %v", err)
+	}
+	store.ReleaseLease(leaseID)
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("drained predecessor not collected: %+v, %v", status, err)
+	}
+}
+
+// TestRetireIsIdempotent covers the reconciliation races: retiring an
+// already-draining version and an already-revoked one are both successful
+// no-ops, and a mismatching revision is refused.
+func TestRetireIsIdempotent(t *testing.T) {
+	store := newCredentialStore(t, "", 5, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 9)
+	revoked, err := store.Stage(StageRequest{InstanceID: credInstanceB, ProfileID: credProfile, AuthMethod: "api-key", Secret: credSecretB, GraphRevision: 4, StageID: mustStageID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil || !second.AlreadyDraining || second.Info.State != credentialRetired {
+		t.Fatalf("second retire = %+v, %v; want AlreadyDraining", second, err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 8, MatchGraphRevision: true}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("retire accepted a mismatching revision: %v", err)
+	}
+	// A staged predecessor that lost the race is revoked (its probe leases
+	// are reported so the caller can cancel them), and re-retiring it is a
+	// successful no-op.
+	staged, err := store.Retire(RetireRequest{InstanceID: credInstanceB, Version: revoked.Version, GraphRevision: 4, MatchGraphRevision: true})
+	if err != nil || staged.Info.State != credentialRevoked {
+		t.Fatalf("staged predecessor retire = %+v, %v; want revoked", staged, err)
+	}
+	again, err := store.Retire(RetireRequest{InstanceID: credInstanceB, Version: revoked.Version, GraphRevision: 4, MatchGraphRevision: true})
+	if err != nil || !again.AlreadyRevoked {
+		t.Fatalf("re-retire of a revoked predecessor = %+v, %v; want AlreadyRevoked", again, err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: 404, GraphRevision: 9, MatchGraphRevision: true}); !errors.Is(err, ErrCredentialNotFound) {
+		t.Fatalf("missing predecessor retire = %v, want ErrCredentialNotFound", err)
+	}
+}
+
+func mustStageID() string {
+	id, err := randomID()
+	if err != nil {
+		panic(err)
+	}
+	return id
 }

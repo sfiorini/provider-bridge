@@ -28,6 +28,7 @@ type fakeACPRunner struct {
 	stageErr     error
 	bindErr      error
 	revokeErr    error
+	retireErr    error
 	statusErr    error
 	reconcileErr error
 	probeErr     error
@@ -48,6 +49,7 @@ type fakeACPRunner struct {
 	staged     []acprunner.StageRequest
 	binds      []acprunner.BindRequest
 	revokes    []acprunner.RevokeRequest
+	retires    []acprunner.RetireRequest
 	probes     []acprunner.ProbeRequest
 	reconciles []acprunner.ReconcileRequest
 	statusIDs  []string
@@ -139,6 +141,23 @@ func (f *fakeACPRunner) Revoke(_ context.Context, req acprunner.RevokeRequest) (
 	}, nil
 }
 
+func (f *fakeACPRunner) Retire(_ context.Context, req acprunner.RetireRequest) (acprunner.RetireResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.retireErr != nil {
+		return acprunner.RetireResponse{}, f.retireErr
+	}
+	f.retires = append(f.retires, req)
+	state := acprunner.CredentialInfo{
+		InstanceID: req.InstanceID, Version: req.Version, GraphRevision: req.GraphRevision,
+		State: "retired",
+	}
+	if req.StageID != "" {
+		state.State = "revoked"
+	}
+	return acprunner.RetireResponse{RetireResult: acprunner.RetireResult{Info: state}}, nil
+}
+
 func (f *fakeACPRunner) Status(_ context.Context, instanceID string) ([]acprunner.CredentialStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -208,6 +227,12 @@ func (f *fakeACPRunner) revokeRequests() []acprunner.RevokeRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]acprunner.RevokeRequest(nil), f.revokes...)
+}
+
+func (f *fakeACPRunner) retireRequests() []acprunner.RetireRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]acprunner.RetireRequest(nil), f.retires...)
 }
 
 func (f *fakeACPRunner) probeRequests() []acprunner.ProbeRequest {

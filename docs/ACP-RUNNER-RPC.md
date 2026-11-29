@@ -101,6 +101,17 @@ both `serverAuth` and `clientAuth` extended key usages.
   credential volume has a different key even when it uses the same TLS
   certificate and runner ID. Keep the identity key with credential volume
   backups and avoid running independent clones of the same volume.
+- The credential volume is exclusive. Startup fails closed when the
+  credential directory belongs to another user (checked on POSIX platforms;
+  Windows ACL inspection is not implemented), and a strict cross-process
+  lock (`store.lock`, an `flock` on POSIX, an `O_EXCL` marker with bounded
+  stale takeover on Windows) refuses a second runner process pointed at the
+  same directory. Reopening the same directory inside one process (a
+  restart simulation or a server handover) shares the held lock. Startup
+  also sweeps abandoned atomic-write temporaries (`*.secret.tmp`,
+  `state.json.tmp`, `.store-identity-*`) so a crash between write and rename
+  cannot leave secret-bearing leftovers; live secrets and the volume
+  identity survive the sweep.
 - Peer identity is then checked against the configured `bridgeIdentity`. Only
   that identity may use the RPC surface. The runner's own identity is accepted
   for `runner/health` only (readiness), and its `initialize` response carries no
@@ -131,6 +142,7 @@ both `serverAuth` and `clientAuth` extended key usages.
 | `credential/stage` | bridge → runner | write a secret version for `(instance, profile, authMethod)`, record the expected graph revision |
 | `credential/bind` | bridge → runner | activate a staged version with the committed graph revision |
 | `credential/revoke` | bridge → runner | revoke one or all versions; cancels exactly the matching turns |
+| `credential/retire` | bridge → runner | drain one superseded version (the predecessor of a rotation); never cancels a live turn, only a staged predecessor's probe leases |
 | `credential/status` | bridge → runner | redacted per-instance versions, states, fingerprint, lease counts |
 | `credential/reconcile` | bridge → runner | compare with durable graph references; reclaim abandoned stages |
 | `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation; a credentialed probe requires the profile to declare `credentialEnv` and re-verifies the staged auth method against the profile's supported methods before any process starts. **A refused probe prompt is a failure (`agent_refused`), never an authentication or selection success**; consumer turns keep mapping `refusal` to a successful stop |
@@ -209,6 +221,15 @@ must re-handshake before starting turns.
 - **Bind**: activates the staged version when the returned `stageId`, version and graph revision match. Binding
   a new version retires the old one; the old version keeps serving turns that
   already hold leases and refuses new ones.
+- **Retire**: the predecessor cleanup action. A bound version transitions to
+  retired - its live leases keep serving until cleanup, exactly like the
+  implicit retirement a bind performs - and it refuses new leases. A staged
+  version that lost the commit race is revoked instead (only a disposable
+  probe can hold its lease, and those leases are reported for cancellation).
+  Retiring is idempotent (`alreadyDraining`, `alreadyRevoked`), a missing
+  version answers `not_found`, and `matchGraphRevision` pins the
+  predecessor's own commit revision so a retire can never touch an
+  in-flight enrollment's stage.
 - **Lease**: turns acquire a lease on a bound version until cleanup. Retired and
   revoked versions refuse new leases. `leaseTTL` must cover `turnTimeout`,
   cancellation grace, and the bounded cleanup window (session close, interrupt,
@@ -230,7 +251,11 @@ must re-handshake before starting turns.
   the stage ID, unverified stages can expire after a runner restart because
   verification is required before the graph can commit. The bridge uses
   `referencesOnly` to recover committed references without collecting unknown
-  credentials. Failed secret-file deletion
+  credentials, and it partitions the reference set by the verified store
+  proof: only references pinned to that exact store identity and TLS trust
+  anchor are sent to a store. Legacy unpinned references and references
+  pinned to another store are reported to the operator instead of being
+  authorized (or blocking recovery) at a store they do not prove. Failed secret-file deletion
   retains a revoked manifest tombstone for the next reconciliation retry. On
   load, a retired version is dropped
   (leases are in-memory), and a bound version whose
@@ -293,7 +318,24 @@ and lets its active leases drain. Generic graph edits can remove references.
 New credentials and replacements require the staged lifecycle.
 
 The graph transaction also records each removed reference's revocation
-intent and runner transport. Recovery tries the recorded endpoint first and
+intent and runner transport, and - for a same-instance rotation - the
+predecessor cleanup intent: the drain the replaced version is owed. The
+predecessor is deliberately not a pending revocation, because a revocation
+would cancel its live turns. The intent is recorded inside the same
+transaction as the rotation, so a bind the runner never confirms (including
+a provider deletion or a later rotation that follows the failed bind)
+cannot lose the cleanup: the row drives `credential/retire` at the recorded
+store proof - the bound predecessor drains, a staged predecessor that never
+bound is revoked - and reconciliation clears the row once the runner
+confirms the drain, reports it as already gone, or the graph re-references
+the version at the verified store. A rotation whose predecessor has no
+store proof (a legacy unpinned reference) records nothing executable: the
+old reference's revocation intent keeps requiring operator cleanup at the
+original runner. `GET /api/v1/acp/revocations` lists both kinds with a
+`kind` field; the shared retry/cancel endpoints address either by
+`intent_id`.
+
+Recovery tries the recorded endpoint first and
 may try a configured alias. Each endpoint must authenticate under the
 recorded TLS root and prove possession of the recorded store key. Changes
 to the CA file do not change the recorded root. Only a verified store's

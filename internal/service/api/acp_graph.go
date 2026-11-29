@@ -170,6 +170,8 @@ type acpGraphCommitHook struct{}
 func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.FileConfig, revision string) ([]store.OperationalStateRow, error) {
 	bind, _ := ctx.Value(acpBindCommitKey{}).(acpBindCommit)
 	var retiring acpCredentialLocation
+	var retiringTransport acpRunnerTransport
+	var retiringSuccessor uint64
 	live := make(map[acpCredentialLocation]bool)
 	for key, def := range new.Providers {
 		if def.Protocol != config.ProtocolACP || def.ACP == nil {
@@ -195,6 +197,8 @@ func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.F
 				return nil, fmt.Errorf("%w: credential version must advance", store.ErrACPCredentialVerification)
 			}
 			retiring = prev
+			retiringTransport = acpTransportOf(*previous)
+			retiringSuccessor = loc.version
 		}
 	}
 	if bind.provider != "" {
@@ -221,6 +225,15 @@ func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.F
 		}
 		rows = append(rows, acpRevocationRow(acpTransportOf(acp), loc.instance, loc.version, revision))
 		live[loc] = true
+	}
+	// The same-instance rotation's predecessor is deliberately NOT a pending
+	// revocation - a revocation would cancel its live turns. Its drain intent
+	// is recorded here, inside the same transaction, so a bind the runner
+	// never confirms (followed by a provider deletion or a later rotation)
+	// cannot lose the cleanup; reconciliation drives it as a
+	// credential/retire at the recorded store proof.
+	if retiring.instance != "" {
+		rows = append(rows, acpPredecessorRow(retiringTransport, retiring.instance, retiring.version, retiringSuccessor, revision))
 	}
 	return rows, nil
 }
@@ -476,6 +489,18 @@ func (r *Router) acpPendingLifecycleRunners(ctx context.Context) ([]string, erro
 			seen[id] = true
 			out = append(out, id)
 		}
+	}
+	predecessors, err := r.listACPOperationalStates(ctx, acpPredecessorKind)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range predecessors {
+		target, _, ok := parseACPPredecessorKey(row.ScopeKey)
+		if !ok || seen[target.RunnerID] {
+			continue
+		}
+		seen[target.RunnerID] = true
+		out = append(out, target.RunnerID)
 	}
 
 	sort.Strings(out)

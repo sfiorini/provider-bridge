@@ -44,6 +44,7 @@ const (
 	MethodCredentialStage     = "credential/stage"
 	MethodCredentialBind      = "credential/bind"
 	MethodCredentialRevoke    = "credential/revoke"
+	MethodCredentialRetire    = "credential/retire"
 	MethodCredentialStatus    = "credential/status"
 	MethodCredentialReconcile = "credential/reconcile"
 	MethodProbe               = "probe"
@@ -506,6 +507,8 @@ func (s *Server) dispatch(ctx context.Context, conn *serverConn, f frame) {
 		result, err = s.handleBind(conn, f.Params)
 	case MethodCredentialRevoke:
 		result, err = s.handleRevoke(ctx, conn, f.Params)
+	case MethodCredentialRetire:
+		result, err = s.handleRetire(ctx, conn, f.Params)
 	case MethodCredentialStatus:
 		result, err = s.handleStatus(conn, f.Params)
 	case MethodCredentialReconcile:
@@ -673,6 +676,30 @@ func (s *Server) handleRevoke(ctx context.Context, conn *serverConn, raw json.Ra
 		AlreadyRevoked: res.AlreadyRevoked,
 		InstanceKnown:  res.InstanceProvided,
 	}, nil
+}
+
+// handleRetire drains one superseded credential version. Cancelling is
+// limited to the probe leases released when a staged predecessor is
+// revoked; live turn leases drain on their own.
+func (s *Server) handleRetire(ctx context.Context, conn *serverConn, raw json.RawMessage) (any, error) {
+	if err := s.requireBridge(conn); err != nil {
+		return nil, err
+	}
+	var req RetireRequest
+	if err := decodeParams(raw, &req); err != nil {
+		return nil, err
+	}
+	res, retireErr := s.creds.Retire(req)
+	if retireErr != nil && len(res.CancelledLeases) == 0 {
+		return nil, retireErr
+	}
+	cancelCtx, cancel := context.WithTimeout(ctx, s.limits.CancelGrace+s.limits.KillTimeout)
+	defer cancel()
+	cancelled, cancelErr := s.manager.CancelLeases(cancelCtx, res.CancelledLeases)
+	if cancelErr != nil || retireErr != nil {
+		return nil, errors.Join(retireErr, cancelErr)
+	}
+	return RetireResponse{RetireResult: res, CancelledTurns: cancelled}, nil
 }
 
 func (s *Server) handleStatus(conn *serverConn, raw json.RawMessage) (any, error) {
@@ -1047,6 +1074,13 @@ type RevokeResponse struct {
 	InstanceKnown  bool             `json:"instanceKnown"`
 }
 
+// RetireResponse wraps the retire result with the probe turns cancelled
+// when a staged predecessor was revoked.
+type RetireResponse struct {
+	RetireResult
+	CancelledTurns []string `json:"cancelledTurns,omitempty"`
+}
+
 // StatusRequest names one instance or asks for all.
 type StatusRequest struct {
 	InstanceID string `json:"instanceId,omitempty"`
@@ -1375,6 +1409,19 @@ func (c *Client) Revoke(ctx context.Context, req RevokeRequest) (RevokeResponse,
 	}
 	var out RevokeResponse
 	err := c.call(ctx, MethodCredentialRevoke, req, &out)
+	return out, err
+}
+
+// Retire drains one superseded credential version at this verified store.
+// Scoped recovery requires the store-proof-capable runner; a legacy runner
+// is refused before the request is sent so recovery can distinguish an
+// unsupported peer from a failed drain.
+func (c *Client) Retire(ctx context.Context, req RetireRequest) (RetireResponse, error) {
+	if req.MatchGraphRevision && !c.hand.ScopedRevocation {
+		return RetireResponse{}, &Error{Code: CodeUnavailable, Message: "runner lacks scoped credential lifecycle support"}
+	}
+	var out RetireResponse
+	err := c.call(ctx, MethodCredentialRetire, req, &out)
 	return out, err
 }
 

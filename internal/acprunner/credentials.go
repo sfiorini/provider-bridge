@@ -52,20 +52,22 @@ const (
 // Credential errors are typed so the RPC layer can map them to stable codes
 // without inspecting strings.
 var (
-	ErrCredentialNotFound  = errors.New("acprunner: credential not found")
-	ErrCredentialNotStaged = errors.New("acprunner: credential version is not staged")
-	ErrCredentialNotBound  = errors.New("acprunner: credential version is not bound")
-	ErrCredentialRevoked   = errors.New("acprunner: credential version is revoked")
-	ErrCredentialProfile   = errors.New("acprunner: credential version belongs to another profile")
-	ErrGraphRevision       = errors.New("acprunner: graph revision does not match the staged version")
-	ErrSecretEmpty         = errors.New("acprunner: credential secret is empty")
-	ErrSecretTooLarge      = errors.New("acprunner: credential secret exceeds the size limit")
-	ErrUnsupportedAuth     = errors.New("acprunner: profile does not support the requested authentication method")
-	ErrLeaseNotFound       = errors.New("acprunner: lease not found")
-	ErrLeaseExpired        = errors.New("acprunner: lease expired")
-	ErrLeaseGeneration     = errors.New("acprunner: lease belongs to another runner generation")
-	ErrLeaseTTL            = errors.New("acprunner: invalid lease lifetime")
-	ErrCredentialStore     = errors.New("acprunner: credential store is closed")
+	ErrCredentialNotFound   = errors.New("acprunner: credential not found")
+	ErrCredentialNotStaged  = errors.New("acprunner: credential version is not staged")
+	ErrCredentialNotBound   = errors.New("acprunner: credential version is not bound")
+	ErrCredentialRevoked    = errors.New("acprunner: credential version is revoked")
+	ErrCredentialProfile    = errors.New("acprunner: credential version belongs to another profile")
+	ErrGraphRevision        = errors.New("acprunner: graph revision does not match the staged version")
+	ErrSecretEmpty          = errors.New("acprunner: credential secret is empty")
+	ErrSecretTooLarge       = errors.New("acprunner: credential secret exceeds the size limit")
+	ErrUnsupportedAuth      = errors.New("acprunner: profile does not support the requested authentication method")
+	ErrLeaseNotFound        = errors.New("acprunner: lease not found")
+	ErrLeaseExpired         = errors.New("acprunner: lease expired")
+	ErrLeaseGeneration      = errors.New("acprunner: lease belongs to another runner generation")
+	ErrLeaseTTL             = errors.New("acprunner: invalid lease lifetime")
+	ErrCredentialStore      = errors.New("acprunner: credential store is closed")
+	ErrCredentialStoreHeld  = errors.New("acprunner: another runner process holds the credential store")
+	ErrCredentialStoreOwner = errors.New("acprunner: credential directory is owned by another user")
 )
 
 // CredentialInfo is the redacted view of one credential version. It never
@@ -195,6 +197,7 @@ type CredentialStore struct {
 	maxLease    time.Duration
 	now         func() time.Time
 	log         *slog.Logger
+	releaseLock func()
 
 	mu        sync.Mutex
 	instances map[string]*instanceCredentials
@@ -285,8 +288,19 @@ func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreO
 	if err := os.Chmod(abs, credentialDirPerm); err != nil {
 		return nil, fmt.Errorf("%w: restrict credential directory: %v", ErrCredentialStore, err)
 	}
+	// Exclusive volume ownership: fail closed when the directory belongs to
+	// another user, and hold the cross-process lock so an independent clone of
+	// this runner can never mutate the same volume.
+	if err := verifyCredentialVolumeOwner(abs); err != nil {
+		return nil, err
+	}
+	releaseLock, err := lockCredentialVolume(abs)
+	if err != nil {
+		return nil, err
+	}
 	identityKey, err := loadCredentialStoreKey(abs)
 	if err != nil {
+		releaseLock()
 		return nil, fmt.Errorf("%w: load credential store identity: %v", ErrCredentialStore, err)
 	}
 	s := &CredentialStore{
@@ -297,12 +311,14 @@ func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreO
 		maxLease:    defaultMaxLeaseTTL,
 		now:         func() time.Time { return time.Now().UTC() },
 		log:         slog.Default(),
+		releaseLock: releaseLock,
 		instances:   map[string]*instanceCredentials{},
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	if err := s.load(); err != nil {
+		releaseLock()
 		return nil, err
 	}
 	return s, nil
@@ -370,6 +386,17 @@ func (s *CredentialStore) load() error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return fmt.Errorf("%w: read credential directory: %v", ErrCredentialStore, err)
+	}
+	// Startup hygiene: a crash between an atomic write and its rename can
+	// leave secret-bearing temporary files. The volume lock guarantees no
+	// other process is mid-write, so abandoned temporaries are removed now.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(entry.Name(), ".store-identity-") {
+			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
+		}
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "i-") {
@@ -470,6 +497,12 @@ func (s *CredentialStore) load() error {
 			}
 		}
 		for _, file := range files {
+			if strings.HasSuffix(file.Name(), ".tmp") {
+				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
+					return err
+				}
+				continue
+			}
 			if strings.HasSuffix(file.Name(), ".secret") && !live[file.Name()] {
 				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
 					return err
@@ -744,6 +777,101 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 		}
 	}
 	return res, nil
+}
+
+// RetireRequest drains one superseded credential version without
+// cancelling its live turns: the predecessor of a same-instance rotation.
+// A bound version transitions to retired (its leases keep serving until
+// cleanup); a staged version that lost the commit race is revoked (only a
+// disposable probe can hold its lease). Retiring is idempotent.
+type RetireRequest struct {
+	InstanceID         string `json:"instanceId"`
+	Version            uint64 `json:"version"`
+	StageID            string `json:"stageId,omitempty"`
+	GraphRevision      uint64 `json:"graphRevision,omitempty"`
+	MatchGraphRevision bool   `json:"matchGraphRevision,omitempty"`
+}
+
+// RetireResult reports what a retire affected. CancelledLeases carries the
+// probe leases released when a staged predecessor was revoked, so the caller
+// can cancel exactly those probes.
+type RetireResult struct {
+	Info            CredentialInfo `json:"info"`
+	AlreadyDraining bool           `json:"alreadyDraining,omitempty"`
+	AlreadyRevoked  bool           `json:"alreadyRevoked,omitempty"`
+	CancelledLeases []Lease        `json:"cancelledLeases,omitempty"`
+}
+
+// Retire is the predecessor cleanup action: it never cancels a live turn's
+// lease, it only stops the version from accepting new work. Callers drive
+// it from the durable predecessor intent recorded when a rotation's commit
+// replaced the reference, so the request must pin the predecessor's own
+// graph revision with MatchGraphRevision.
+func (s *CredentialStore) Retire(req RetireRequest) (RetireResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return RetireResult{}, ErrCredentialStore
+	}
+	if req.InstanceID == "" || req.Version == 0 {
+		return RetireResult{}, ErrCredentialNotFound
+	}
+	inst := s.instances[req.InstanceID]
+	if inst == nil {
+		return RetireResult{}, ErrCredentialNotFound
+	}
+	ver := inst.versions[req.Version]
+	if ver == nil {
+		return RetireResult{}, ErrCredentialNotFound
+	}
+	if (req.MatchGraphRevision || req.GraphRevision != 0) && req.GraphRevision != ver.GraphRevision {
+		return RetireResult{}, ErrGraphRevision
+	}
+	if req.StageID != "" && req.StageID != ver.StageID {
+		return RetireResult{}, ErrCredentialNotStaged
+	}
+	switch ver.State {
+	case credentialRetired:
+		return RetireResult{Info: infoOf(inst, ver), AlreadyDraining: true}, nil
+	case credentialRevoked:
+		return RetireResult{Info: infoOf(inst, ver), AlreadyRevoked: true}, nil
+	case credentialStaged:
+		// A staged predecessor lost the commit race: no turn can ever hold
+		// its lease, only a disposable management probe can. Revoke it and
+		// hand the probe leases back for cancellation.
+		previous := cloneInstance(inst)
+		now := s.now()
+		res := RetireResult{AlreadyRevoked: false}
+		ver.State = credentialRevoked
+		ver.RevokedAt = ptrTime(now)
+		for _, lease := range ver.leases {
+			res.CancelledLeases = append(res.CancelledLeases, *lease)
+		}
+		if err := s.saveInstance(inst); err != nil {
+			s.instances[req.InstanceID] = previous
+			return RetireResult{}, err
+		}
+		res.Info = infoOf(inst, ver)
+		if err := os.Remove(s.secretPath(s.instanceDir(req.InstanceID), ver.Version)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// The durable revocation is final; the revoked tombstone keeps the
+			// deletion retryable while access stays denied.
+			return res, err
+		}
+		return res, nil
+	case credentialBound:
+		previous := cloneInstance(inst)
+		ver.State = credentialRetired
+		if inst.boundVersion == ver.Version {
+			inst.boundVersion = 0
+		}
+		if err := s.saveInstance(inst); err != nil {
+			s.instances[req.InstanceID] = previous
+			return RetireResult{}, err
+		}
+		return RetireResult{Info: infoOf(inst, ver)}, nil
+	default:
+		return RetireResult{}, ErrCredentialNotBound
+	}
 }
 
 // AcquireLease takes a generation-scoped lease on a bound version for one
@@ -1205,15 +1333,21 @@ func (s *CredentialStore) Sweep() []Lease {
 }
 
 // Close marks the store closed. Secrets remain on disk for the next
-// generation; only live leases are dropped.
+// generation; only live leases are dropped, and the volume lock is released
+// so the next runner process can open the store.
 func (s *CredentialStore) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
+	release := s.releaseLock
+	s.releaseLock = nil
 	for _, inst := range s.instances {
 		for _, ver := range inst.versions {
 			ver.leases = map[string]*Lease{}
 		}
+	}
+	s.mu.Unlock()
+	if release != nil {
+		release()
 	}
 	return nil
 }

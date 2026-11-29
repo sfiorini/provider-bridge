@@ -57,6 +57,7 @@ type ACPRunner interface {
 	Stage(ctx context.Context, req acprunner.StageRequest) (acprunner.CredentialInfo, error)
 	Bind(ctx context.Context, req acprunner.BindRequest) (acprunner.CredentialInfo, error)
 	Revoke(ctx context.Context, req acprunner.RevokeRequest) (acprunner.RevokeResponse, error)
+	Retire(ctx context.Context, req acprunner.RetireRequest) (acprunner.RetireResponse, error)
 	Status(ctx context.Context, instanceID string) ([]acprunner.CredentialStatus, error)
 	Reconcile(ctx context.Context, req acprunner.ReconcileRequest) (acprunner.ReconcileResponse, error)
 	Probe(ctx context.Context, req acprunner.ProbeRequest) (acprunner.ProbeResult, error)
@@ -580,17 +581,26 @@ type acpReconcileOutcome struct {
 	Recovered    []acprunner.CredentialInfo      `json:"recovered,omitempty"`
 	RecoveryErrs []string                        `json:"recoveryErrors,omitempty"`
 	Missing      []acprunner.CredentialReference `json:"missing,omitempty"`
+	// Unpinned names references that recovery deliberately does not act on:
+	// legacy unpinned definitions and definitions pinned to another store.
+	Unpinned []string `json:"unpinned,omitempty"`
 	// PendingRevocations lists durable revocations still waiting for this
 	// runner; RevocationErrs reports why a retry did not complete.
 	PendingRevocations []acpPendingRevocationView `json:"pendingRevocations,omitempty"`
 	RevocationErrs     []string                   `json:"revocationErrors,omitempty"`
-	Error              string                     `json:"error,omitempty"`
+	// PredecessorCleanups lists durable rotation drains still waiting for
+	// this runner; PredecessorErrs reports why a retry did not complete.
+	PredecessorCleanups []acpPendingRevocationView `json:"predecessorCleanups,omitempty"`
+	PredecessorErrs     []string                   `json:"predecessorErrors,omitempty"`
+	Error               string                     `json:"error,omitempty"`
 }
 
 // acpPendingRevocationView is one durable revocation awaiting retry or
 // cancellation. The secret itself is never carried here.
 type acpPendingRevocationView struct {
-	IntentID         string `json:"intent_id"`
+	IntentID string `json:"intent_id"`
+	// Kind separates revocation intents from predecessor cleanup intents.
+	Kind             string `json:"kind,omitempty"`
 	RunnerID         string `json:"runner_id"`
 	InstanceID       string `json:"instance_id"`
 	Version          uint64 `json:"version"`
@@ -604,7 +614,8 @@ type acpPendingRevocationView struct {
 func acpRevocationView(row store.OperationalStateRow, target acpPendingRevocationTarget) acpPendingRevocationView {
 	transport, err := decodeACPTransport(row.Metadata)
 	return acpPendingRevocationView{
-		IntentID: row.ScopeKey, RunnerID: target.RunnerID, InstanceID: target.InstanceID, Version: target.Version,
+		IntentID: row.ScopeKey, Kind: acpPendingRevocationKind,
+		RunnerID: target.RunnerID, InstanceID: target.InstanceID, Version: target.Version,
 		GraphRevision: row.Generation, Attempts: row.FailureCount, Reason: row.Reason,
 		Exhausted:        row.FailureCount >= acpRevocationAutoAttemptLimit,
 		TransportMissing: err != nil || !transport.usable() || transport.RunnerID != target.RunnerID,
@@ -630,15 +641,34 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 	if err != nil {
 		return nil, fmt.Errorf("list ACP stage intents: %w", err)
 	}
+	predecessors, err := r.listACPOperationalStates(ctx, acpPredecessorKind)
+	if err != nil {
+		return nil, fmt.Errorf("list ACP predecessor cleanups: %w", err)
+	}
 	outcomes := make(map[string]*acpReconcileOutcome, len(runnerIDs))
 	for _, runnerID := range runnerIDs {
-		outcome := &acpReconcileOutcome{References: acpReferencesForRunner(cfg, runnerID)}
-
+		outcome := &acpReconcileOutcome{}
+		// A trust conflict gates only reference reconciliation; stage
+		// intents, pending revocations and predecessor cleanups carry their
+		// own recorded transports and still run below.
 		proof, proofErr := acpConfiguredStore(cfg, runnerID)
 		if proofErr != nil {
 			outcome.Error = proofErr.Error()
 			outcomes[runnerID] = outcome
 		} else {
+			if proof.StoreID != "" {
+				// Partition by the verified store proof: only references
+				// pinned to this exact store identity and trust anchor are
+				// sent to it. Unpinned and other-store references are
+				// reported instead of being authorized (or blocking) at a
+				// store they do not prove.
+				outcome.References = acpStoreReferencesFor(cfg, proof)
+				outcome.Unpinned = acpUnpinnedRunnerReferences(cfg, proof)
+			} else {
+				// A runner whose definitions are all legacy/unpinned cannot
+				// be partitioned: retain the legacy full-runner set.
+				outcome.References = acpReferencesForRunner(cfg, runnerID)
+			}
 			seen := make(map[acpRunnerTransport]bool)
 			var transportErr error
 			for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
@@ -655,8 +685,10 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 				seen[transport] = true
 				outcomes[runnerID] = outcome
 				acp := *def.ACP
-				acp.StoreID, acp.TrustAnchor = proof.StoreID, proof.TrustAnchor
-				if err := r.reconcileACPTransport(ctx, acp, outcome); err != nil {
+				if proof.StoreID != "" {
+					acp.StoreID, acp.TrustAnchor = proof.StoreID, proof.TrustAnchor
+				}
+				if err := r.reconcileACPTransport(ctx, cfg, proof, acp, outcome); err != nil {
 					transportErr = errors.Join(transportErr, err)
 					continue
 				}
@@ -688,13 +720,24 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 				r.reconcilePendingRevocation(ctx, cfg, row, target, false, outcome)
 			}
 		}
+		for _, row := range predecessors {
+			target, _, ok := parseACPPredecessorKey(row.ScopeKey)
+			if !ok {
+				slog.Warn("cannot parse ACP predecessor cleanup key", "scopeKey", row.ScopeKey)
+				continue
+			}
+			if target.RunnerID == runnerID {
+				outcomes[runnerID] = outcome
+				r.reconcileACPPredecessor(ctx, cfg, row, target, false, outcome)
+			}
+		}
 	}
 	return outcomes, nil
 }
 
 const acpRecoveryTimeout = 5 * time.Second
 
-func (r *Router) reconcileACPTransport(ctx context.Context, acp config.ACPProviderConfig, outcome *acpReconcileOutcome) error {
+func (r *Router) reconcileACPTransport(ctx context.Context, cfg *config.Config, proof acpRunnerTransport, acp config.ACPProviderConfig, outcome *acpReconcileOutcome) error {
 	ctx, cancel := context.WithTimeout(ctx, acpRecoveryTimeout)
 	defer cancel()
 	runner, err := r.acpRunner(ctx, acp)
@@ -717,7 +760,7 @@ func (r *Router) reconcileACPTransport(ctx context.Context, acp config.ACPProvid
 		if info == nil {
 			continue
 		}
-		if acpBindConflicts(refs, ref) {
+		if acpPartitionedBindConflicts(cfg, acp.RunnerID, proof.StoreID, ref) {
 			outcome.RecoveryErrs = append(outcome.RecoveryErrs, fmt.Sprintf("bind %s version %d: %v", ref.InstanceID, ref.Version, errACPCredentialShared))
 			continue
 		}
@@ -988,6 +1031,24 @@ func (r *Router) ReconcileACPAtStartup(ctx context.Context) {
 			if retryRevocations {
 				failed = append(failed, runnerID)
 			}
+			for _, warning := range outcome.Unpinned {
+				slog.Warn("acp startup reconcile found an unpinned credential reference it will not act on",
+					"runner", runnerID, "reference", warning)
+			}
+			retryPredecessors := false
+			for _, target := range outcome.PredecessorCleanups {
+				if target.Exhausted || target.TransportMissing {
+					slog.Warn("acp startup reconcile found a predecessor cleanup that requires operator action",
+						"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
+					continue
+				}
+				slog.Warn("acp startup reconcile could not finish a predecessor cleanup; it stays durable for the next retry",
+					"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
+				retryPredecessors = true
+			}
+			if retryPredecessors {
+				failed = append(failed, runnerID)
+			}
 		}
 		pending = failed
 		if len(pending) == 0 || attempt >= maxAttempts {
@@ -1029,6 +1090,9 @@ func findRetainedStage(retained []acprunner.CredentialInfo, ref acprunner.Creden
 	return nil
 }
 
+// acpReferencesForRunner returns every credential reference of a runner,
+// deduplicated. It is the LEGACY recovery set, used only when no definition
+// carries a store proof to partition by.
 func acpReferencesForRunner(cfg *config.Config, runnerID string) []acprunner.CredentialReference {
 	refs := make([]acprunner.CredentialReference, 0)
 	seen := make(map[acprunner.CredentialReference]bool)
@@ -1053,6 +1117,98 @@ func acpReferencesForRunner(cfg *config.Config, runnerID string) []acprunner.Cre
 	return refs
 }
 
+// acpStoreReferencesFor returns the credential references the verified
+// store's partition owns: definitions pinned to this exact store identity and
+// trust anchor. Legacy unpinned definitions and definitions pinned to
+// another store are excluded - they are never sent to this store as
+// recovery authority.
+func acpStoreReferencesFor(cfg *config.Config, proof acpRunnerTransport) []acprunner.CredentialReference {
+	refs := make([]acprunner.CredentialReference, 0)
+	seen := make(map[acprunner.CredentialReference]bool)
+	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
+		def := cfg.ProviderDefs[key]
+		if !isACPProviderDef(def) || def.ACP.RunnerID != proof.RunnerID ||
+			def.ACP.StoreID != proof.StoreID || def.ACP.TrustAnchor != proof.TrustAnchor ||
+			def.ACP.CredentialInstance == "" || def.ACP.CredentialVersion == 0 {
+			continue
+		}
+		ref := acpCredentialReference(*def.ACP)
+		if !seen[ref] {
+			refs = append(refs, ref)
+			seen[ref] = true
+		}
+	}
+	sort.SliceStable(refs, func(i, j int) bool {
+		if refs[i].InstanceID != refs[j].InstanceID {
+			return refs[i].InstanceID < refs[j].InstanceID
+		}
+		return refs[i].Version < refs[j].Version
+	})
+	return refs
+}
+
+// acpUnpinnedRunnerReferences names every credential reference on this
+// runner that recovery does not act on, so the operator sees why: legacy
+// unpinned definitions, and definitions pinned to a different store.
+func acpUnpinnedRunnerReferences(cfg *config.Config, proof acpRunnerTransport) []string {
+	out := make([]string, 0)
+	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
+		def := cfg.ProviderDefs[key]
+		if !isACPProviderDef(def) || def.ACP.RunnerID != proof.RunnerID ||
+			def.ACP.CredentialInstance == "" || def.ACP.CredentialVersion == 0 {
+			continue
+		}
+		if def.ACP.StoreID == "" {
+			out = append(out, fmt.Sprintf("provider %s references credential instance %s version %d without a store proof; recovery does not act on it - re-enroll at the verified store or remove the reference", key, def.ACP.CredentialInstance, def.ACP.CredentialVersion))
+			continue
+		}
+		if def.ACP.StoreID != proof.StoreID || def.ACP.TrustAnchor != proof.TrustAnchor {
+			out = append(out, fmt.Sprintf("provider %s references credential instance %s version %d at another credential store; recovery does not act on it here", key, def.ACP.CredentialInstance, def.ACP.CredentialVersion))
+		}
+	}
+	return out
+}
+
+// acpPartitionedBindConflicts reports whether binding target at the verified
+// store would retire a version another definition still claims: references
+// pinned to the same store conflict, unpinned same-runner references fail
+// closed (they may live at this store), and other stores never block.
+func acpPartitionedBindConflicts(cfg *config.Config, runnerID, storeID string, target acprunner.CredentialReference) bool {
+	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
+		def := cfg.ProviderDefs[key]
+		if !isACPProviderDef(def) || def.ACP.RunnerID != runnerID ||
+			def.ACP.CredentialInstance != target.InstanceID || def.ACP.CredentialVersion == 0 {
+			continue
+		}
+		if storeID != "" && def.ACP.StoreID != "" && def.ACP.StoreID != storeID {
+			continue
+		}
+		if acpCredentialReference(*def.ACP) != target {
+			return true
+		}
+	}
+	return false
+}
+
+// acpLosingStageReferenced reports whether the durable graph still
+// references a staged version at the target store: a pinned same-store
+// reference blocks the cleanup, an unpinned same-runner reference fails the
+// cleanup closed, and references pinned to another store never block (a
+// different volume's same-named version is a different credential).
+func acpLosingStageReferenced(cfg *config.Config, target config.ACPProviderConfig, instance string, version uint64) bool {
+	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
+		def := cfg.ProviderDefs[key]
+		if !isACPProviderDef(def) || def.ACP.RunnerID != target.RunnerID ||
+			def.ACP.CredentialInstance != instance || def.ACP.CredentialVersion != version {
+			continue
+		}
+		if def.ACP.StoreID == "" || def.ACP.StoreID == target.StoreID {
+			return true
+		}
+	}
+	return false
+}
+
 func acpCredentialReference(acp config.ACPProviderConfig) acprunner.CredentialReference {
 	return acprunner.CredentialReference{
 		InstanceID: acp.CredentialInstance, Version: acp.CredentialVersion,
@@ -1060,31 +1216,34 @@ func acpCredentialReference(acp config.ACPProviderConfig) acprunner.CredentialRe
 	}
 }
 
-// Bind can retire any previously bound version of an instance. Identical
-// references are safe, including aliases via separately configured transports.
-func acpBindConflicts(refs []acprunner.CredentialReference, target acprunner.CredentialReference) bool {
-	for _, ref := range refs {
-		if ref.InstanceID == target.InstanceID && ref != target {
-			return true
-		}
-	}
-	return false
-}
-
-// handleACPListRevocations reports every durable pending revocation.
+// handleACPListRevocations reports every durable pending credential
+// lifecycle intent: revocations of removed references and predecessor
+// cleanup drains of replaced rotations. Each view carries its kind.
 func (r *Router) handleACPListRevocations(w http.ResponseWriter, req *http.Request) {
 	rows, err := r.listPendingACPRevocations(req.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "acp_revocation_error", err.Error())
 		return
 	}
-	out := make([]acpPendingRevocationView, 0, len(rows))
+	predecessors, err := r.listACPOperationalStates(req.Context(), acpPredecessorKind)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "acp_revocation_error", err.Error())
+		return
+	}
+	out := make([]acpPendingRevocationView, 0, len(rows)+len(predecessors))
 	for _, row := range rows {
 		target, ok := parseACPRevocationKey(row.ScopeKey)
 		if !ok {
 			continue
 		}
 		out = append(out, acpRevocationView(row, target))
+	}
+	for _, row := range predecessors {
+		target, _, ok := parseACPPredecessorKey(row.ScopeKey)
+		if !ok {
+			continue
+		}
+		out = append(out, acpCleanupView(row, target))
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"revocations": out})
 }
@@ -1122,10 +1281,22 @@ func (r *Router) handleACPRevocationAction(w http.ResponseWriter, req *http.Requ
 		respondError(w, http.StatusInternalServerError, "acp_revocation_error", err.Error())
 		return
 	}
+	predecessors, err := r.listACPOperationalStates(ctx, acpPredecessorKind)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "acp_revocation_error", err.Error())
+		return
+	}
+	rows = append(rows, predecessors...)
 	var selected store.OperationalStateRow
 	var target acpPendingRevocationTarget
 	for _, row := range rows {
-		parsed, ok := parseACPRevocationKey(row.ScopeKey)
+		var parsed acpPendingRevocationTarget
+		var ok bool
+		if row.Kind == acpPredecessorKind {
+			parsed, _, ok = parseACPPredecessorKey(row.ScopeKey)
+		} else {
+			parsed, ok = parseACPRevocationKey(row.ScopeKey)
+		}
 		if !ok || (body.IntentID != "" && body.IntentID != row.ScopeKey) ||
 			(body.IntentID == "" && (parsed.RunnerID != body.RunnerID || parsed.InstanceID != body.InstanceID || parsed.Version != body.Version)) {
 			continue
@@ -1148,6 +1319,18 @@ func (r *Router) handleACPRevocationAction(w http.ResponseWriter, req *http.Requ
 			return
 		}
 		outcome := &acpReconcileOutcome{}
+		if selected.Kind == acpPredecessorKind {
+			r.reconcileACPPredecessor(ctx, cfg, selected, target, true, outcome)
+			status := http.StatusOK
+			if len(outcome.PredecessorErrs) != 0 {
+				status = http.StatusBadGateway
+				if acpCleanupView(selected, target).TransportMissing {
+					status = http.StatusConflict
+				}
+			}
+			respondJSON(w, status, outcome)
+			return
+		}
 		r.reconcilePendingRevocation(ctx, cfg, selected, target, true, outcome)
 		status := http.StatusOK
 		if len(outcome.RevocationErrs) != 0 {
@@ -1450,6 +1633,11 @@ func (r *Router) enrollOrRotateACP(w http.ResponseWriter, req *http.Request, key
 		// Once the graph commits, the reference owns recovery of this stage.
 		r.finishACPStageIntent(req.Context(), stageRow)
 		r.retryPendingACPRevocationsNow(req.Context(), strconv.FormatUint(nextRevision, 10))
+		// A confirmed bind retires the predecessor itself; an unconfirmed
+		// one leaves the drain to the durable intent. Either way the rows
+		// recorded by this commit (and older ones for this instance) get
+		// their chance to finish while the runner is reachable.
+		r.finishACPPredecessorIntents(req.Context(), target.RunnerID)
 		if bindErr != nil {
 			// The graph is committed and published; only the runner-side
 			// activation is pending. Startup and manual reconcile recover
@@ -1712,12 +1900,13 @@ func (r *Router) revokeLosingStage(ctx context.Context, runner ACPRunner, acp co
 		slog.Warn("acp losing-stage check failed: config unavailable", "instance", instanceID, "version", version, "error", err)
 		return false
 	}
-	for _, ref := range acpReferencesForRunner(cfg, acp.RunnerID) {
-		if ref.InstanceID == instanceID && ref.Version == version {
-			slog.Warn("acp losing stage left in place: the graph still references it",
-				"instance", instanceID, "version", version)
-			return false
-		}
+	// Partition by the verified store proof: a same-store (or unpinned
+	// same-runner, unverifiable) reference blocks the cleanup; another
+	// store's reference never does.
+	if acpLosingStageReferenced(cfg, acp, instanceID, version) {
+		slog.Warn("acp losing stage left in place: the graph still references it",
+			"instance", instanceID, "version", version)
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), acpRecoveryTimeout)
 	defer cancel()
@@ -1765,7 +1954,7 @@ func (r *Router) handleACPProviderBind(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	ref := acpCredentialReference(acp)
-	if acpBindConflicts(acpReferencesForRunner(cfg, acp.RunnerID), ref) {
+	if acpPartitionedBindConflicts(cfg, acp.RunnerID, acp.StoreID, ref) {
 		respondError(w, http.StatusConflict, "acp_credential_shared", errACPCredentialShared.Error())
 		return
 	}
@@ -1785,6 +1974,10 @@ func (r *Router) handleACPProviderBind(w http.ResponseWriter, req *http.Request)
 		respondACPError(w, err)
 		return
 	}
+	// The confirmed bind retired the instance's previous bound version, so
+	// this is the moment the rotation's durable predecessor intents are
+	// collectable; failures stay durable for reconcile.
+	r.finishACPPredecessorIntents(req.Context(), acp.RunnerID)
 	// Binding is runner-side activation only: the graph reference is already
 	// committed and published, so no runtime publication is needed here.
 	respondJSON(w, http.StatusOK, map[string]any{"provider": key, "credential": info})
