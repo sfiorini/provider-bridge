@@ -1,8 +1,10 @@
 package acprunner
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +46,7 @@ const (
 	// defaultMaxLeaseTTL caps a single turn lease.
 	defaultMaxLeaseTTL = 6 * time.Hour
 	maxLeaseIDBytes    = 32
+	storeIdentityFile  = "store-identity.key"
 )
 
 // Credential errors are typed so the RPC layer can map them to stable codes
@@ -93,6 +96,7 @@ type StageRequest struct {
 	AuthMethod    string `json:"authMethod"`
 	Secret        string `json:"secret"`
 	GraphRevision uint64 `json:"graphRevision"`
+	StageID       string `json:"stageId,omitempty"`
 }
 
 // BindRequest activates a previously staged version.
@@ -107,10 +111,11 @@ type BindRequest struct {
 // Version is zero. Matching live leases are returned so the caller can cancel
 // exactly the turns that hold them.
 type RevokeRequest struct {
-	InstanceID    string `json:"instanceId"`
-	Version       uint64 `json:"version"`
-	StageID       string `json:"stageId,omitempty"`
-	GraphRevision uint64 `json:"graphRevision,omitempty"`
+	InstanceID         string `json:"instanceId"`
+	Version            uint64 `json:"version"`
+	StageID            string `json:"stageId,omitempty"`
+	GraphRevision      uint64 `json:"graphRevision,omitempty"`
+	MatchGraphRevision bool   `json:"matchGraphRevision,omitempty"`
 }
 
 // RevokeResult reports what revocation affected.
@@ -156,7 +161,8 @@ type CredentialReference struct {
 // ReconcileRequest is sent by the gateway after either side restarts.
 // References is the complete set of credentials the committed graph uses.
 type ReconcileRequest struct {
-	References []CredentialReference `json:"references"`
+	References     []CredentialReference `json:"references"`
+	ReferencesOnly bool                  `json:"referencesOnly,omitempty"`
 }
 
 // ReconcileResult reports what crash reconciliation removed, retained and
@@ -182,12 +188,13 @@ type CredentialStatus struct {
 // are persisted atomically before they are acknowledged. Secrets never leave
 // the store except through Secret, which requires a live lease.
 type CredentialStore struct {
-	dir        string
-	generation uint64
-	stagedTTL  time.Duration
-	maxLease   time.Duration
-	now        func() time.Time
-	log        *slog.Logger
+	dir         string
+	identityKey ed25519.PrivateKey
+	generation  uint64
+	stagedTTL   time.Duration
+	maxLease    time.Duration
+	now         func() time.Time
+	log         *slog.Logger
 
 	mu        sync.Mutex
 	instances map[string]*instanceCredentials
@@ -213,6 +220,7 @@ type credentialVersion struct {
 type credentialMeta struct {
 	StageID          string          `json:"stageId"`
 	ProbeVerified    bool            `json:"probeVerified,omitempty"`
+	BridgeStageID    bool            `json:"bridgeStageId,omitempty"`
 	Version          uint64          `json:"version"`
 	ProfileID        string          `json:"profileId"`
 	State            credentialState `json:"state"`
@@ -277,14 +285,19 @@ func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreO
 	if err := os.Chmod(abs, credentialDirPerm); err != nil {
 		return nil, fmt.Errorf("%w: restrict credential directory: %v", ErrCredentialStore, err)
 	}
+	identityKey, err := loadCredentialStoreKey(abs)
+	if err != nil {
+		return nil, fmt.Errorf("%w: load credential store identity: %v", ErrCredentialStore, err)
+	}
 	s := &CredentialStore{
-		dir:        abs,
-		generation: generation,
-		stagedTTL:  defaultStagedTTL,
-		maxLease:   defaultMaxLeaseTTL,
-		now:        func() time.Time { return time.Now().UTC() },
-		log:        slog.Default(),
-		instances:  map[string]*instanceCredentials{},
+		dir:         abs,
+		identityKey: identityKey,
+		generation:  generation,
+		stagedTTL:   defaultStagedTTL,
+		maxLease:    defaultMaxLeaseTTL,
+		now:         func() time.Time { return time.Now().UTC() },
+		log:         slog.Default(),
+		instances:   map[string]*instanceCredentials{},
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -293,6 +306,58 @@ func OpenCredentialStore(dir string, generation uint64, opts ...CredentialStoreO
 		return nil, err
 	}
 	return s, nil
+}
+
+// loadCredentialStoreKey initializes the volume's signing key exactly once.
+// Publish a synced file without replacing an identity another opener created.
+func loadCredentialStoreKey(dir string) (ed25519.PrivateKey, error) {
+	path := filepath.Join(dir, storeIdentityFile)
+	seed, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := createCredentialStoreKey(path); err != nil {
+			return nil, err
+		}
+		seed, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(seed) != ed25519.SeedSize {
+		return nil, errors.New("invalid credential store identity key")
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+func createCredentialStoreKey(path string) error {
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".store-identity-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(seed)
+	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+func validCredentialID(id string) bool {
+	raw, err := hex.DecodeString(id)
+	return err == nil && len(raw) == 16
+}
+
+// ID identifies the credential volume across runner process restarts.
+func (s *CredentialStore) ID() string {
+	return base64.RawURLEncoding.EncodeToString(s.identityKey.Public().(ed25519.PublicKey))
 }
 
 // Generation returns the runner generation this store is bound to.
@@ -470,11 +535,26 @@ func (s *CredentialStore) Stage(req StageRequest) (CredentialInfo, error) {
 		return CredentialInfo{}, fmt.Errorf("%w: credential version exhausted", ErrCredentialStore)
 	}
 	now := s.now()
-	stageID, err := randomID()
-	if err != nil {
-		return CredentialInfo{}, err
+	stageID := req.StageID
+	if stageID == "" {
+		var err error
+		stageID, err = randomID()
+		if err != nil {
+			return CredentialInfo{}, err
+		}
+	} else {
+		if !validCredentialID(stageID) || req.GraphRevision == 0 {
+			return CredentialInfo{}, ErrCredentialNotStaged
+		}
+		for _, ver := range inst.versions {
+			if stageID == ver.StageID {
+				return CredentialInfo{}, ErrCredentialNotStaged
+			}
+		}
 	}
-	meta := credentialMeta{StageID: stageID,
+	meta := credentialMeta{
+		StageID:          stageID,
+		BridgeStageID:    req.StageID != "",
 		Version:          version,
 		ProfileID:        req.ProfileID,
 		State:            credentialStaged,
@@ -567,6 +647,15 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 	if s.closed {
 		return RevokeResult{}, ErrCredentialStore
 	}
+	if req.Version == 0 {
+		if req.StageID == "" && (req.MatchGraphRevision || req.GraphRevision != 0) {
+			return RevokeResult{}, ErrGraphRevision
+		}
+		if req.StageID != "" && !req.MatchGraphRevision {
+			return RevokeResult{}, ErrCredentialNotStaged
+		}
+	}
+
 	inst := s.instances[req.InstanceID]
 	if inst == nil {
 		return RevokeResult{}, ErrCredentialNotFound
@@ -579,6 +668,18 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 			return RevokeResult{}, ErrCredentialNotFound
 		}
 		targets = append(targets, ver)
+	} else if req.StageID != "" {
+		// The bridge may have lost the Stage response and only know its
+		// preallocated ID. An exact ID and revision can only clean a stage.
+		for _, ver := range inst.versions {
+			if ver.StageID == req.StageID {
+				targets = append(targets, ver)
+				break
+			}
+		}
+		if len(targets) == 0 {
+			return RevokeResult{}, ErrCredentialNotFound
+		}
 	} else {
 		versions := make([]uint64, 0, len(inst.versions))
 		for v := range inst.versions {
@@ -590,14 +691,14 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 		}
 	}
 	for _, ver := range targets {
-		if req.GraphRevision != 0 && (req.Version == 0 || req.GraphRevision != ver.GraphRevision) {
+		if (req.MatchGraphRevision || req.GraphRevision != 0) && req.GraphRevision != ver.GraphRevision {
 			return RevokeResult{}, ErrGraphRevision
 		}
-		if req.StageID != "" && (req.Version == 0 || req.StageID != ver.StageID || ver.State != credentialStaged && ver.State != credentialRevoked) {
+		if req.StageID != "" && (req.StageID != ver.StageID || ver.State != credentialStaged && ver.State != credentialRevoked) {
 			return RevokeResult{}, ErrCredentialNotStaged
 		}
 		if ver.State == credentialStaged && (ver.ProbeVerified || ver.graphConfirmed || ver.recovered || len(ver.leases) > 0) &&
-			req.StageID == "" && req.GraphRevision == 0 {
+			req.StageID == "" && !req.MatchGraphRevision && req.GraphRevision == 0 {
 			return RevokeResult{}, ErrCredentialNotBound
 		}
 	}
@@ -875,13 +976,17 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 	}
 	now := s.now()
 	referenced := make(map[string]CredentialReference, len(req.References))
+	referencedInstances := make(map[string]bool)
 	for _, ref := range req.References {
 		referenced[refKey(ref.InstanceID, ref.Version)] = ref
+		referencedInstances[ref.InstanceID] = true
 	}
 	var res ReconcileResult
 	ids := make([]string, 0, len(s.instances))
 	for id := range s.instances {
-		ids = append(ids, id)
+		if !req.ReferencesOnly || referencedInstances[id] {
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	var persistErr error
@@ -897,6 +1002,9 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 		for _, v := range versions {
 			ver := inst.versions[v]
 			ref, ok := referenced[refKey(id, v)]
+			if req.ReferencesOnly && !ok {
+				continue
+			}
 			switch {
 			case ver.State == credentialStaged:
 				if ok {
@@ -954,6 +1062,9 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 			}
 		}
 		for _, ver := range inst.versions {
+			if _, ok := referenced[refKey(id, ver.Version)]; req.ReferencesOnly && !ok {
+				continue
+			}
 			for leaseID, lease := range ver.leases {
 				if !now.Before(lease.ExpiresAt) {
 					local.ExpiredLeases = append(local.ExpiredLeases, *lease)
@@ -1042,7 +1153,7 @@ func (s *CredentialStore) Sweep() []Lease {
 					delete(ver.leases, id)
 				}
 			}
-			stageExpired := !ver.ProbeVerified && !ver.graphConfirmed && !ver.recovered && len(ver.leases) == 0 && now.Sub(ver.StagedAt) >= s.stagedTTL
+			stageExpired := !ver.ProbeVerified && !ver.graphConfirmed && (!ver.recovered || ver.BridgeStageID) && len(ver.leases) == 0 && now.Sub(ver.StagedAt) >= s.stagedTTL
 			if ver.State == credentialStaged && stageExpired {
 				ver.State = credentialRevoked
 				ver.RevokedAt = ptrTime(now)

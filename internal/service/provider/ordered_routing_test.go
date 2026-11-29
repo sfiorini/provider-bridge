@@ -457,3 +457,47 @@ func TestPersistedAliasesCannotShadowManagedDirectReferences(t *testing.T) {
 		t.Fatalf("HTTP route became unavailable: %v", err)
 	}
 }
+
+func TestPersistedAliasesCannotShadowBareManagedOffers(t *testing.T) {
+	manager, err := NewProviderManager(map[string]ProviderConfig{
+		"managed": {
+			BaseURL: "https://managed.example.test", APIKey: "fixture", Managed: true,
+			AllowedOffers: []string{"available"},
+			Offers: []config.OfferEntry{
+				{Model: "available", UpstreamName: "vendor/option"},
+				{Model: "blocked", Disabled: true},
+			},
+		},
+		"hosted": {
+			BaseURL: "https://hosted.example.test", APIKey: "fixture",
+			ModelNames: []string{"working"},
+		},
+	}, map[string]ModelRoute{
+		"available":     {Provider: "hosted", Name: "wrong"},
+		"vendor/option": {Provider: "hosted", Name: "wrong"},
+		"blocked":       {Provider: "hosted", Name: "wrong"},
+		"http-route":    {Provider: "hosted", Name: "working"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"available", "vendor/option"} {
+		resolved, err := manager.ResolveModel(name)
+		if err != nil || len(resolved.Candidates) != 1 ||
+			resolved.Candidates[0].ProviderKey != "managed" || resolved.Candidates[0].UpstreamModel != "vendor/option" {
+			t.Fatalf("ResolveModel(%q) = %+v, %v", name, resolved, err)
+		}
+		if model, _, err := manager.ClientFor(name); err != nil || model != "vendor/option" {
+			t.Fatalf("ClientFor(%q) returned %q, %v", name, model, err)
+		}
+	}
+	if _, err := manager.ResolveModel("blocked"); err == nil {
+		t.Fatal("a disabled managed bare name reached an HTTP fallback")
+	}
+	if _, _, err := manager.ClientFor("blocked"); err == nil {
+		t.Fatal("a disabled managed bare name reached a default client")
+	}
+	if _, err := manager.ResolveModel("http-route"); err != nil {
+		t.Fatalf("unrelated HTTP route unavailable: %v", err)
+	}
+}

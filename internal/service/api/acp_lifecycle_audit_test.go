@@ -765,7 +765,9 @@ func TestACPRunnerIdentitySpansTransports(t *testing.T) {
 			cfg.AuthToken = acpTestToken
 			cfg.ProviderDefs["a"] = acpSeedReference("127.0.0.1:9", "shared", 1, 2)
 			cfg.ProviderDefs["b"] = acpSeedReference("127.0.0.1:10", "shared", 1, 2)
-			cfg.ProviderDefs["c"] = acpSeedReference("127.0.0.1:10", "different", 3, 4)
+			c := acpSeedReference("127.0.0.1:10", "different", 3, 4)
+			c.ACP.StoreID, c.ACP.TrustAnchor = fake.storeID, fake.anchor
+			cfg.ProviderDefs["c"] = c
 			other := acpSeedReference("127.0.0.1:10", "different", 3, 5)
 			other.ACP.RunnerID = "runner-2"
 			cfg.ProviderDefs["d"] = other
@@ -1081,41 +1083,55 @@ func TestACPInstanceReplacementImmediatelyRevokesOldGeneration(t *testing.T) {
 }
 
 func TestACPPendingRevocationTriesAlternateTrustedTransport(t *testing.T) {
-	for _, ca := range []string{"old-ca", "new-ca"} {
-		t.Run(ca, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, ca, storeID, anchor string
+		verified                  bool
+	}{
+		{name: "same store", ca: "old-ca", storeID: "original-store", anchor: "original-root", verified: true},
+		{name: "unrelated store", ca: "old-ca", storeID: "unrelated-store", anchor: "original-root"},
+		{name: "CA file contents changed", ca: "old-ca", storeID: "original-store", anchor: "replacement-root"},
+		{name: "different CA file", ca: "new-ca", storeID: "original-store", anchor: "original-root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeACPRunner()
+			fake.storeID, fake.anchor = tc.storeID, tc.anchor
+			revokeCalls := 0
+			runner := &acpLifecycleOrderRunner{fakeACPRunner: fake, onRevoke: func(acprunner.RevokeRequest) error {
+				revokeCalls++
+				return &acprunner.Error{Code: acprunner.CodeNotFound, Message: "generation absent"}
+			}}
 			f := newFixtureWithOptions(t, fixtureOptions{
 				mutateConfig: func(cfg *config.Config) {
 					cfg.AuthToken = acpTestToken
-					p := acpSeedReference("alternate", "shared", 1, 9)
-					p.ACP.CAFile = ca
-					if ca == "old-ca" {
-						p.ACP.CredentialInstance, p.ACP.CredentialVersion, p.ACP.CredentialRevision = "", 0, 0
-					}
-					cfg.ProviderDefs["acp"] = p
+					def := acpSeedReference("alternate", "", 0, 0)
+					def.ACP.CAFile = tc.ca
+					cfg.ProviderDefs["acp"] = def
 				},
 				routerOptions: []RouterOption{WithACPRunnerFactory(func(_ context.Context, ref config.ACPProviderConfig) (ACPRunner, error) {
 					if ref.Address == "original" {
 						return nil, errors.New("original endpoint unavailable")
 					}
-					return fake, nil
+					if ref.StoreID != "" && (ref.StoreID != "original-store" || ref.TrustAnchor != "original-root") {
+						t.Fatalf("alternate was dialed without the original credential store and CA pin: %+v", ref)
+					}
+					return runner, nil
 				})},
 			})
-			original := acpRunnerTransport{RunnerID: "runner-1", Address: "original", CAFile: "old-ca"}
+			original := acpRunnerTransport{RunnerID: "runner-1", Address: "original", CAFile: "old-ca",
+				StoreID: "original-store", TrustAnchor: "original-root", CredentialRevision: 7}
 			row := acpRevocationRow(original, "shared", 1, "8")
 			if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
 				t.Fatal(err)
 			}
-			resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader)
-			if resp.Code != http.StatusOK {
+			if resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader); resp.Code != http.StatusOK {
 				t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
 			}
-			wantRevokes, wantPending := 1, 0
-			if ca != "old-ca" {
-				wantRevokes, wantPending = 0, 1
+			wantRevokes, wantPending := 0, 1
+			if tc.verified {
+				wantRevokes, wantPending = 1, 0
 			}
-			if revokes := fake.revokeRequests(); len(revokes) != wantRevokes {
-				t.Fatalf("revokes = %+v, want %d", revokes, wantRevokes)
+			if revokeCalls != wantRevokes {
+				t.Fatalf("revokes = %d, want %d", revokeCalls, wantRevokes)
 			}
 			if rows := pendingRevocationRows(t, f); len(rows) != wantPending {
 				t.Fatalf("pending = %+v, want %d", rows, wantPending)
@@ -1146,5 +1162,199 @@ func TestACPProviderCannotHistoricallyRevokeFutureVersion(t *testing.T) {
 	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{"version": 2}, acpAuthHeader)
 	if resp.Code != http.StatusConflict || len(fake.revokeRequests()) != 0 {
 		t.Fatalf("future version revoke = %d: %s, runner calls = %+v", resp.Code, resp.Body.String(), fake.revokeRequests())
+	}
+}
+
+// A pre-negotiation runner has the old RPC surface but no advertised
+// credential-store identity or exact-revocation capability.
+type legacyLifecycleRunner struct{ ACPRunner }
+
+func TestACPEnrollmentRejectsLegacyRunnerBeforeStage(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixture(t, fake, WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
+		return legacyLifecycleRunner{fake}, nil
+	}))
+	before, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/enroll", map[string]any{"secret": "secret", "auth_method": "api-key"}, acpAuthHeader)
+	after, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusBadGateway || len(fake.stagedRequests()) != 0 || after != before {
+		t.Fatalf("legacy runner enrollment = %d, staged = %d, graph changed = %t", resp.Code, len(fake.stagedRequests()), after != before)
+	}
+}
+
+func TestACPFirstEnrollmentCrashAfterProbeRecoversWithoutProvider(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixture(t, fake)
+	crash := errors.New("bridge interrupted after stage verification")
+	checkIntent := func(version uint64) {
+		t.Helper()
+		rows, err := f.handler.(*Router).listACPOperationalStates(context.Background(), acpStageIntentKind)
+		if err != nil || len(rows) != 1 || strings.Contains(rows[0].Metadata, "a-write-only-secret") {
+			t.Fatalf("expected one secret-free stage intent, got %+v, %v", rows, err)
+		}
+		intent, err := decodeACPStageIntent(rows[0])
+		if err != nil || intent.Version != version || intent.StageID == "" || intent.Transport.Address != "original" {
+			t.Fatalf("journal at version %d: %+v, %v", version, intent, err)
+		}
+	}
+	fake.stageHook = func() { checkIntent(0) }
+	fake.probeHook = func() {
+		checkIntent(1)
+		panic(crash)
+	}
+	func() {
+		defer func() {
+			if recover() != crash {
+				t.Fatal("fault injection did not interrupt enrollment")
+			}
+		}()
+		f.authRequest(http.MethodPost, "/acp/providers/first/enroll", map[string]any{
+			"secret": "a-write-only-secret", "auth_method": "api-key", "runner_id": "first-runner",
+			"address": "original", "profile_id": "profile-1",
+		}, acpAuthHeader)
+	}()
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := cfg.ProviderDefs["first"]; exists {
+		t.Fatal("provider was committed before the injected crash")
+	}
+	dials := 0
+	rt := runtime.NewRuntime(*cfg, nil, nil)
+	restarted := NewRouter(f.store, rt, nil, nil, &testServer{rt: rt},
+		WithACPRunnerFactory(func(_ context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+			if acp.RunnerID == "first-runner" && acp.Address == "original" {
+				dials++
+			}
+			return fake, nil
+		}))
+	restarted.ReconcileACPAtStartup(context.Background())
+	revokes := fake.revokeRequests()
+	if dials != 1 || len(revokes) != 1 || revokes[0].InstanceID != "first" || revokes[0].StageID == "" {
+		t.Fatalf("first enrollment was not recovered from its recorded transport: dials=%d revokes=%+v", dials, revokes)
+	}
+}
+
+type acpLifecycleOrderRunner struct {
+	*fakeACPRunner
+	onBind   func(context.Context)
+	onRevoke func(acprunner.RevokeRequest) error
+}
+
+func (r acpLifecycleOrderRunner) Bind(ctx context.Context, req acprunner.BindRequest) (acprunner.CredentialInfo, error) {
+	if r.onBind != nil {
+		r.onBind(ctx)
+	}
+	return r.fakeACPRunner.Bind(ctx, req)
+}
+
+func (r acpLifecycleOrderRunner) Revoke(ctx context.Context, req acprunner.RevokeRequest) (acprunner.RevokeResponse, error) {
+	if r.onRevoke != nil {
+		if err := r.onRevoke(req); err != nil {
+			return acprunner.RevokeResponse{}, err
+		}
+	}
+	return r.fakeACPRunner.Revoke(ctx, req)
+}
+
+func TestACPReplacementBindsBeforeSlowRevocationAndKeepsRecoveryIntent(t *testing.T) {
+	fake := newFakeACPRunner()
+	runner := &acpLifecycleOrderRunner{fakeACPRunner: fake}
+	f := newACPFakeFixture(t, fake, WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
+		return runner, nil
+	}))
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/enroll", map[string]any{
+		"auth_method": "api-key", "secret": "first",
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("first enrollment: %d %s", resp.Code, resp.Body.String())
+	}
+	ctx, stop := context.WithTimeout(context.Background(), acpRecoveryTimeout/2)
+	defer stop()
+	callerDeadline, _ := ctx.Deadline()
+	bound := false
+	runner.onBind = func(bindCtx context.Context) {
+		bindDeadline, ok := bindCtx.Deadline()
+		if !ok || !bindDeadline.After(callerDeadline) || bindCtx.Err() != nil {
+			t.Error("replacement bind did not get a fresh independent deadline")
+		}
+		bound = true
+	}
+	runner.onRevoke = func(req acprunner.RevokeRequest) error {
+		if !bound {
+			t.Error("old revocation ran before replacement activation")
+		}
+		if !req.MatchGraphRevision || req.GraphRevision == 0 {
+			t.Errorf("old revocation was not scoped: %+v", req)
+		}
+		return context.DeadlineExceeded
+	}
+	req := httptest.NewRequest(http.MethodPost, "/acp/providers/acp/rotate",
+		strings.NewReader(`{"instance_id":"replacement","auth_method":"api-key","secret":"second"}`)).WithContext(ctx)
+	req.Header.Set("Authorization", acpAuthHeader)
+	resp := httptest.NewRecorder()
+	f.handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK || !bound || len(pendingRevocationRows(t, f)) != 1 {
+		t.Fatalf("rotation did not bind and retain the failed revoke: %d %s", resp.Code, resp.Body.String())
+	}
+
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := runtime.NewRuntime(*cfg, nil, nil)
+	restarted := NewRouter(f.store, rt, nil, nil, &testServer{rt: rt}, acpFactory(fake))
+	restarted.ReconcileACPAtStartup(context.Background())
+	revokes := fake.revokeRequests()
+	if len(revokes) != 1 || revokes[0].InstanceID != "acp" || len(pendingRevocationRows(t, f)) != 0 {
+		t.Fatalf("startup did not complete the old revocation: %+v", revokes)
+	}
+}
+
+func TestACPLegacyRevocationWithMutableTransportStaysPending(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+	// The old row can have the same instance and version as the new graph
+	// reference. A CA pathname and revision zero provide no proof of origin.
+	target := acpRunnerTransport{RunnerID: "runner-1", Address: "127.0.0.1:9"}
+	row := acpRevocationRow(target, "acp", 1, "8")
+	if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader)
+	if resp.Code != http.StatusOK || len(fake.revokeRequests()) != 0 || len(pendingRevocationRows(t, f)) != 1 {
+		t.Fatalf("legacy revoke touched the replacement or cleared the intent: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestACPActiveRevokeDoesNotCommitAgainstLegacyRunner(t *testing.T) {
+	fake := newFakeACPRunner()
+	var peer ACPRunner = fake
+	f := newACPFakeFixture(t, fake, WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
+		return peer, nil
+	}))
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/enroll", map[string]any{
+		"auth_method": "api-key", "secret": "secret",
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("enroll: %d %s", resp.Code, resp.Body.String())
+	}
+	peer = legacyLifecycleRunner{fake}
+	before, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader)
+	after, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusBadGateway || before != after || len(fake.revokeRequests()) != 0 || len(pendingRevocationRows(t, f)) != 0 {
+		t.Fatalf("incompatible revoke changed the graph or called the runner: %d %s", resp.Code, resp.Body.String())
 	}
 }

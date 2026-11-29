@@ -21,6 +21,8 @@ type fakeACPRunner struct {
 	mu sync.Mutex
 
 	health   acprunner.Health
+	storeID  string
+	anchor   string
 	profiles []acprunner.ProfileInfo
 
 	stageErr     error
@@ -53,6 +55,8 @@ type fakeACPRunner struct {
 
 func newFakeACPRunner() *fakeACPRunner {
 	return &fakeACPRunner{
+		storeID:  "test-store",
+		anchor:   "test-anchor",
 		health:   acprunner.Health{OK: true, RunnerID: "runner-1", Generation: 7},
 		profiles: []acprunner.ProfileInfo{{ID: "profile-1", AuthMethods: []string{"api-key", "browser"}}},
 		// By default the staged probe succeeds and advertises one model, so
@@ -67,6 +71,12 @@ func newFakeACPRunner() *fakeACPRunner {
 		},
 	}
 }
+
+func (f *fakeACPRunner) Handshake() acprunner.InitializeResponse {
+	return acprunner.InitializeResponse{CredentialStoreID: f.storeID, ScopedRevocation: true}
+}
+
+func (f *fakeACPRunner) TrustAnchorPEM() string { return f.anchor }
 
 func (f *fakeACPRunner) Health(context.Context) (acprunner.Health, error) {
 	return f.health, nil
@@ -92,7 +102,7 @@ func (f *fakeACPRunner) Stage(_ context.Context, req acprunner.StageRequest) (ac
 		hook()
 	}
 	return acprunner.CredentialInfo{
-		StageID:       "stage-" + strconv.FormatUint(version, 10),
+		StageID:       req.StageID,
 		InstanceID:    req.InstanceID,
 		ProfileID:     req.ProfileID,
 		Version:       version,
@@ -663,8 +673,9 @@ func TestACPInterruptedBindIsRecoverableAfterCommit(t *testing.T) {
 	fake.mu.Lock()
 	fake.bindErr = nil
 	fake.mu.Unlock()
+	stageID := fake.stagedRequests()[0].StageID
 	bindResp := f.authRequest(http.MethodPost, "/acp/providers/acp/bind", map[string]any{
-		"stage_id": "stage-1",
+		"stage_id": stageID,
 	}, acpAuthHeader)
 	if bindResp.Code != http.StatusOK {
 		t.Fatalf("recovery bind = %d, want 200: %s", bindResp.Code, bindResp.Body.String())
@@ -674,7 +685,7 @@ func TestACPInterruptedBindIsRecoverableAfterCommit(t *testing.T) {
 		t.Fatalf("bind calls = %d, want 1 (recovered; the failed attempt never reached the runner store)", len(binds))
 	}
 	recovered := binds[len(binds)-1]
-	if recovered.StageID != "stage-1" || recovered.InstanceID != "acp" || recovered.Version != 1 || recovered.GraphRevision != acp.CredentialRevision {
+	if recovered.StageID != stageID || recovered.InstanceID != "acp" || recovered.Version != 1 || recovered.GraphRevision != acp.CredentialRevision {
 		t.Fatalf("recovered bind = %+v, want the committed reference %+v", recovered, acp)
 	}
 }
@@ -800,7 +811,7 @@ func TestACPEnrollProbesStagedCredentialAndCreatesManagedProvider(t *testing.T) 
 		t.Fatalf("staged probes = %d, want 1", len(probes))
 	}
 	probe := probes[0]
-	if probe.StageID != "stage-1" || probe.InstanceID != "agent-a" || probe.CredentialVersion != 1 || probe.ProfileID != "profile-1" {
+	if probe.StageID != fake.stagedRequests()[0].StageID || probe.InstanceID != "agent-a" || probe.CredentialVersion != 1 || probe.ProfileID != "profile-1" {
 		t.Fatalf("staged probe = %+v, want the staged credential reference", probe)
 	}
 	if probe.Prompt == "" {

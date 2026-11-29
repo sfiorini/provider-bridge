@@ -116,7 +116,7 @@ func TestStageIsWriteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read volume: %v", err)
 	}
-	if len(entries) != 1 || !entries[0].IsDir() {
+	if len(entries) != 2 || !entries[0].IsDir() || entries[1].Name() != storeIdentityFile {
 		t.Fatalf("volume entries = %+v", entries)
 	}
 	info, err := os.Stat(filepath.Join(root, entries[0].Name()))
@@ -896,5 +896,88 @@ func TestAcquireStagedLeaseRequiresStageIdentity(t *testing.T) {
 		Owner: "probe-4", TTL: time.Minute,
 	}, other.StageID); !errors.Is(err, ErrCredentialRevoked) {
 		t.Fatalf("staged lease on revoked version = %v, want %v", err, ErrCredentialRevoked)
+	}
+}
+
+func TestCredentialStoreIdentityPersistsAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	first := newCredentialStore(t, root, 1, newFakeClock())
+	firstID := first.ID()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := newCredentialStore(t, root, 2, newFakeClock())
+	unrelated := newCredentialStore(t, t.TempDir(), 2, newFakeClock())
+	if firstID == "" || second.ID() != firstID || unrelated.ID() == firstID {
+		t.Fatal("credential store identity did not follow the volume across runner generations")
+	}
+	info, err := os.Stat(filepath.Join(root, storeIdentityFile))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("store identity key has unexpected file metadata: %v, %v", info, err)
+	}
+}
+
+func TestExactRevisionZeroCannotRevokeReplacement(t *testing.T) {
+	creds := newCredentialStore(t, t.TempDir(), 1, newFakeClock())
+	stage, err := creds.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := creds.Bind(BindRequest{
+		StageID: stage.StageID, InstanceID: stage.InstanceID, Version: stage.Version, GraphRevision: stage.GraphRevision,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := creds.Reconcile(ReconcileRequest{ReferencesOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	req := RevokeRequest{InstanceID: stage.InstanceID, Version: stage.Version, GraphRevision: 0, MatchGraphRevision: true}
+	if _, err := creds.Revoke(req); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("legacy revision-zero intent matched a replacement: %v", err)
+	}
+	status, err := creds.Status(stage.InstanceID)
+	if err != nil || status.BoundVersion != stage.Version {
+		t.Fatalf("replacement stopped serving: %+v, %v", status, err)
+	}
+}
+
+func TestPreallocatedStageIDRecoversLostStageResponseAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	clock := newFakeClock()
+	creds := newCredentialStore(t, root, 1, clock)
+	const stageID = "46be6e13adcf49019f89bca411a0beff"
+	stage, err := creds.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 8, StageID: stageID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := creds.AcquireStagedLease(LeaseRequest{
+		InstanceID: stage.InstanceID, Version: stage.Version, ProfileID: stage.ProfileID, Owner: "probe", TTL: time.Minute,
+	}, stageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.protectProbedStage(lease.ID, stageID); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newCredentialStore(t, root, 2, clock)
+	clock.Advance(24 * time.Hour)
+	restarted.Sweep()
+	req := RevokeRequest{InstanceID: credInstanceA, StageID: stageID, GraphRevision: 9, MatchGraphRevision: true}
+	if _, err := restarted.Revoke(req); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("cleanup accepted a mismatching revision: %v", err)
+	}
+	req.GraphRevision = 8
+	result, err := restarted.Revoke(req)
+	if err != nil || len(result.Info) != 1 || result.Info[0].State != credentialRevoked {
+		t.Fatalf("could not reclaim the orphan by its preallocated identity: %+v, %v", result, err)
 	}
 }

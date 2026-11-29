@@ -225,8 +225,9 @@ type ProviderManager struct {
 	resolvedWS     map[string]string               // provider key -> resolved web search support
 	modelProviders map[string][]modelProviderEntry // upstream model name -> (provider key, priority) (reverse index)
 
-	apiKeys          map[string][]string                  // provider key -> parsed API keys (len>1 => rotation)
-	httpClients      map[string]*http.Client              // provider key -> shared HTTP client (override or pool)
+	apiKeys          map[string][]string     // provider key -> parsed API keys (len>1 => rotation)
+	httpClients      map[string]*http.Client // provider key -> shared HTTP client (override or pool)
+	managedBareNames map[string]bool
 	activeIdx        map[string]int                       // provider key -> active key index (guarded by mu)
 	keyClientPools   map[string]map[int]*anthropic.Client // provider key -> idx -> lazy typed client (guarded by mu)
 	keyRotationStore KeyRotationStore
@@ -256,10 +257,21 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 		keyClientPools: make(map[string]map[int]*anthropic.Client, len(providerCfgs)),
 	}
 
+	pm.managedBareNames = make(map[string]bool)
+	for _, cfg := range providerCfgs {
+		if cfg.Managed {
+			for _, offer := range cfg.Offers {
+				pm.managedBareNames[offer.Model] = true
+				pm.managedBareNames[offer.UpstreamName] = true
+			}
+		}
+	}
+	delete(pm.managedBareNames, "")
+
 	// Persisted aliases can predate the managed namespace reservation.
 	// Keep those graph entries out of the runtime routing table.
 	for alias, route := range routes {
-		if key, _ := ParseModelRef(alias); !providerCfgs[key].Managed {
+		if key, _ := ParseModelRef(alias); !providerCfgs[key].Managed && !pm.managedBareNames[alias] {
 			pm.routes[alias] = route
 		}
 	}
@@ -426,6 +438,7 @@ func (pm *ProviderManager) Reload(cfg config.ProviderConfig) error {
 	pm.clients = newPM.clients
 	pm.providers = newPM.providers
 	pm.routes = newPM.routes
+	pm.managedBareNames = newPM.managedBareNames
 	pm.defaultK = newPM.defaultK
 	pm.resolvedWS = newPM.resolvedWS
 	pm.modelProviders = newPM.modelProviders
@@ -463,6 +476,14 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 	}
 	route, ok := pm.routes[modelAlias]
 	if !ok {
+		if pm.managedBareNames[modelAlias] {
+			resolved, err := pm.resolveModelInline(modelAlias)
+			if err != nil {
+				return "", nil, err
+			}
+			first := resolved.Candidates[0]
+			return first.UpstreamModel, first.Client, nil
+		}
 		// No explicit route: use default provider with the model name as-is.
 		if err := pm.checkDirectRefAvailability(pm.defaultK, modelAlias, modelAlias); err != nil {
 			return "", nil, err
@@ -510,9 +531,13 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 //
 // Returns error if no candidates are found.
 func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error) {
-	// 1. Route alias (outside any reserved managed provider namespace)
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
+	return pm.resolveModelInline(modelName)
+}
+
+func (pm *ProviderManager) resolveModelInline(modelName string) (*ResolvedRoute, error) {
+	// 1. Route alias (outside any reserved managed provider namespace)
 	if route, ok := pm.routes[modelName]; ok {
 		if route.Members != nil {
 			return pm.resolveWrapperInline(modelName, route)
@@ -540,7 +565,9 @@ func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error
 	}
 
 	// 2. Direct ref: provider/model or model(provider)
-	if providerKey, upstreamModel := ParseModelRef(modelName); providerKey != "" {
+	providerKey, upstreamModel := ParseModelRef(modelName)
+	_, knownProvider := pm.providers[providerKey]
+	if providerKey != "" && (knownProvider || !pm.managedBareNames[modelName]) {
 		if err := pm.checkDirectRefAvailability(providerKey, upstreamModel, modelName); err != nil {
 			return nil, err
 		}

@@ -213,6 +213,8 @@ type ACPProviderFileConfig struct {
 	CredentialVersion  uint64 `yaml:"credential_version,omitempty" json:"credential_version,omitempty"`
 	CredentialRevision uint64 `yaml:"credential_revision,omitempty" json:"credential_revision,omitempty"`
 	BridgeID           string `yaml:"bridge_id,omitempty" json:"bridge_id,omitempty"`
+	StoreID            string `yaml:"credential_store_id,omitempty" json:"credential_store_id,omitempty"`
+	TrustAnchor        string `yaml:"credential_trust_anchor,omitempty" json:"credential_trust_anchor,omitempty"`
 }
 
 // MarshalJSON emits the uint64 credential coordinates as decimal strings.
@@ -562,7 +564,7 @@ func FromFileConfigWithOptions(fileConfig FileConfig, opts LoadOptions) (Config,
 	}
 
 	// Providers (top-level, no longer under provider.providers).
-	providerDefs, err := fromProviderDefFileConfig(fileConfig.Providers, specs, models)
+	providerDefs, err := fromProviderDefFileConfig(fileConfig.Providers, specs, models, opts.Persisted)
 	if err != nil {
 		return Config{}, err
 	}
@@ -681,7 +683,7 @@ func fromModelDefFileConfig(fileConfig map[string]ModelDefFileConfig, specs exte
 	return models, nil
 }
 
-func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, specs extensionSpecIndex, models map[string]ModelDef) (map[string]ProviderDef, error) {
+func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, specs extensionSpecIndex, models map[string]ModelDef, persisted bool) (map[string]ProviderDef, error) {
 	if len(fileConfig) == 0 {
 		return nil, nil
 	}
@@ -794,7 +796,12 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 		}
 		if pd.Protocol == ProtocolACP {
 			if def.Managed != nil && !*def.Managed {
-				return nil, fmt.Errorf("providers.%s.managed must be true for protocol \"acp\"", trimmedKey)
+				if !persisted {
+					return nil, fmt.Errorf("providers.%s.managed must be true for protocol \"acp\"", trimmedKey)
+				}
+				// A legacy unmanaged ACP allowlist was inactive. Require an
+				// explicit review before any of its offers become available.
+				pd.AllowedOffers = nil
 			}
 			pd.Managed = true
 		}
@@ -818,6 +825,8 @@ func fromACPProviderFileConfig(acp *ACPProviderFileConfig) *ACPProviderConfig {
 		CredentialInstance: strings.TrimSpace(acp.CredentialInstance),
 		CredentialVersion:  acp.CredentialVersion,
 		CredentialRevision: acp.CredentialRevision,
+		StoreID:            strings.TrimSpace(acp.StoreID),
+		TrustAnchor:        acp.TrustAnchor,
 		BridgeID:           strings.TrimSpace(acp.BridgeID),
 	}
 }

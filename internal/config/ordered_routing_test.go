@@ -455,3 +455,36 @@ routes:
 		t.Fatal("new conflicting CA was accepted")
 	}
 }
+
+func TestPersistedUnmanagedACPLoadsFailClosed(t *testing.T) {
+	seed := strings.Replace(orderedRoutingLegacyYAML, "routes:\n", `  old-acp:
+    protocol: acp
+    managed: false
+    allowed_offers: [fast]
+    offers:
+      - model: fast
+    acp: {runner_id: runner, address: localhost:1}
+routes:
+  old-acp-alias: old-acp/unknown
+`, 1)
+	cfg, err := config.LoadFromYAMLWithOptions([]byte(seed), config.LoadOptions{Persisted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def := cfg.ProviderDefs["old-acp"]; !def.Managed || def.OfferAvailability("fast") == config.OfferAvailable {
+		t.Fatalf("legacy unmanaged ACP became available: %+v", def)
+	}
+	if cfg.ProviderDefs["hosted"].BaseURL == "" {
+		t.Fatal("HTTP provider was lost")
+	}
+	if _, err := config.LoadFromYAML([]byte(seed)); err == nil {
+		t.Fatal("new unmanaged ACP configuration was accepted")
+	}
+}
+
+func TestManagedProviderReservesBareOfferFromSingleTargetAlias(t *testing.T) {
+	seed := strings.Replace(orderedRoutingLegacyYAML, "    offers:\n", "    managed: true\n    offers:\n", 1)
+	if _, err := config.LoadFromYAML([]byte(seed + "  fast: hosted/balanced\n")); err == nil {
+		t.Fatal("single-target alias shadowed a bare managed offer")
+	}
+}

@@ -395,13 +395,16 @@ func TestACPPendingRevocationCancelledWhenReferenceReturns(t *testing.T) {
 	f := newFixtureWithOptions(t, fixtureOptions{
 		mutateConfig: func(cfg *config.Config) {
 			cfg.AuthToken = acpTestToken
-			cfg.ProviderDefs["acp"] = acpSeedReference("127.0.0.1:10", "acp", 1, 7)
+			def := acpSeedReference("127.0.0.1:10", "acp", 1, 7)
+			def.ACP.StoreID, def.ACP.TrustAnchor = fake.storeID, fake.anchor
+			cfg.ProviderDefs["acp"] = def
 		},
 		routerOptions: []RouterOption{acpFactory(fake)},
 	})
 	// Simulate an intent recovered alongside a reference through an alias
 	// of the same runner identity, such as after restoring a backup.
-	original := acpRunnerTransport{RunnerID: "runner-1", Address: "127.0.0.1:9"}
+	original := acpRunnerTransport{RunnerID: "runner-1", Address: "127.0.0.1:9",
+		StoreID: fake.storeID, TrustAnchor: fake.anchor, CredentialRevision: 7}
 	row := acpRevocationRow(original, "acp", 1, "8")
 	if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
 		t.Fatal(err)
@@ -495,7 +498,7 @@ models:
   imported-model:
     display_name: Imported Model
 routes:
-  imported-model:
+  imported-route:
     provider: imported-agent
     model: imported-model
 `

@@ -204,6 +204,8 @@ func toACPProviderFileConfig(acp *ACPProviderConfig) *ACPProviderFileConfig {
 		CredentialInstance: acp.CredentialInstance,
 		CredentialVersion:  acp.CredentialVersion,
 		CredentialRevision: acp.CredentialRevision,
+		StoreID:            acp.StoreID,
+		TrustAnchor:        acp.TrustAnchor,
 		BridgeID:           acp.BridgeID,
 	}
 }

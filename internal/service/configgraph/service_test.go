@@ -501,6 +501,8 @@ func TestCommitACPPinsExactRevisionAndPublishes(t *testing.T) {
 			CredentialRevision: 905,
 		}
 		cfg.ProviderDefs["anthropic"] = def
+		cfg.Routes["sonnet-route"] = cfg.Routes["claude-sonnet"]
+		delete(cfg.Routes, "claude-sonnet")
 		return nil
 	})
 	if err != nil {
@@ -565,6 +567,8 @@ func TestCommitACPMutatesFreshGraphNotStaleSnapshot(t *testing.T) {
 			CredentialRevision: 905,
 		}
 		cfg.ProviderDefs["anthropic"] = def
+		cfg.Routes["sonnet-route"] = cfg.Routes["claude-sonnet"]
+		delete(cfg.Routes, "claude-sonnet")
 		return nil
 	})
 	if err != nil {

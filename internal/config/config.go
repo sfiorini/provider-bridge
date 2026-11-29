@@ -163,6 +163,10 @@ type ACPProviderConfig struct {
 	CredentialVersion  uint64
 	CredentialRevision uint64
 	BridgeID           string
+	// StoreID and TrustAnchor pin the authenticated credential volume and
+	// TLS root observed at enrollment. The PEM contains a public certificate.
+	StoreID     string
+	TrustAnchor string
 }
 
 // ProviderDef defines a single upstream provider.
@@ -530,9 +534,8 @@ func validateWrapperRoute(cfg Config, alias string, route RouteEntry) error {
 }
 
 type legacyRouteTarget struct {
-	target   RouteMember
-	reserved string
-	members  []RouteMember
+	target  RouteMember
+	members []RouteMember
 }
 
 type persistedRunnerTrust struct {
@@ -572,8 +575,12 @@ func (cfg Config) persistedRoutingCompatibility() *legacyRoutingConfig {
 		if def := cfg.ProviderDefs[route.Provider]; !route.IsWrapper() && def.Protocol == ProtocolACP && !hasRouteOffer(def, route.Model) {
 			legacy.unknownACP[alias] = target
 		}
-		if provider, _ := modelref.Parse(alias); cfg.ProviderDefs[provider].Managed {
-			legacy.reserved[alias] = legacyRouteTarget{target: target, reserved: provider, members: slices.Clone(route.Members)}
+		provider, _ := modelref.Parse(alias)
+		for key, def := range cfg.ProviderDefs {
+			if def.Managed && (provider == key || hasRouteOffer(def, alias)) {
+				legacy.reserved[alias] = legacyRouteTarget{target: target, members: slices.Clone(route.Members)}
+				break
+			}
 		}
 	}
 	return legacy
@@ -603,28 +610,27 @@ func (cfg Config) validateWrapperNamespace() error {
 			}
 		}
 		for alias, route := range cfg.Routes {
+			provider, _ := modelref.Parse(alias)
 			if def.Managed {
-				if provider, _ := modelref.Parse(alias); provider == key {
+				if _, bare := names[alias]; provider == key || bare {
 					if cfg.legacyRouting != nil {
-						prior := cfg.legacyRouting.reserved[alias]
-						if prior.reserved == provider &&
-							prior.target == (RouteMember{Provider: route.Provider, Model: route.Model}) &&
+						prior, ok := cfg.legacyRouting.reserved[alias]
+						if ok && prior.target == (RouteMember{Provider: route.Provider, Model: route.Model}) &&
 							slices.Equal(prior.members, route.Members) {
 							continue
 						}
 					}
 					return fmt.Errorf("routes.%s: route id collides with directly addressable model namespace of %q", alias, key)
 				}
-			}
-			if !route.IsWrapper() && !def.Managed {
 				continue
 			}
-			for name := range names {
-				if alias == key+"/"+name || alias == name+"("+key+")" || (route.IsWrapper() && alias == name) {
-					return fmt.Errorf("routes.%s: route id collides with directly addressable model %q", alias, key+"/"+name)
-				}
+			if !route.IsWrapper() {
+				continue
 			}
-			if route.IsWrapper() && !def.Managed && (strings.HasPrefix(alias, key+"/") || strings.HasSuffix(alias, "("+key+")")) {
+			if _, bare := names[alias]; bare {
+				return fmt.Errorf("routes.%s: route id collides with directly addressable model %q", alias, key+"/"+alias)
+			}
+			if strings.HasPrefix(alias, key+"/") || strings.HasSuffix(alias, "("+key+")") {
 				return fmt.Errorf("routes.%s: wrapper id collides with directly addressable model", alias)
 			}
 		}

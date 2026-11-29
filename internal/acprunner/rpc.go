@@ -3,10 +3,13 @@ package acprunner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -559,6 +562,10 @@ func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, e
 	if req.BridgeID != s.cfg.BridgeIdentity {
 		return nil, &Error{Code: CodeUnauthorized, Message: "bridgeId does not match the configured bridge identity"}
 	}
+	challenge, err := credentialStoreChallenge(conn.tls)
+	if err != nil {
+		return nil, fmt.Errorf("acprunner: derive credential store challenge: %w", err)
+	}
 	conn.mu.Lock()
 	conn.maxFrameBytes = s.limits.MaxFrameBytes
 	if req.MaxFrameBytes > 0 && req.MaxFrameBytes < conn.maxFrameBytes {
@@ -573,13 +580,16 @@ func (s *Server) handleInitialize(conn *serverConn, raw json.RawMessage) (any, e
 		profiles = s.manager.Profiles()
 	}
 	return InitializeResponse{
-		ProtocolVersion: ProtocolVersion,
-		Runner:          s.cfg.Identity,
-		RunnerVersion:   RunnerVersion,
-		Profiles:        profiles,
-		CredentialDirOK: true,
-		StartedAt:       s.startedAt,
-		Limits:          s.limits,
+		ProtocolVersion:      ProtocolVersion,
+		Runner:               s.cfg.Identity,
+		RunnerVersion:        RunnerVersion,
+		Profiles:             profiles,
+		CredentialDirOK:      true,
+		CredentialStoreID:    s.creds.ID(),
+		CredentialStoreProof: ed25519.Sign(s.creds.identityKey, challenge),
+		ScopedRevocation:     true,
+		StartedAt:            s.startedAt,
+		Limits:               s.limits,
 	}, nil
 }
 
@@ -973,6 +983,15 @@ func (s *connSink) Terminal(r TurnResult) error { return s.send(NotifyTurnTermin
 
 // InitializeRequest opens the contract. The bridge identity is repeated inside
 // the encrypted channel so a mis-issued certificate cannot impersonate it.
+// The TLS exporter is specific to this connection. Signing it proves the
+// peer holds the durable store key without adding fields to the v1 request.
+const storeProofExporterLabel = "EXPORTER-providerbridge-acp-credential-store"
+
+func credentialStoreChallenge(conn *tls.Conn) ([]byte, error) {
+	state := conn.ConnectionState()
+	return state.ExportKeyingMaterial(storeProofExporterLabel, nil, 32)
+}
+
 type InitializeRequest struct {
 	ProtocolVersion int    `json:"protocolVersion"`
 	BridgeID        string `json:"bridgeId"`
@@ -981,13 +1000,16 @@ type InitializeRequest struct {
 
 // InitializeResponse is the runner's contract acceptance.
 type InitializeResponse struct {
-	ProtocolVersion int           `json:"protocolVersion"`
-	Runner          Identity      `json:"runner"`
-	RunnerVersion   string        `json:"runnerVersion"`
-	Profiles        []ProfileInfo `json:"profiles"`
-	CredentialDirOK bool          `json:"credentialDirOk"`
-	StartedAt       time.Time     `json:"startedAt"`
-	Limits          Limits        `json:"limits"`
+	ProtocolVersion      int           `json:"protocolVersion"`
+	Runner               Identity      `json:"runner"`
+	RunnerVersion        string        `json:"runnerVersion"`
+	Profiles             []ProfileInfo `json:"profiles"`
+	CredentialDirOK      bool          `json:"credentialDirOk"`
+	CredentialStoreID    string        `json:"credentialStoreId,omitempty"`
+	CredentialStoreProof []byte        `json:"credentialStoreProof,omitempty"`
+	ScopedRevocation     bool          `json:"scopedRevocation,omitempty"`
+	StartedAt            time.Time     `json:"startedAt"`
+	Limits               Limits        `json:"limits"`
 }
 
 // Health is the readiness and liveness view. It carries no secrets.
@@ -1228,6 +1250,16 @@ func Dial(ctx context.Context, cfg DialConfig) (*Client, error) {
 		_ = c.Close()
 		return nil, &Error{Code: CodeUnavailable, Message: "runner reported no generation"}
 	}
+	if hand.ScopedRevocation {
+		challenge, challengeErr := credentialStoreChallenge(conn)
+		key, keyErr := base64.RawURLEncoding.DecodeString(hand.CredentialStoreID)
+		if challengeErr != nil || keyErr != nil || len(key) != ed25519.PublicKeySize ||
+			!ed25519.Verify(ed25519.PublicKey(key), challenge, hand.CredentialStoreProof) {
+			_ = c.Close()
+			return nil, &Error{Code: CodeUnauthorized, Message: "runner credential store proof did not verify"}
+		}
+	}
+
 	c.limits = clampClientLimits(hand.Limits, limits)
 	c.hand = hand
 	c.hand.Limits = c.limits
@@ -1288,6 +1320,17 @@ func clampClientLimits(remote, local Limits) Limits {
 // Handshake returns the runner identity and inventory from initialize.
 func (c *Client) Handshake() InitializeResponse { return c.hand }
 
+// TrustAnchorPEM returns the trust anchor from the authenticated TLS session.
+// Persisting it lets recovery use the original trust even after CA-file edits.
+func (c *Client) TrustAnchorPEM() string {
+	chains := c.conn.ConnectionState().VerifiedChains
+	if len(chains) == 0 || len(chains[0]) == 0 {
+		return ""
+	}
+	chain := chains[0]
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain[len(chain)-1].Raw}))
+}
+
 // Generation returns the runner generation bound to this connection.
 func (c *Client) Generation() uint64 { return c.hand.Runner.Generation }
 
@@ -1327,6 +1370,9 @@ func (c *Client) Bind(ctx context.Context, req BindRequest) (CredentialInfo, err
 
 // Revoke revokes a credential version and cancels exactly its live turns.
 func (c *Client) Revoke(ctx context.Context, req RevokeRequest) (RevokeResponse, error) {
+	if req.MatchGraphRevision && !c.hand.ScopedRevocation {
+		return RevokeResponse{}, &Error{Code: CodeUnavailable, Message: "runner lacks scoped credential revocation"}
+	}
 	var out RevokeResponse
 	err := c.call(ctx, MethodCredentialRevoke, req, &out)
 	return out, err

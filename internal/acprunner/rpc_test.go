@@ -2,11 +2,16 @@ package acprunner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net"
 	"os"
@@ -246,8 +251,11 @@ func TestHandshakeHealthAndIdentity(t *testing.T) {
 	if len(hand.Profiles) != 1 || hand.Profiles[0].ID != "helper" {
 		t.Fatalf("profiles = %+v", hand.Profiles)
 	}
-	if !hand.CredentialDirOK {
-		t.Fatalf("credential volume reported unusable")
+	if !hand.CredentialDirOK || !hand.ScopedRevocation || hand.CredentialStoreID != tr.server.Credentials().ID() {
+		t.Fatalf("credential store capability missing: %+v", hand)
+	}
+	if block, _ := pem.Decode([]byte(client.TrustAnchorPEM())); block == nil || !bytes.Equal(block.Bytes, tr.ca.cert.Raw) {
+		t.Fatal("client did not capture the root from the authenticated TLS chain")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -909,6 +917,72 @@ func fakeInitialize(t *testing.T, conn *tls.Conn, f frame) {
 		CredentialDirOK: true,
 	})
 	_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: result})
+}
+
+func TestStoreProofCannotBeReplayedOnAnotherTLSConnection(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previousProof []byte
+	var mu sync.Mutex
+	peer := startFakePeer(t, func(_ *fakePeer, conn *tls.Conn, f frame) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if previousProof == nil {
+			challenge, err := credentialStoreChallenge(conn)
+			if err != nil {
+				t.Error(err)
+				return false
+			}
+			previousProof = ed25519.Sign(priv, challenge)
+		}
+		payload, _ := json.Marshal(InitializeResponse{
+			ProtocolVersion: ProtocolVersion, Runner: Identity{RunnerID: "runner-1", Generation: 1},
+			ScopedRevocation: true, CredentialStoreID: base64.RawURLEncoding.EncodeToString(pub), CredentialStoreProof: previousProof,
+		})
+		_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: payload})
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cfg := DialConfig{Address: peer.addr, TLS: peer.ca.clientTLS(t, "bridge", "runner-1"), BridgeID: "bridge", RunnerID: "runner-1"}
+	client, err := Dial(ctx, cfg)
+	if err != nil {
+		t.Fatalf("valid TLS-bound store proof was refused: %v", err)
+	}
+	client.Close()
+	if replayed, err := Dial(ctx, cfg); !isRPCError(err, CodeUnauthorized) {
+		if replayed != nil {
+			replayed.Close()
+		}
+		t.Fatalf("replayed store proof was accepted: %v", err)
+	}
+}
+
+func TestClientDoesNotSendScopedRevokeToLegacyRunner(t *testing.T) {
+	peer := startFakePeer(t, func(_ *fakePeer, conn *tls.Conn, f frame) bool {
+		if f.Method == MethodInitialize {
+			fakeInitialize(t, conn, f)
+			return true
+		}
+		return false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, DialConfig{
+		Address: peer.addr, TLS: peer.ca.clientTLS(t, "bridge", "runner-1"), BridgeID: "bridge", RunnerID: "runner-1",
+	})
+	if err != nil {
+		t.Fatalf("legacy runner's v1 handshake failed: %v", err)
+	}
+	defer client.Close()
+	if _, err := client.Revoke(ctx, RevokeRequest{InstanceID: "instance", Version: 1, MatchGraphRevision: true}); !isRPCError(err, CodeUnavailable) {
+		t.Fatalf("legacy runner accepted scoped revoke: %v", err)
+	}
+	if calls := peer.methods(); len(calls) != 1 || calls[0] != MethodInitialize {
+		t.Fatalf("sent unexpected calls to legacy runner: %v", calls)
+	}
 }
 
 func TestTurnStartIsNotRetried(t *testing.T) {

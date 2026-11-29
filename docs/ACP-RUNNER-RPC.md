@@ -93,6 +93,14 @@ both `serverAuth` and `clientAuth` extended key usages.
   distinct runner ID for each credential store and reserve that ID across
   restarts and address changes. Multiple addresses for one runner ID must
   lead to the same credential store and use the same configured CA file.
+- A runner that advertises `scopedRevocation` includes its Ed25519 credential
+  store public key and a signature over the current TLS connection's exporter
+  in `runner/initialize`. The signing key lives in the credential volume.
+  The bridge verifies the proof, pins the key and verified TLS root at
+  enrollment, and requires both for scoped recovery. A newly created
+  credential volume has a different key even when it uses the same TLS
+  certificate and runner ID. Keep the identity key with credential volume
+  backups and avoid running independent clones of the same volume.
 - Peer identity is then checked against the configured `bridgeIdentity`. Only
   that identity may use the RPC surface. The runner's own identity is accepted
   for `runner/health` only (readiness), and its `initialize` response carries no
@@ -210,13 +218,19 @@ must re-handshake before starting turns.
   matching leases until cleanup releases them. Only turns on that
   instance/version are cancelled; a rotated replacement keeps running. If
   cleanup fails, retrying revoke returns the still-live lease identities.
+  With `matchGraphRevision`, the revision must match exactly, including zero.
+  A versionless scoped request must specify the preallocated stage ID and
+  can only remove that stage.
 - **Reconcile** (after either side restarts): drops staged versions that are
   not durable, drops unreferenced versions with no live lease, reports
   references the store cannot satisfy as `missing` and graph-revision
   mismatches as `mismatched`, and returns expired leases so their turns can be
   cancelled. A recovered stage remains protected until graph reconciliation
-  confirms its revision and profile or removes it; it is never expired merely
-  because the bridge has been unable to reconnect. Failed secret-file deletion
+  confirms its revision and profile or removes it. When the bridge preallocates
+  the stage ID, unverified stages can expire after a runner restart because
+  verification is required before the graph can commit. The bridge uses
+  `referencesOnly` to recover committed references without collecting unknown
+  credentials. Failed secret-file deletion
   retains a revoked manifest tombstone for the next reconciliation retry. On
   load, a retired version is dropped
   (leases are in-memory), and a bound version whose
@@ -261,38 +275,45 @@ and the rollback path are in
 
 Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
 `Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.
-The enrollment order is: stage with the expected graph revision → probe the
-staged credential with one real generation (rejected before commit) → commit the
-graph → bind with the returned stage ID, version and the same revision. The
-runner saves successful probe verification before returning `stageProtected`.
-Verified stages survive the staging TTL and reject historical revocation while
-staged. Use matching stage identity to discard a losing stage, or reconcile
-against durable graph references. A failed bind can leave the committed
-generation unavailable until reconcile confirms and binds the verified stage.
-Upgrade the runner before enrolling or rotating credentials with the gateway. Enrollment and rotation reject a
-credential instance referenced by another provider. Binding a new generation
-retires the previous one for that instance and lets its active leases drain.
-Generic graph edits and imports can retain or remove committed references.
+Before staging a credential, the bridge checks scoped-revocation support
+and journals the runner transport, store proof, intended graph revision and
+preallocated stage ID in SQLite. It records the returned version before
+probing with one real generation. The runner saves verification before
+returning `stageProtected`. After graph commit the bridge gives binding a
+separate deadline before dispatching any revocation of a replaced instance.
+An interrupted enrollment is recovered by reconciling the committed reference
+or removing the exact uncommitted stage. This includes a first enrollment
+that never added a provider to the graph. Use `POST /api/v1/acp/reconcile`
+to retry stage recovery.
+
+Upgrade the runner before enrolling or rotating credentials with the gateway.
+Enrollment and rotation reject an instance that another provider references.
+Binding a new generation of the same instance retires the previous version
+and lets its active leases drain. Generic graph edits can remove references.
 New credentials and replacements require the staged lifecycle.
 
-The store records each revocation intent and its runner transport in the
-same SQLite transaction as the graph change. An instance replacement dispatches
-the recorded revocation as soon as the graph commits. Retry uses the original
-transport first, then may try another configured endpoint that verifies the
-same runner ID using the same CA configuration. Use a new CA file path when
-changing roots and keep the original trust configuration available while
-revocations are outstanding. The runner checks the recorded credential
-revision for newly written intents. A `not_found` response completes the
-intent. Existing runner IDs with multiple CA configurations load for upgrade.
-Reference reconciliation and enrollment for those runners require resolving the
-CA conflict first. Previously saved unknown ACP aliases remain in the graph
-and return model unavailable. Dial and RPC failures count
-toward the per-intent automatic retry budget. `GET /api/v1/acp/revocations`
-lists exhausted intents and identifies legacy intents that lack transport.
-Use `POST /api/v1/acp/revocations/retry` for a single manual attempt or
-`POST /api/v1/acp/revocations/cancel` to abandon an intent. Both accept the
-`intent_id` from the list. A legacy intent without original transport remains
-blocked and can be cancelled after resolving the credential at its runner.
+The graph transaction also records each removed reference's revocation
+intent and runner transport. Recovery tries the recorded endpoint first and
+may try a configured alias. Each endpoint must authenticate under the
+recorded TLS root and prove possession of the recorded store key. Changes
+to the CA file do not change the recorded root. Only a verified store's
+`not_found` response completes the intent. If a new root or volume replaces
+the original, keep the old runner reachable under the original trust until
+cleanup completes.
+
+`GET /api/v1/acp/revocations` lists exhausted intents and older intents
+that lack store proof. Unpinned intents require operator cleanup at the
+original runner. They remain durable even if a replacement graph reuses the
+same instance and version. Use `POST /api/v1/acp/revocations/retry` for a
+single manual attempt or `POST /api/v1/acp/revocations/cancel` to abandon an
+intent after cleanup. Both accept an `intent_id` from the list.
+
+Persisted runner IDs with conflicting CA configurations load for upgrade.
+Resolve the conflict before reconciliation of live references or enrollment.
+Persisted unmanaged ACP providers load with an empty managed allowlist.
+Aliases that target unknown ACP offers or collide with the managed model
+namespace remain editable in the graph and cannot override runtime routing.
+
 A credentialed probe or turn on
 a profile without
 `credentialEnv` is refused with `invalid_params`: such a profile can never
