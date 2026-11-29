@@ -57,6 +57,7 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
     extensions   TEXT,
     managed      INTEGER NOT NULL DEFAULT 0,
     allowed_offers TEXT,
+    acp          TEXT,
     created_at   TEXT,
     updated_at   TEXT
 )`,

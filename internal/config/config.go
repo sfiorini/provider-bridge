@@ -22,6 +22,10 @@ const (
 	// Phase 5: New protocol constants (D-08)
 	ProtocolGoogleGenAI = "google-genai"
 	ProtocolOpenAIChat  = "openai-chat"
+	// ProtocolACP routes a provider through a local ACP runner instead of an
+	// HTTP upstream. ACP providers carry runner/profile/credential references
+	// and deliberately accept an empty base_url and api_key.
+	ProtocolACP = "acp"
 )
 
 type Mode string
@@ -141,13 +145,30 @@ type RouteEntry struct {
 // instead of a single provider/model target.
 func (r RouteEntry) IsWrapper() bool { return r.Members != nil }
 
+// ACPProviderConfig holds the bridge-side reference to an ACP runner profile
+// and credential. Secrets never live here: only runner identity, transport
+// details, and the instance/version/revision coordinates of the credential.
+type ACPProviderConfig struct {
+	RunnerID           string
+	Address            string
+	ServerName         string
+	CAFile             string
+	CertFile           string
+	KeyFile            string
+	ProfileID          string
+	CredentialInstance string
+	CredentialVersion  uint64
+	CredentialRevision uint64
+	BridgeID           string
+}
+
 // ProviderDef defines a single upstream provider.
 type ProviderDef struct {
 	BaseURL   string
 	APIKey    string
 	Version   string
 	UserAgent string
-	Protocol  string // "anthropic" (default), "openai-response", "google-genai", or "openai-chat"
+	Protocol  string // "anthropic" (default), "openai-response", "google-genai", "openai-chat", or "acp"
 	// Phase 5: Google GenAI flat fields (D-09).
 	// Only relevant when Protocol == ProtocolGoogleGenAI.
 	// project: Google Cloud project ID (Vertex AI).
@@ -175,6 +196,9 @@ type ProviderDef struct {
 	// AllowedOffers is the offer allowlist of a managed provider. Empty means
 	// nothing is directly addressable; it is ignored when Managed is false.
 	AllowedOffers []string
+	// ACP carries the runner/profile/credential reference when
+	// Protocol == ProtocolACP.
+	ACP *ACPProviderConfig
 }
 
 // Offer returns the provider's offer for a model slug.
@@ -369,16 +393,23 @@ func (cfg Config) validateTransform() error {
 		if key == "" {
 			return errors.New("providers cannot contain empty provider keys")
 		}
-		if def.BaseURL == "" {
-			return fmt.Errorf("providers.%s.base_url is required", key)
-		}
-		if def.APIKey == "" {
-			return fmt.Errorf("providers.%s.api_key is required", key)
-		}
 		switch def.Protocol {
 		case "", ProtocolAnthropic, ProtocolOpenAIResponse, ProtocolGoogleGenAI, ProtocolOpenAIChat:
+			if def.ACP != nil {
+				return fmt.Errorf("providers.%s.acp is only valid when protocol is \"acp\"", key)
+			}
+			if def.BaseURL == "" {
+				return fmt.Errorf("providers.%s.base_url is required", key)
+			}
+			if def.APIKey == "" {
+				return fmt.Errorf("providers.%s.api_key is required", key)
+			}
+		case ProtocolACP:
+			if err := validateACPProviderDef(key, def); err != nil {
+				return err
+			}
 		default:
-			return fmt.Errorf("providers.%s.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", or \"openai-chat\"", key)
+			return fmt.Errorf("providers.%s.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", \"openai-chat\", or \"acp\"", key)
 		}
 		for modelName := range def.Models {
 			if modelName == "" {
@@ -417,6 +448,34 @@ func (cfg Config) validateTransform() error {
 		}
 	}
 	return cfg.validateWrapperNamespace()
+}
+
+// validateACPProviderDef checks the bridge-side ACP reference. ACP providers do
+// not need HTTP credentials, but they must identify a runner and its address.
+func validateACPProviderDef(key string, def ProviderDef) error {
+	acp := def.ACP
+	if acp == nil {
+		return fmt.Errorf("providers.%s.acp is required when protocol is \"acp\"", key)
+	}
+	if strings.TrimSpace(acp.RunnerID) == "" {
+		return fmt.Errorf("providers.%s.acp.runner_id is required", key)
+	}
+	if strings.TrimSpace(acp.Address) == "" {
+		return fmt.Errorf("providers.%s.acp.address is required", key)
+	}
+	if strings.TrimSpace(acp.CredentialInstance) == "" {
+		if acp.CredentialVersion != 0 || acp.CredentialRevision != 0 {
+			return fmt.Errorf("providers.%s.acp.credential_instance is required when a credential version or revision is set", key)
+		}
+		return nil
+	}
+	if acp.CredentialVersion == 0 {
+		return fmt.Errorf("providers.%s.acp.credential_version is required when credential_instance is set", key)
+	}
+	if acp.CredentialRevision == 0 {
+		return fmt.Errorf("providers.%s.acp.credential_revision is required when credential_instance is set", key)
+	}
+	return nil
 }
 
 // validateWrapperRoute checks one ordered route wrapper: non-empty membership,

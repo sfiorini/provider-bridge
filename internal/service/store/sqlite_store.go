@@ -151,6 +151,42 @@ func (s *SQLiteConfigStore) SaveConfigIfRevision(ctx context.Context, cfg *confi
 	return revision, nil
 }
 
+// SaveConfigAtRevision atomically replaces the persisted graph configuration
+// with a caller-chosen revision, provided the persisted revision still equals
+// expectedRevision. ACP enrollment needs the exact next revision before it
+// stages a credential so the runner can bind the same revision after commit.
+func (s *SQLiteConfigStore) SaveConfigAtRevision(ctx context.Context, cfg *config.Config, expectedRevision, nextRevision string) (string, error) {
+	if cfg == nil {
+		return "", errors.New("save config: config is nil")
+	}
+	if nextRevision == "" {
+		return "", errors.New("save config: next revision is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", fmt.Errorf("save config: validate: %w", err)
+	}
+	fc := cfg.ToFileConfig()
+
+	if err := s.db.WithTx(ctx, func(tx db.Tx) error {
+		settingsTable, err := tx.Table("settings")
+		if err != nil {
+			return err
+		}
+		current, err := currentRevisionTx(ctx, tx, settingsTable)
+		if err != nil {
+			return err
+		}
+		if expectedRevision == "" || current != expectedRevision {
+			return ErrRevisionConflict
+		}
+		return replaceConfigTx(ctx, tx, fc, nextRevision)
+	}); err != nil {
+		return "", fmt.Errorf("save config: %w", err)
+	}
+	s.publishMirror(fc, nextRevision)
+	return nextRevision, nil
+}
+
 // currentRevisionTx reads the persisted graph revision inside a transaction.
 // A missing row reports the empty revision.
 func currentRevisionTx(ctx context.Context, tx db.Tx, settingsTable string) (string, error) {
@@ -281,13 +317,21 @@ func replaceConfigTx(ctx context.Context, tx db.Tx, fc config.FileConfig, revisi
 		if err != nil {
 			return fmt.Errorf("marshal provider %s extensions: %w", key, err)
 		}
+		acpJSON := ""
+		if p.ACP != nil {
+			b, err := json.Marshal(p.ACP)
+			if err != nil {
+				return fmt.Errorf("marshal provider %s acp: %w", key, err)
+			}
+			acpJSON = string(b)
+		}
 
 		if _, err := tx.ExecContext(ctx,
 			"INSERT OR REPLACE INTO "+providersTable+
-				" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, created_at, updated_at)"+
-				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, acp, created_at, updated_at)"+
+				" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			key, p.BaseURL, p.APIKey, p.Version, p.Protocol, 1, p.UserAgent,
-			string(wsJSON), string(extJSON), boolToInt(p.Managed != nil && *p.Managed), allowedOffersJSON(p.AllowedOffers), ts, ts); err != nil {
+			string(wsJSON), string(extJSON), boolToInt(p.Managed != nil && *p.Managed), allowedOffersJSON(p.AllowedOffers), acpJSON, ts, ts); err != nil {
 			return fmt.Errorf("insert provider %s: %w", key, err)
 		}
 
@@ -693,7 +737,7 @@ func (s *SQLiteConfigStore) readFileConfig(tx db.Tx) (config.FileConfig, error) 
 	fc.Providers = make(map[string]config.ProviderDefFileConfig)
 	providersTable := s.table("providers")
 	prows, err := tx.QueryContext(context.Background(),
-		"SELECT key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers FROM "+providersTable)
+		"SELECT key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, acp FROM "+providersTable)
 	if err != nil {
 		return fc, fmt.Errorf("query providers: %w", err)
 	}
@@ -701,8 +745,8 @@ func (s *SQLiteConfigStore) readFileConfig(tx db.Tx) (config.FileConfig, error) 
 	for prows.Next() {
 		var key, baseURL, apiKey, version, protocol, userAgent string
 		var enabled, managed int
-		var webSearchStr, extensionsStr, allowedOffersStr sql.NullString
-		if err := prows.Scan(&key, &baseURL, &apiKey, &version, &protocol, &enabled, &userAgent, &webSearchStr, &extensionsStr, &managed, &allowedOffersStr); err != nil {
+		var webSearchStr, extensionsStr, allowedOffersStr, acpStr sql.NullString
+		if err := prows.Scan(&key, &baseURL, &apiKey, &version, &protocol, &enabled, &userAgent, &webSearchStr, &extensionsStr, &managed, &allowedOffersStr, &acpStr); err != nil {
 			return fc, fmt.Errorf("scan provider: %w", err)
 		}
 		p := config.ProviderDefFileConfig{
@@ -726,6 +770,13 @@ func (s *SQLiteConfigStore) readFileConfig(tx db.Tx) (config.FileConfig, error) 
 					return fc, fmt.Errorf("unmarshal provider %s allowed_offers: %w", key, err)
 				}
 			}
+		}
+		if acpStr.Valid && acpStr.String != "" && acpStr.String != "null" {
+			var acp config.ACPProviderFileConfig
+			if err := json.Unmarshal([]byte(acpStr.String), &acp); err != nil {
+				return fc, fmt.Errorf("unmarshal provider %s acp: %w", key, err)
+			}
+			p.ACP = &acp
 		}
 		fc.Providers[key] = p
 	}
@@ -1136,6 +1187,10 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 				setClauses = append(setClauses, "allowed_offers = ?")
 				args = append(args, anyJSONString(v))
 			}
+			if v, ok := fields["acp"]; ok {
+				setClauses = append(setClauses, "acp = ?")
+				args = append(args, anyJSONString(v))
+			}
 			setClauses = append(setClauses, "updated_at = ?")
 			args = append(args, ts)
 			args = append(args, key)
@@ -1145,13 +1200,13 @@ func (s *SQLiteConfigStore) upsertResourceTx(ctx context.Context, tx db.Tx, reso
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx,
-				"INSERT INTO "+table+" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, created_at, updated_at)"+
-					" VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO "+table+" (key, base_url, api_key, version, protocol, enabled, user_agent, web_search, extensions, managed, allowed_offers, acp, created_at, updated_at)"+
+					" VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
 				key, stringField(fields, "base_url"), stringField(fields, "api_key"),
 				stringField(fields, "version"), stringField(fields, "protocol"),
 				stringField(fields, "user_agent"), stringField(fields, "web_search"),
 				stringField(fields, "extensions"), boolToInt(anyBool(fields["managed"])),
-				anyJSONString(fields["allowed_offers"]), ts, ts); err != nil {
+				anyJSONString(fields["allowed_offers"]), anyJSONString(fields["acp"]), ts, ts); err != nil {
 				return fmt.Errorf("insert provider %s: %w", key, err)
 			}
 		}

@@ -285,6 +285,12 @@ func applyProviderPatch(fc *config.FileConfig, op PatchOp) *FieldError {
 		if err := setString(op, &provider.Protocol); err != nil {
 			return err
 		}
+	case "acp":
+		value, err := decodePatchValue[*config.ACPProviderFileConfig](op.Value)
+		if err != nil {
+			return invalidValue(op, err)
+		}
+		provider.ACP = value
 	case "web_search":
 		value, err := decodePatchValue[config.WebSearchFileConfig](op.Value)
 		if err != nil {

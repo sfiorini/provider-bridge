@@ -103,7 +103,7 @@ routes:
 	for _, want := range []string{
 		"Provider Bridge failed to start: failed to load config file",
 		"config file: " + configPath,
-		"providers.openai.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", or \"openai-chat\"",
+		"providers.openai.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", \"openai-chat\", or \"acp\"",
 		"use openai-response for Responses passthrough",
 	} {
 		if !strings.Contains(output, want) {

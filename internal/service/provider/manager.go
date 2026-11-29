@@ -235,6 +235,15 @@ type ProviderManager struct {
 // NewProviderManager creates a ProviderManager from provider configs and model routes.
 // providerCfgs: provider key -> ProviderConfig
 // routes: model alias -> ModelRoute
+func hasACPProvider(providerCfgs map[string]ProviderConfig) bool {
+	for _, cfg := range providerCfgs {
+		if cfg.Protocol == config.ProtocolACP {
+			return true
+		}
+	}
+	return false
+}
+
 func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[string]ModelRoute) (*ProviderManager, error) {
 	pm := &ProviderManager{
 		clients:        make(map[string]ProviderClient, len(providerCfgs)),
@@ -247,8 +256,14 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 		keyClientPools: make(map[string]map[int]*anthropic.Client, len(providerCfgs)),
 	}
 
-	// Build clients for each provider config.
+	// Build clients for each provider config. ACP providers are served by a
+	// runner executor rather than an HTTP client, so they intentionally have no
+	// base_url/api_key and are skipped here; their offers still participate in
+	// catalog resolution once an ACP executor is registered.
 	for key, cfg := range providerCfgs {
+		if cfg.Protocol == config.ProtocolACP {
+			continue
+		}
 		if cfg.BaseURL == "" {
 			return nil, fmt.Errorf("provider %q: base_url is required", key)
 		}
@@ -287,7 +302,7 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 		}
 	}
 
-	if len(pm.clients) == 0 {
+	if len(pm.clients) == 0 && !hasACPProvider(providerCfgs) {
 		return nil, fmt.Errorf("at least one provider must be configured")
 	}
 	// Build reverse index: model name -> provider keys (for dynamic model routing).

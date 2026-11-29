@@ -26,9 +26,11 @@ const (
 	// SchemaVersionOrderedRouting adds ordered route membership, offer
 	// allowlists and offer/route enablement metadata.
 	SchemaVersionOrderedRouting = 2
+	// SchemaVersionACPProviderRefs adds the bridge-side ACP provider reference.
+	SchemaVersionACPProviderRefs = 3
 	// CurrentSchemaVersion is the newest version this binary understands.
 	// A database recording a newer version is refused rather than downgraded.
-	CurrentSchemaVersion = SchemaVersionOrderedRouting
+	CurrentSchemaVersion = SchemaVersionACPProviderRefs
 )
 
 // ErrSchemaTooNew reports a database written by a newer binary.
@@ -77,13 +79,18 @@ func Migrate(ctx context.Context, s db.Store, logger *slog.Logger) error {
 				return err
 			}
 		}
-		if err := applyOrderedRouting(ctx, tx); err != nil {
-			return fmt.Errorf("apply schema version %d: %w", SchemaVersionOrderedRouting, err)
+		if version < SchemaVersionOrderedRouting {
+			if err := applyOrderedRouting(ctx, tx); err != nil {
+				return fmt.Errorf("apply schema version %d: %w", SchemaVersionOrderedRouting, err)
+			}
+		}
+		if err := applyACPProviderRefs(ctx, tx); err != nil {
+			return fmt.Errorf("apply schema version %d: %w", SchemaVersionACPProviderRefs, err)
 		}
 		if err := checkForeignKeys(ctx, tx); err != nil {
 			return err
 		}
-		return recordVersion(ctx, tx, table, SchemaVersionOrderedRouting, logger)
+		return recordVersion(ctx, tx, table, SchemaVersionACPProviderRefs, logger)
 	})
 }
 
@@ -175,6 +182,27 @@ func applyOrderedRouting(ctx context.Context, tx db.Tx) error {
 
 	if _, err := tx.ExecContext(ctx, createRouteMembersSQL(membersTable, routesTable, offersTable)); err != nil {
 		return fmt.Errorf("create route members table: %w", err)
+	}
+	return nil
+}
+
+// applyACPProviderRefs adds the provider ACP reference column. It is guarded
+// by schema inspection so a fresh create and an interrupted upgrade converge.
+func applyACPProviderRefs(ctx context.Context, tx db.Tx) error {
+	providersTable, err := tx.Table("providers")
+	if err != nil {
+		return err
+	}
+	present, err := hasColumn(ctx, tx, providersTable, "acp")
+	if err != nil {
+		return err
+	}
+	if present {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		"ALTER TABLE "+providersTable+" ADD COLUMN acp TEXT"); err != nil {
+		return fmt.Errorf("add providers.acp: %w", err)
 	}
 	return nil
 }

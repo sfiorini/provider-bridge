@@ -195,6 +195,23 @@ type ProviderDefFileConfig struct {
 	// meaningful when Managed is true: a managed provider with no list allows
 	// nothing, while an unmanaged provider ignores the field entirely.
 	AllowedOffers []string `yaml:"allowed_offers,omitempty" json:"allowed_offers,omitempty"`
+	// ACP carries the runner/profile/credential reference for protocol "acp".
+	ACP *ACPProviderFileConfig `yaml:"acp,omitempty" json:"acp,omitempty"`
+}
+
+// ACPProviderFileConfig is the file/graph form of an ACP provider reference.
+type ACPProviderFileConfig struct {
+	RunnerID           string `yaml:"runner_id,omitempty" json:"runner_id,omitempty"`
+	Address            string `yaml:"address,omitempty" json:"address,omitempty"`
+	ServerName         string `yaml:"server_name,omitempty" json:"server_name,omitempty"`
+	CAFile             string `yaml:"ca_file,omitempty" json:"ca_file,omitempty"`
+	CertFile           string `yaml:"cert_file,omitempty" json:"cert_file,omitempty"`
+	KeyFile            string `yaml:"key_file,omitempty" json:"key_file,omitempty"`
+	ProfileID          string `yaml:"profile_id,omitempty" json:"profile_id,omitempty"`
+	CredentialInstance string `yaml:"credential_instance,omitempty" json:"credential_instance,omitempty"`
+	CredentialVersion  uint64 `yaml:"credential_version,omitempty" json:"credential_version,omitempty"`
+	CredentialRevision uint64 `yaml:"credential_revision,omitempty" json:"credential_revision,omitempty"`
+	BridgeID           string `yaml:"bridge_id,omitempty" json:"bridge_id,omitempty"`
 }
 
 // MarshalYAML preserves an explicitly empty allowlist in backup mirrors.
@@ -690,6 +707,7 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 			Offers:           offers,
 			Managed:          def.Managed != nil && *def.Managed,
 			AllowedOffers:    trimNonEmpty(def.AllowedOffers),
+			ACP:              fromACPProviderFileConfig(def.ACP),
 		}
 		if pd.Managed && def.Managed == nil {
 			// Unreachable: Managed is only true when the pointer is set. Kept
@@ -699,6 +717,25 @@ func fromProviderDefFileConfig(fileConfig map[string]ProviderDefFileConfig, spec
 		defs[trimmedKey] = pd
 	}
 	return defs, nil
+}
+
+func fromACPProviderFileConfig(acp *ACPProviderFileConfig) *ACPProviderConfig {
+	if acp == nil {
+		return nil
+	}
+	return &ACPProviderConfig{
+		RunnerID:           strings.TrimSpace(acp.RunnerID),
+		Address:            strings.TrimSpace(acp.Address),
+		ServerName:         strings.TrimSpace(acp.ServerName),
+		CAFile:             strings.TrimSpace(acp.CAFile),
+		CertFile:           strings.TrimSpace(acp.CertFile),
+		KeyFile:            strings.TrimSpace(acp.KeyFile),
+		ProfileID:          strings.TrimSpace(acp.ProfileID),
+		CredentialInstance: strings.TrimSpace(acp.CredentialInstance),
+		CredentialVersion:  acp.CredentialVersion,
+		CredentialRevision: acp.CredentialRevision,
+		BridgeID:           strings.TrimSpace(acp.BridgeID),
+	}
 }
 
 // mergeModelDefOverrides applies ModelDefFileConfig overrides on top of a base ModelDef.

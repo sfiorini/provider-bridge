@@ -182,7 +182,30 @@ func toProviderDefFileConfig(def ProviderDef) ProviderDefFileConfig {
 		}
 	}
 
+	if def.ACP != nil {
+		p.ACP = toACPProviderFileConfig(def.ACP)
+	}
+
 	return p
+}
+
+func toACPProviderFileConfig(acp *ACPProviderConfig) *ACPProviderFileConfig {
+	if acp == nil {
+		return nil
+	}
+	return &ACPProviderFileConfig{
+		RunnerID:           acp.RunnerID,
+		Address:            acp.Address,
+		ServerName:         acp.ServerName,
+		CAFile:             acp.CAFile,
+		CertFile:           acp.CertFile,
+		KeyFile:            acp.KeyFile,
+		ProfileID:          acp.ProfileID,
+		CredentialInstance: acp.CredentialInstance,
+		CredentialVersion:  acp.CredentialVersion,
+		CredentialRevision: acp.CredentialRevision,
+		BridgeID:           acp.BridgeID,
+	}
 }
 
 func toOfferFileConfig(offer OfferEntry) OfferFileConfig {

@@ -18,13 +18,15 @@ type ConfigStore interface {
 
 // Router holds dependencies for all API handlers.
 type Router struct {
-	graphOnce sync.Once
-	graph     *configgraph.Service
-	store     store.ConfigStore
-	runtime   *runtime.Runtime
-	stats     *stats.SessionStats
-	registry  *plugin.Registry
-	server    interface {
+	graphOnce  sync.Once
+	graph      *configgraph.Service
+	store      store.ConfigStore
+	runtime    *runtime.Runtime
+	stats      *stats.SessionStats
+	registry   *plugin.Registry
+	acpFactory ACPRunnerFactory
+	acpLogins  *acpLoginStore
+	server     interface {
 		ListSessions() []SessionInfo
 		CurrentConfig() ConfigAccessor
 	}
@@ -47,13 +49,17 @@ type SessionInfo struct {
 func NewRouter(cfg ConfigStore, rt *runtime.Runtime, st *stats.SessionStats, reg *plugin.Registry, srv interface {
 	ListSessions() []SessionInfo
 	CurrentConfig() ConfigAccessor
-}) http.Handler {
+}, opts ...RouterOption) http.Handler {
 	r := &Router{
-		store:    cfg,
-		runtime:  rt,
-		stats:    st,
-		registry: reg,
-		server:   srv,
+		store:     cfg,
+		runtime:   rt,
+		stats:     st,
+		registry:  reg,
+		acpLogins: newACPLoginStore(),
+		server:    srv,
+	}
+	for _, opt := range opts {
+		opt(r)
 	}
 
 	mux := http.NewServeMux()
@@ -78,6 +84,20 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	mux.HandleFunc("PATCH /providers/{key}", r.handleUpsertProvider)
 	mux.HandleFunc("DELETE /providers/{key}", r.handleDeleteProvider)
 	mux.HandleFunc("POST /providers/{key}/test", r.handleTestProvider)
+
+	// ACP runner management endpoints
+	mux.HandleFunc("GET /acp/runners/{runner}/health", r.handleACPRunnerHealth)
+	mux.HandleFunc("GET /acp/runners/{runner}/profiles", r.handleACPRunnerProfiles)
+	mux.HandleFunc("POST /acp/runners/{runner}/probe", r.handleACPRunnerProbe)
+	mux.HandleFunc("POST /acp/runners/{runner}/reconcile", r.handleACPRunnerReconcile)
+	mux.HandleFunc("GET /acp/providers/{key}/credential", r.handleACPProviderCredential)
+	mux.HandleFunc("POST /acp/providers/{key}/enroll", r.handleACPProviderEnroll)
+	mux.HandleFunc("POST /acp/providers/{key}/bind", r.handleACPProviderBind)
+	mux.HandleFunc("POST /acp/providers/{key}/rotate", r.handleACPProviderRotate)
+	mux.HandleFunc("POST /acp/providers/{key}/revoke", r.handleACPProviderRevoke)
+	mux.HandleFunc("POST /acp/providers/{key}/login", r.handleACPProviderLogin)
+	mux.HandleFunc("GET /acp/login/callback", r.handleACPLoginCallback)
+	mux.HandleFunc("POST /acp/reconcile", r.handleACPReconcile)
 
 	// Offer endpoints
 	mux.HandleFunc("POST /providers/{key}/offers", r.handleCreateOffer)

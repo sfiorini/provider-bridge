@@ -28,9 +28,10 @@ type testFixture struct {
 }
 
 type fixtureOptions struct {
-	sessionStats *stats.SessionStats
-	registry     *plugin.Registry
-	mutateConfig func(*config.Config)
+	sessionStats  *stats.SessionStats
+	registry      *plugin.Registry
+	mutateConfig  func(*config.Config)
+	routerOptions []RouterOption
 }
 
 // newFixture creates a test fixture for API e2e tests.
@@ -135,7 +136,7 @@ func newFixtureWithOptions(t *testing.T, opts fixtureOptions) *testFixture {
 
 	// Mock server to satisfy the interface required by NewRouter.
 	srv := &testServer{rt: rt}
-	handler := NewRouter(s, rt, opts.sessionStats, opts.registry, srv)
+	handler := NewRouter(s, rt, opts.sessionStats, opts.registry, srv, opts.routerOptions...)
 
 	return &testFixture{t: t, store: s, rt: rt, handler: handler}
 }
