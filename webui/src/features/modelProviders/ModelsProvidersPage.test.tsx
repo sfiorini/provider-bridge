@@ -953,7 +953,7 @@ test("ACP discovery refresh retains enabled offers and flags disappeared selecti
   const base = configGraphFixture();
   const provider = base.resources.find(r => r.kind === "provider")!;
   const offer = base.resources.find(r => r.kind === "provider_offer")!;
-  const graph = configGraphFixture({ resources: [...base.resources, { ...provider, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner", profile_id: "opencode", credential_instance: "agent", credential_version: 1 } } }, { ...offer, id: "agent/model", value: { model: "model", enabled: true } }] });
+  const graph = configGraphFixture({ resources: [...base.resources, { ...provider, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner", profile_id: "opencode", credential_instance: "agent", credential_version: 1 } } }, { ...offer, id: "agent/model", value: { model: "model", upstream_name: "model", enabled: true } }] });
   vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ probe: { modelOptions: [{ value: "new/model" }], prompt: { outcome: "success" } }, disappeared: ["model"] }), { status: 200, headers: { "Content-Type": "application/json" } }));
   renderWithConsoleProviders(<ModelsProvidersPage />);
@@ -961,8 +961,58 @@ test("ACP discovery refresh retains enabled offers and flags disappeared selecti
   const region = screen.getByRole("region", { name: "ACP management" });
   const select = getMaterialSelect(region, "ACP provider");
   act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "agent" }); select.dispatchEvent(new Event("change")); });
+  setMaterialTextFieldValue(getMaterialTextField(region, "Exact model option"), "pending/manual");
   fireEvent.click(getMaterialButton(region, "Test and discover"));
   expect(await screen.findByText(/Previously enabled offers no longer discovered: model/)).toBeInTheDocument();
+  expect(getMaterialTextField(region, "Exact model option").value).toBe("pending/manual");
   expect(screen.getByText(/agent\/model — enabled/)).toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledWith("/api/v1/acp/runners/runner/probe", expect.objectContaining({ body: expect.stringContaining('"instanceId":"agent"') }));
+});
+
+test.each(["unbound", "revoked_pending_runner"])("ACP %s response refreshes the committed graph and reports pending state", async (status) => {
+  const base = configGraphFixture();
+  const p = base.resources.find(r => r.kind === "provider")!;
+  const graph = configGraphFixture({ resources: [...base.resources, { ...p, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner" } } }] });
+  const load = vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ status, provider: "agent", revision: "2", error: "runner offline" }), { status: 502, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />);
+  await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" });
+  const select = getMaterialSelect(region, "ACP provider");
+  act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "agent" }); select.dispatchEvent(new Event("change")); });
+  if (status === "unbound") { setMaterialTextFieldValue(getMaterialTextField(region, "API key"), "key"); fireEvent.click(getMaterialButton(region, "Rotate key")); }
+  else fireEvent.click(getMaterialButton(region, "Revoke key"));
+  expect(await screen.findByText(new RegExp(`Server status: ${status}.*graph was changed`))).toBeInTheDocument();
+  expect(load.mock.calls.length).toBeGreaterThanOrEqual(2);
+});
+
+test("ACP null discovery is scoped to selected provider and reports unsupported fields", async () => {
+  const base = configGraphFixture(); const p = base.resources.find(r => r.kind === "provider")!; const o = base.resources.find(r => r.kind === "provider_offer")!;
+  const graph = configGraphFixture({ resources: [...base.resources, { ...p, id: "agent", value: { protocol: "acp", acp: { runner_id: "shared" } } }, { ...o, id: "agent/one", value: { upstream_name: "selected/model", enabled: true } }] });
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({ probe: { modelOptions: null }, disappeared: ["other/provider"] }), { status: 200, headers: { "Content-Type": "application/json" } })).mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: "unsupported", message: "Unsupported field: max_tokens" } }), { status: 400, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />); await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" }); const select = getMaterialSelect(region, "ACP provider");
+  act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "agent" }); select.dispatchEvent(new Event("change")); });
+  fireEvent.click(getMaterialButton(region, "Test and discover"));
+  expect(await screen.findByText(/no longer discovered: selected\/model/)).toBeInTheDocument();
+  expect(screen.queryByText(/other\/provider/)).not.toBeInTheDocument();
+  setMaterialTextFieldValue(getMaterialTextField(region, "Exact model option"), "selected/model");
+  fireEvent.click(getMaterialButton(region, "Verify and enable offer"));
+  expect(await screen.findByText("Unsupported field: max_tokens")).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("ACP revision conflict refreshes the graph and retains the key for retry", async () => {
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValueOnce(configGraphFixture()).mockResolvedValue(configGraphFixture({ revision: "rev-2" }));
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: "revision_conflict", message: "Revision conflict" } }), { status: 409, headers: { "Content-Type": "application/json" } })).mockResolvedValueOnce(new Response(JSON.stringify({ status: "bound" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />); await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" });
+  setMaterialTextFieldValue(getMaterialTextField(region, "Provider ID"), "agent"); setMaterialTextFieldValue(getMaterialTextField(region, "API key"), "retry-key");
+  fireEvent.click(getMaterialButton(region, "Enroll and test key"));
+  expect(await screen.findByText(/Graph refreshed; review and retry/)).toBeInTheDocument();
+  expect(getMaterialTextField(region, "API key").value).toBe("retry-key");
+  fireEvent.click(getMaterialButton(region, "Enroll and test key"));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  expect(fetchMock.mock.calls[1][1]?.body).toEqual(expect.stringContaining('"base_revision":"rev-2"'));
 });

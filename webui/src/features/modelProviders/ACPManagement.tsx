@@ -1,15 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { MaterialOutlinedButton } from "../../components/MaterialButton";
 import { MaterialOutlinedTextField } from "../../components/MaterialTextField";
 import { MaterialSelect } from "../../components/MaterialSelect";
-import { apiFetch } from "../../rpc/http";
+import { ApiError, apiFetch } from "../../rpc/http";
 import { queryKeys } from "../../rpc/queryKeys";
 import type { ConfigGraph } from "../../rpc/types";
 import { usePatchConfigGraph } from "../configGraph/useConfigGraph";
 
 type Option = { value: string; name?: string };
-type Discovery = { probe: { modelOptions: Option[]; prompt?: { outcome: string; error?: { message?: string } } }; disappeared?: string[] };
+type Discovery = { probe: { modelOptions: Option[] | null; prompt?: { outcome: string; error?: { message?: string } } }; disappeared?: string[] };
 
 export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const providers = graph.resources.filter(r => r.kind === "provider" && r.value.protocol === "acp");
@@ -21,6 +21,7 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(graph.revision);
+  useEffect(() => { setRevision(graph.revision); }, [graph.revision]);
   const queryClient = useQueryClient();
   const patch = usePatchConfigGraph();
   const selected = providers.find(p => p.id === provider);
@@ -28,6 +29,9 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const runner = typeof acp?.runner_id === "string" ? acp.runner_id : "";
   const currentKey = provider || fields.provider || "";
   const offers = graph.resources.filter(r => r.kind === "provider_offer" && r.id.startsWith(`${provider}/`));
+  const options = discovery?.probe.modelOptions ?? [];
+  const advertised = new Set(options.map(o => o.value));
+  const disappeared = discovery ? offers.filter(o => o.value.enabled !== false && typeof o.value.upstream_name === "string" && o.value.upstream_name && !advertised.has(o.value.upstream_name)).map(o => o.value.upstream_name as string).sort() : [];
   const update = (key: string, value: string) => setFields(current => ({ ...current, [key]: value }));
   const refreshGraph = async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.configGraph }); const fresh = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); if (fresh) setRevision(fresh.revision); };
   const run = async (action: () => Promise<void>) => {
@@ -35,12 +39,26 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
     try { await action(); } catch (error) { setMessage(error instanceof Error ? error.message : "Request failed."); }
     finally { setBusy(false); }
   };
+  const lifecycleError = async (error: unknown, key: string) => {
+    const raw = error instanceof ApiError && error.raw && typeof error.raw === "object" ? error.raw as Record<string, unknown> : {};
+    const status = typeof raw.status === "string" ? raw.status : "";
+    try { await refreshGraph(); } catch { setMessage(`Could not refresh the graph. ${status ? `Server status: ${status}. ` : ""}${error instanceof Error ? error.message : "Request failed."}`); return; }
+    if (status === "unbound" || status === "revoked_pending_runner") {
+      setProvider(key);
+      setMessage(`Server status: ${status}. The graph was changed; runner reconciliation is pending. ${typeof raw.note === "string" ? raw.note : ""} ${typeof raw.error === "string" ? raw.error : ""}`);
+    } else {
+      setMessage(`${error instanceof Error ? error.message : "Request failed."}${error instanceof ApiError && error.status === 409 ? " Graph refreshed; review and retry your changes." : ""}`);
+    }
+  };
   const credential = (operation: "enroll" | "rotate") => run(async () => {
     try {
       const creation = provider ? {} : Object.fromEntries(["profile_id", "instance_id", "runner_id", "address", "server_name", "ca_file", "cert_file", "key_file", "bridge_id"].map(k => [k, fields[k] || ""]));
       await apiFetch(`/acp/providers/${encodeURIComponent(currentKey)}/${operation}`, { method: "POST", body: { ...creation, base_revision: revision, auth_method: "api-key", secret } });
-      setMessage("Credential verified and saved."); setProvider(currentKey); await refreshGraph();
-    } finally { setSecret(""); }
+      setMessage("Credential verified and saved."); setProvider(currentKey); setSecret(""); await refreshGraph();
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) setSecret("");
+      await lifecycleError(error, currentKey);
+    }
   });
   const probe = () => run(async () => {
     const result = await apiFetch<Discovery>(`/acp/runners/${encodeURIComponent(runner)}/probe`, { method: "POST", body: { instanceId: acp?.credential_instance || "", profileId: acp?.profile_id || "", credentialVersion: acp?.credential_version || 0, prompt: "Reply with exactly: OK" } });
@@ -66,11 +84,11 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
       <MaterialOutlinedButton disabled={busy} onClick={() => run(async () => { const result = await apiFetch<{ instances: unknown[] }>(`/acp/providers/${encodeURIComponent(provider)}/credential`); setMessage(`Credential status: ${JSON.stringify(result.instances)}`); })}>Credential status</MaterialOutlinedButton>{" "}
       <MaterialOutlinedButton disabled={busy || !runner} onClick={() => run(async () => { const result = await apiFetch<{ profiles: { id: string; authMethods: string[] }[] }>(`/acp/runners/${encodeURIComponent(runner)}/profiles`); setMessage(`Installed profiles: ${result.profiles.map(p => `${p.id} (${p.authMethods.join(", ")})`).join(", ") || "none"}`); })}>Installed profiles</MaterialOutlinedButton>{" "}
       <MaterialOutlinedButton disabled={busy || !runner} onClick={probe}>Test and discover</MaterialOutlinedButton>{" "}
-      <MaterialOutlinedButton disabled={busy} onClick={() => run(async () => { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/revoke`, { method: "POST", body: { base_revision: graph.revision } }); setMessage("Credential revoked."); await refreshGraph(); })}>Revoke key</MaterialOutlinedButton>
+      <MaterialOutlinedButton disabled={busy} onClick={() => run(async () => { try { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/revoke`, { method: "POST", body: { base_revision: revision } }); setMessage("Credential revoked."); await refreshGraph(); } catch (error) { await lifecycleError(error, provider); } })}>Revoke key</MaterialOutlinedButton>
       <h3>Enabled offers</h3>
       <ul>{offers.map(o => <li key={o.id}>{o.id} — {o.value.enabled === false ? "disabled" : "enabled"}{" "}<MaterialOutlinedButton disabled={busy} onClick={() => toggle(o.id, o.value.enabled === false)}>{o.value.enabled === false ? "Enable" : "Disable"}</MaterialOutlinedButton></li>)}</ul>
-      {discovery && <><h3>Discovered offers</h3>{discovery.disappeared?.length ? <p role="alert">Previously enabled offers no longer discovered: {discovery.disappeared.join(", ")}</p> : null}<ul>{discovery.probe.modelOptions.map(o => <li key={o.value}>{o.name || o.value} ({o.value})</li>)}</ul></>}
-      {discovery && <MaterialSelect label="Discovered model" value={option} onChange={setOption} options={[{ value: "", label: "Choose a model" }, ...discovery.probe.modelOptions.map(o => ({ value: o.value, label: o.name || o.value }))]} />}
+      {discovery && <><h3>Discovered offers</h3>{disappeared.length ? <p role="alert">Previously enabled offers no longer discovered: {disappeared.join(", ")}</p> : null}<ul>{options.map(o => <li key={o.value}>{o.name || o.value} ({o.value})</li>)}</ul></>}
+      {discovery && <MaterialSelect label="Discovered model" value={option} onChange={setOption} options={[{ value: "", label: "Choose a model" }, ...options.map(o => ({ value: o.value, label: o.name || o.value }))]} />}
       <MaterialOutlinedTextField label="Exact model option" value={option} onInput={setOption} />{" "}
       <MaterialOutlinedButton disabled={busy || !option.trim()} onClick={() => run(async () => { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/offers`, { method: "POST", body: { model_option: option } }); setMessage("Offer verified and enabled."); setOption(""); await refreshGraph(); })}>Verify and enable offer</MaterialOutlinedButton>
     </>}
