@@ -9,6 +9,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,20 +17,6 @@ import (
 	"providerbridge/internal/config"
 )
 
-// acpUnpinnedDef builds a legacy unpinned ACP reference for the partition
-// tests: no credential-store identity, no TLS trust anchor.
-func acpUnpinnedDef(runnerID, instance string, version uint64) config.ProviderDef {
-	return config.ProviderDef{Protocol: config.ProtocolACP, ACP: &config.ACPProviderConfig{
-		RunnerID: runnerID, ProfileID: "profile-1",
-		CredentialInstance: instance, CredentialVersion: version, CredentialRevision: 4,
-	}}
-}
-
-// TestACPPendingRevocationFailsClosedBehindUnpinnedSurvivor: while a
-// surviving unpinned legacy provider may still reference the same
-// runner/instance/version, the durable pending revocation must fail closed
-// - no dial, no attempt charge, the row stays listed for operator action -
-// and it completes once the reference is gone.
 func TestACPReconcileRunnersDeduplicatesRunnerIntents(t *testing.T) {
 	fake := newFakeACPRunner()
 	f := enrollACPFixture(t, fake)
@@ -117,9 +104,128 @@ func TestACPStartupRetryQueueChargesOneAttemptPerRound(t *testing.T) {
 	}
 }
 
-// TestACPGraphHookKeepsRemovalIntentBehindUnpinnedSurvivor: when a graph
-// write removes a pinned reference while an unpinned legacy provider
-// survives on the same runner/instance/version, the hook preserves the
-// executable revocation intent (its recorded store proof) - the cleanup
-// knowledge must not be lost - and that intent fails closed at reconcile
-// while the survivor may still reference the credential.
+// TestACPPendingRevocationFailsClosedBehindUnpinnedSurvivor covers graph
+// deletion and its immediate retry, automatic recovery and operator retry.
+func TestACPPendingRevocationFailsClosedBehindUnpinnedSurvivor(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		graphDelete   bool
+		retryPath     string
+		blockedStatus int
+	}{
+		{name: "graph hook and follow-up", graphDelete: true, retryPath: "/acp/reconcile"},
+		{name: "startup reconcile"},
+		{name: "reconcile endpoint", retryPath: "/acp/reconcile", blockedStatus: http.StatusOK},
+		{name: "manual retry", retryPath: "/acp/revocations/retry", blockedStatus: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeACPRunner()
+			dials := &capturedDials{}
+			original := acpSeedReference("127.0.0.1:9", "shared", 1, 4)
+			original.ACP.StoreID, original.ACP.TrustAnchor = fake.storeID, fake.anchor
+			// The legacy reference shares the runner, instance and version,
+			// while its address and graph revision differ.
+			legacy := acpSeedReference("127.0.0.1:10", "shared", 1, 5)
+			f := newFixtureWithOptions(t, fixtureOptions{
+				mutateConfig: func(cfg *config.Config) {
+					cfg.AuthToken = acpTestToken
+					cfg.ProviderDefs["original"] = original
+					cfg.ProviderDefs["legacy"] = legacy
+				},
+				routerOptions: []RouterOption{WithACPStartupRetryBackoff(time.Millisecond), WithACPRunnerFactory(func(_ context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+					dials.mu.Lock()
+					dials.dials = append(dials.dials, acp)
+					dials.mu.Unlock()
+					return fake, nil
+				})},
+			})
+			if tc.graphDelete {
+				revision, err := f.store.CurrentRevision()
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp := f.authRequest(http.MethodDelete, "/config/resources/provider/original?baseRevision="+revision, nil, acpAuthHeader)
+				if resp.Code != http.StatusOK {
+					t.Fatalf("delete pinned reference = %d: %s", resp.Code, resp.Body.String())
+				}
+			} else {
+				// A store commit queues the intent without running the API's
+				// immediate follow-up, as after an interruption.
+				removeACPReferenceFromStore(t, f, "original")
+			}
+
+			rows := pendingRevocationRows(t, f)
+			if len(rows) != 1 {
+				t.Fatalf("durable rows after deleting pinned reference = %+v, want one", rows)
+			}
+			intent := rows[0]
+			target, ok := parseACPRevocationKey(intent.ScopeKey)
+			if want := (acpPendingRevocationTarget{RunnerID: "runner-1", InstanceID: "shared", Version: 1}); !ok || target != want {
+				t.Fatalf("revocation target = %+v, want %+v", target, want)
+			}
+			proof, err := decodeACPTransport(intent.Metadata)
+			if want := acpTransportOf(*original.ACP); err != nil || proof != want {
+				t.Fatalf("recorded transport = %+v, %v, want %+v", proof, err, want)
+			}
+
+			var body any
+			if tc.retryPath == "/acp/revocations/retry" {
+				body = map[string]any{"intent_id": intent.ScopeKey}
+			}
+			retry := func(status int, blocked bool) {
+				t.Helper()
+				if tc.retryPath == "" {
+					f.handler.(*Router).ReconcileACPAtStartup(context.Background())
+					return
+				}
+				resp := f.authRequest(http.MethodPost, tc.retryPath, body, acpAuthHeader)
+				if resp.Code != status || (blocked && !strings.Contains(resp.Body.String(), "an unpinned credential reference prevents safe revocation")) {
+					t.Fatalf("retry with survivor present=%t returned %d: %s", blocked, resp.Code, resp.Body.String())
+				}
+			}
+			if !tc.graphDelete {
+				retry(tc.blockedStatus, true)
+			}
+			if got := dials.snapshot(); len(got) != 0 || fake.revokeDialCount() != 0 {
+				t.Fatalf("retry with a surviving reference made %d runner dials and %d revoke calls", len(got), fake.revokeDialCount())
+			}
+			rows = pendingRevocationRows(t, f)
+			if len(rows) != 1 || rows[0] != intent || rows[0].FailureCount != 0 {
+				t.Fatalf("blocked retry changed, charged or lost the durable intent: %+v", rows)
+			}
+			pending := listPendingRevocations(t, f)
+			if len(pending) != 1 || pending[0].IntentID != intent.ScopeKey || pending[0].Attempts != 0 || pending[0].TransportMissing {
+				t.Fatalf("blocked intent missing from the operator list or changed: %+v", pending)
+			}
+
+			removeACPReferenceFromStore(t, f, "legacy")
+			retry(http.StatusOK, false)
+			if got := dials.snapshot(); len(got) != 1 || got[0] != proof.config() {
+				t.Fatalf("cleanup dials = %+v, want only the original pinned transport", got)
+			}
+			revokes := fake.revokeRequests()
+			if len(revokes) != 1 || revokes[0].InstanceID != target.InstanceID || revokes[0].Version != target.Version ||
+				!revokes[0].MatchGraphRevision || revokes[0].GraphRevision != proof.CredentialRevision {
+				t.Fatalf("cleanup revocations = %+v, want exactly one against the original credential revision", revokes)
+			}
+			// Removing the legacy reference adds its own intent with no
+			// store proof. Only the original pinned intent can complete.
+			pending = listPendingRevocations(t, f)
+			if len(pending) != 1 || pending[0].IntentID == intent.ScopeKey || !pending[0].TransportMissing || pending[0].Attempts != 0 {
+				t.Fatalf("remaining intents after pinned cleanup = %+v, want only the unproven legacy intent", pending)
+			}
+		})
+	}
+}
+
+func removeACPReferenceFromStore(t *testing.T, f *testFixture, key string) {
+	t.Helper()
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg.ProviderDefs, key)
+	if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
+		t.Fatalf("remove %s through the config store: %v", key, err)
+	}
+}
