@@ -397,7 +397,14 @@ candidateLoop:
 		}
 
 		baseURL := pm.ProviderBaseURL(providerKey)
+		keyIdx := -1
+		if pinned, ok := provider.PinnedKeyIndex(request.Context(), providerKey); ok {
+			keyIdx = pinned
+		}
 		apiKey := pm.ProviderAPIKey(providerKey)
+		if keyIdx >= 0 {
+			apiKey = pm.ProviderAPIKeyIndex(providerKey, keyIdx)
+		}
 		if baseURL == "" {
 			if isLast {
 				log.Error("OpenAI provider missing base_url")
@@ -482,6 +489,11 @@ candidateLoop:
 			keyCount = 1 // provider with no split keys: single attempt with the resolved key
 		}
 		startIdx := pm.ActiveKeyIndex(providerKey)
+		if pinned, ok := provider.PinnedKeyIndex(request.Context(), providerKey); ok {
+			// A managed attempt pinned the index its health generation names:
+			// sign this request with exactly that key.
+			startIdx = pinned
+		}
 		// A managed ordered attempt owns retry: one key, no hidden rotation.
 		singleAttempt := provider.IsSingleAttempt(request.Context())
 		var activeBody []byte         // buffered active-key response body (429/402 bodies are small)

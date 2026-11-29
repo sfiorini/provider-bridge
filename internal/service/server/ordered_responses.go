@@ -137,14 +137,15 @@ func (s *Server) serveOrderedResponses(
 			}
 		}
 
-		committed, failure := stage.Finish()
-		if committed && failure != nil {
-			// Bytes already reached the client: no second member may
-			// contribute. Emit the protocol-native failure terminal.
-			writePostCommitFailure(w, failure.Message)
-			return true, failure
+		settled := stage.Finish()
+		if settled.Committed && settled.Failure != nil {
+			// Bytes already reached the client: no second member may contribute.
+			// The staged writer already emitted (or forwarded) the ONE
+			// protocol-native failure terminal, so the coordinator classifies the
+			// attempt as a committed failure and never appends a second one.
+			return true, settled.Failure
 		}
-		return committed, failure
+		return settled.Committed, settled.Failure
 	})
 
 	if orderedErr != nil {
@@ -193,6 +194,10 @@ func (s *Server) renderACPResponses(
 	// The Core request only supplies the inbound-facing context the adapter
 	// needs; ACP admits no tools, so the tool map is empty.
 	coreReq := &format.CoreRequest{Model: req.Model, Stream: true}
+	// Tee the Core events so the outcome remembers the verified usage the
+	// terminal event carried: completion accounting reads the Core report, never
+	// a re-decoded consumer wire.
+	outcome.CoreEvents = teeCoreUsage(outcome.CoreEvents, outcome)
 	streamAny, err := clientStream.FromCoreStream(ctx, coreReq, outcome.CoreEvents)
 	if err != nil {
 		writePostCommitFailure(w, "response rendering failed")
@@ -242,7 +247,8 @@ func (s *Server) renderACPResponses(
 		}
 		record.OpenAIResponse = finalResponse
 		s.writeTrace(record)
-		s.recordACPCompletion(req.Model, outcome, coreUsageFromOpenAIResponse(finalResponse), requestStart)
+		usage, reported := outcome.ReportedUsage()
+		s.recordACPCompletion(req.Model, outcome, usage, reported, requestStart)
 	default:
 		// A failed terminal (or a stream that ended without any terminal after
 		// commit) is a FAILED turn: the trace keeps the failed snapshot the
@@ -291,23 +297,23 @@ func (s *Server) renderACPResponsesCollection(
 		s.writeTrace(record)
 		return
 	}
-	response, _ := rendered.(*openai.Response)
 	record.OpenAIResponse = rendered
 	s.writeTrace(record)
 	writeJSON(w, http.StatusOK, rendered)
-	s.recordACPCompletion(req.Model, outcome, coreUsageFromOpenAIResponse(response), requestStart)
+	usage, reported := outcome.ReportedUsage()
+	s.recordACPCompletion(req.Model, outcome, usage, reported, requestStart)
 }
 
 // recordACPCompletion records one consumer completion for a committed ACP
 // attempt. Measured usage is billed; absent usage is reported as unmeasured and
 // never priced as zero tokens.
-func (s *Server) recordACPCompletion(modelAlias string, outcome *coreUpstreamOutcome, usage format.CoreUsage, requestStart time.Time) {
+func (s *Server) recordACPCompletion(modelAlias string, outcome *coreUpstreamOutcome, usage format.CoreUsage, reported bool, requestStart time.Time) {
 	if outcome == nil {
 		return
 	}
 	// Only a measured report from a trusted provenance is billable: absent usage
-	// and a diagnostic source never become a bill.
-	if outcome.OmitUsage || !usage.Billable() {
+	// and a diagnostic or unverified source never become a bill.
+	if !reported || outcome.OmitUsage || !usage.Billable() {
 		s.onRequestCompleted(modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 			requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "success", "")
 		return
@@ -338,23 +344,6 @@ func acpBillingUsage(usage format.CoreUsage) stats.BillingUsage {
 		ProviderInputTokens:  usage.InputTokens,
 		OutputTokens:         usage.OutputTokens,
 		CacheReadInputTokens: usage.CachedInputTokens,
-	}
-}
-
-// coreUsageFromOpenAIResponse reads the usage a rendered Response reported.
-// Absent usage stays absent: a Response with no usage object measured nothing,
-// and is never accounting input equal to zero tokens.
-func coreUsageFromOpenAIResponse(response *openai.Response) format.CoreUsage {
-	if response == nil || response.Usage == nil {
-		return format.CoreUsage{}
-	}
-	return format.CoreUsage{
-		InputTokens:       response.Usage.InputTokens,
-		OutputTokens:      response.Usage.OutputTokens,
-		TotalTokens:       response.Usage.TotalTokens,
-		CachedInputTokens: response.Usage.InputTokensDetails.CachedTokens,
-		Reported:          true,
-		Source:            format.UsageProvenanceAgentPrompt,
 	}
 }
 

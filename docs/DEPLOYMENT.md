@@ -479,7 +479,11 @@ qualification gate requires (`PB_ACP_QUALIFY_UPSTREAM_CAPTURE`): one JSONL line
 per generated request pairing the request id, the turn id and the provider/model
 the agent actually reached. It is independent evidence precisely because the
 bridge does not write it — the gate refuses a capture file that is the bridge
-log.
+log. A runnable producer ships with the gate:
+`internal/e2e/acpqualification/upstreamcapture` (see
+[docs/ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md#runnable-upstream-capture-producer)).
+Run it as the egress hop in front of the provider endpoint, or implement the same
+one-line-per-generation contract in your proxy.
 
 Do not attach the runner to the default Compose network and do not use
 `network_mode: host`; either turns the container boundary into the only

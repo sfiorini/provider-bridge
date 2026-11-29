@@ -435,3 +435,121 @@ func TestFromCoreStream_EmptyToolCallArgsDoneEmitsNoPartialJson(t *testing.T) {
 		t.Errorf("expected both real args deltas on the wire, got %d; wire: %v", argsDeltas, wire)
 	}
 }
+
+// TestFromCoreResponse_AbsentUsageIsNull pins the absence rule on the Messages
+// wire: a Core response no verified source measured renders `"usage": null`
+// instead of a fabricated all-zero measurement, while a reported all-zero
+// measurement keeps the usage object.
+func TestFromCoreResponse_AbsentUsageIsNull(t *testing.T) {
+	adapter := NewAnthropicClientAdapter(format.CorePluginHooks{}.WithDefaults())
+	base := &format.CoreResponse{
+		ID: "resp_1", Status: "completed", Model: "m",
+		Messages:   []format.CoreMessage{{Role: "assistant", Content: []format.CoreContentBlock{{Type: "text", Text: "hi"}}}},
+		StopReason: "end_turn",
+	}
+	cases := []struct {
+		name      string
+		usage     format.CoreUsage
+		wantNull  bool
+		wantUsage bool
+		// wantCounts is the rendered input_tokens, empty for a measured zero.
+		wantCounts string
+	}{
+		{name: "absent", usage: format.CoreUsage{}, wantNull: true},
+		// A measured all-zero report stays a measurement: a usage OBJECT (the
+		// zero fields are omitempty), never null.
+		{name: "measured zero", usage: format.CoreUsage{Reported: true, Source: format.UsageProvenanceUpstream}, wantUsage: true},
+		{name: "measured", usage: format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream}, wantUsage: true, wantCounts: `"input_tokens":5`},
+	}
+	for _, testCase := range cases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			response := *base
+			response.Usage = testCase.usage
+			out, err := adapter.FromCoreResponse(context.Background(), &response)
+			if err != nil {
+				t.Fatalf("FromCoreResponse: %v", err)
+			}
+			data, err := json.Marshal(out)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if testCase.wantNull && !strings.Contains(string(data), `"usage":null`) {
+				t.Fatalf("absent usage did not render as null: %s", data)
+			}
+			if testCase.wantUsage {
+				if strings.Contains(string(data), `"usage":null`) {
+					t.Fatalf("a measured usage rendered as null: %s", data)
+				}
+				if !strings.Contains(string(data), `"usage":{`) {
+					t.Fatalf("a measured usage rendered no usage object: %s", data)
+				}
+				if testCase.wantCounts != "" && !strings.Contains(string(data), testCase.wantCounts) {
+					t.Fatalf("the measured counts are missing (%s): %s", testCase.wantCounts, data)
+				}
+			}
+		})
+	}
+}
+
+// TestFromCoreStream_AbsentUsageLeavesUsageOffTheStream proves the streaming
+// half: with no verified Core usage the message_start usage is null and the
+// message_delta carries no usage object at all (never a measured zero).
+func TestFromCoreStream_AbsentUsageLeavesUsageOffTheStream(t *testing.T) {
+	adapter := NewAnthropicClientAdapter(format.CorePluginHooks{}.WithDefaults())
+	render := func(usage *format.CoreUsage) []string {
+		events := make(chan format.CoreStreamEvent, 8)
+		events <- format.CoreStreamEvent{Type: format.CoreEventCreated, Model: "m"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockStarted, Index: 0,
+			ContentBlock: &format.CoreContentBlock{Type: "text"}}
+		events <- format.CoreStreamEvent{Type: format.CoreTextDelta, Index: 0, Delta: "hi"}
+		events <- format.CoreStreamEvent{Type: format.CoreContentBlockDone, Index: 0}
+		events <- format.CoreStreamEvent{Type: format.CoreEventCompleted, Status: "completed", StopReason: "end_turn", Usage: usage}
+		close(events)
+		streamAny, err := adapter.FromCoreStream(context.Background(), &format.CoreRequest{Model: "m"}, events)
+		if err != nil {
+			t.Fatalf("FromCoreStream: %v", err)
+		}
+		result, ok := streamAny.(*AnthropicStreamResult)
+		if !ok {
+			t.Fatalf("unexpected stream result type %T", streamAny)
+		}
+		var wire []string
+		for ev := range result.Chan() {
+			data, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			wire = append(wire, string(data))
+		}
+		return wire
+	}
+
+	absent := render(nil)
+	if !strings.Contains(absent[0], `"usage":null`) {
+		t.Fatalf("message_start usage was not null for absent usage: %s", absent[0])
+	}
+	var delta string
+	for _, frame := range absent {
+		if strings.Contains(frame, `"type":"message_delta"`) {
+			delta = frame
+		}
+	}
+	if delta == "" {
+		t.Fatalf("no message_delta frame: %v", absent)
+	}
+	if strings.Contains(delta, `"usage"`) {
+		t.Fatalf("absent usage produced a usage object on message_delta: %s", delta)
+	}
+
+	measured := render(&format.CoreUsage{InputTokens: 5, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream})
+	for _, frame := range measured {
+		if strings.Contains(frame, `"type":"message_delta"`) {
+			if !strings.Contains(frame, `"output_tokens":2`) {
+				t.Fatalf("a measured report lost its counts on message_delta: %s", frame)
+			}
+			return
+		}
+	}
+	t.Fatalf("no message_delta frame with a measured report: %v", measured)
+}

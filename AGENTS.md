@@ -254,6 +254,51 @@ pick the right HTTP client for the provider.
 - Do not trust a change without a **live streaming request in the consumer's
   exact wire shape** (see the verification matrix below).
 
+### 3.6 Ordered routing invariants (do not regress)
+
+`docs/ACP-AND-MODEL-ROUTING-DESIGN.md` is the approved design; these are the
+implementation-level rules every change to `internal/service/server/ordered_*`
+must keep (each has a regression in `ordered_integration_repair_test.go`,
+`ordered_transport_pin_test.go` or `pinnedkey_test.go`):
+
+1. **One published revision per request.** A managed attempt pins the runtime
+   snapshot (manager + config) on its context; endpoint, credential, key pool,
+   feature policy and pricing all read that pin. The lazily-built chat/google
+   client caches are **tagged with the manager they were built from** and only
+   served to reads of that same manager — a warm live cache entry is invisible
+   to a request pinned to an older revision. Build from the pin instead.
+2. **The health scope names the key that actually signed.** Planning pins the
+   API-key rotation index, derives the credential generation from THAT key and
+   binds the index to the attempt context; `runWithRotation`, the chat/google
+   client helpers and the raw Responses key loop all honor the pin. Never
+   re-derive a generation from the live active index.
+3. **Exactly one terminal per committed stream.** `stagedAttemptWriter` gates
+   every frame after the commit too: one success terminal (and nothing after it)
+   or one failure terminal. `completed` followed by `failed`, duplicate failures
+   and a duplicate failure after a forwarded one are all bugs. A committed
+   failure is a FAILED request: one error completion, no `reportSuccess`, and the
+   implicated offer/runner scope cools (never for a downstream disconnect).
+4. **Durable health writes are ordered by version.** Every scope mutation bumps
+   a per-scope version and writes are serialized per scope; a write whose version
+   is superseded is dropped. Without this a late async upsert resurrects state a
+   success already cleared (and a late delete removes a newer report).
+5. **Scope classes decide the aggregate error.** An exclusively quota-cooled
+   wrapper is **429** with the earliest `Retry-After` — a durable quota block is
+   also flagged quarantined, so classify by `scopeKind`, not by the flag. Runner
+   outages cool the unqualified `runner:<id>` scope (every profile it hosts);
+   other exhaustion is 503.
+6. **Usage provenance is a whitelist.** Only `upstream` and `agent-prompt` are
+   billable; an absent or unrecognized source is never a bill. Absent usage is
+   never rendered or recorded as a measured zero (the Anthropic wire renders
+   `usage: null`, a real zero stays an object).
+
+The ACP qualification gate (`internal/e2e/acpqualification`, `-tags=e2e`) is
+opt-in and fails closed. Its independent upstream evidence is produced by the
+shipped `upstreamcapture` proxy, correlated end to end by a `qual-<16 hex>` marker
+the gate embeds in the prompt — never by the bridge log. One gate request may
+generate several times (a tool round trip); the MCP fixture requires at least
+two.
+
 ---
 
 ## 4. Deployment (Docker)

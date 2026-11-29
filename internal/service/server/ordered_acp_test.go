@@ -225,7 +225,7 @@ func defaultACPTurnScript(stream *orderedFakeTurnStream) {
 	stream.terminal(acprunner.TurnResult{
 		Outcome:    acprunner.OutcomeSuccess,
 		StopReason: "end_turn",
-		Usage:      &acprunner.TurnUsage{InputTokens: 11, OutputTokens: 2, TotalTokens: 13, Source: "agent"},
+		Usage:      &acprunner.TurnUsage{InputTokens: 11, OutputTokens: 2, TotalTokens: 13, Source: acprunner.UsageSourceAgentReported},
 		EndedAt:    time.Now().UTC(),
 	})
 }
@@ -1316,10 +1316,24 @@ func TestOrderedACPUnmeasuredUsageIsNotZero(t *testing.T) {
 		t.Fatalf("absent usage fabricated %+v", outcome.CoreResp.Usage)
 	}
 
+	// An UNVERIFIED source is not a measurement: a runner (or a fixture) that
+	// labels its counts with an unrecognized source must never become a bill.
+	unverified, failure := acpCoreOutcomeFor(acprunner.TurnResult{
+		Outcome:    acprunner.OutcomeSuccess,
+		StopReason: "end_turn",
+		Usage:      &acprunner.TurnUsage{InputTokens: 5, OutputTokens: 3, TotalTokens: 8, Source: "agent"},
+	}, member, "qualified", "OK", nil)
+	if failure != nil {
+		t.Fatalf("unverified-source turn reported failure: %+v", failure)
+	}
+	if !unverified.OmitUsage {
+		t.Fatalf("usage from the unrecognized source %q was billed", "agent")
+	}
+
 	measured, failure := acpCoreOutcomeFor(acprunner.TurnResult{
 		Outcome:    acprunner.OutcomeSuccess,
 		StopReason: "end_turn",
-		Usage:      &acprunner.TurnUsage{InputTokens: 5, OutputTokens: 3, TotalTokens: 8},
+		Usage:      &acprunner.TurnUsage{InputTokens: 5, OutputTokens: 3, TotalTokens: 8, Source: acprunner.UsageSourceAgentReported},
 	}, member, "qualified", "OK", nil)
 	if failure != nil {
 		t.Fatalf("measured turn reported failure: %+v", failure)
@@ -1379,7 +1393,7 @@ func TestOrderedACPFailureClassification(t *testing.T) {
 		err  error
 		want failureKind
 	}{
-		{"runner down", &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "down"}, failureTransient},
+		{"runner down", &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "down"}, failureRunner},
 		{"runner unauthorized", &acprunner.Error{Code: acprunner.CodeUnauthorized, Message: "no"}, failureCredential},
 		{"credential store mismatch", errACPRunnerProof, failureCredential},
 		{"dial timeout", context.DeadlineExceeded, failureTransient},
@@ -1557,14 +1571,23 @@ func TestOrderedACPScopesAreCredentialGenerationScoped(t *testing.T) {
 		Runtime:   memberRuntime{ACP: acp, Generation: acpCredentialGeneration(acp)},
 	}
 	scopes := scopesForMember(nil, member)
-	if len(scopes) != 3 {
-		t.Fatalf("scopes = %d, want 3", len(scopes))
+	// Three credential-scoped domains plus the runner-wide one: a crashed or
+	// unreachable runner is unavailable for every profile it hosts, so that
+	// scope must NOT be qualified by one instance's credential generation.
+	if len(scopes) != 4 {
+		t.Fatalf("scopes = %d, want 4 (%+v)", len(scopes), scopes)
 	}
 	generation := acpCredentialGeneration(acp)
 	if generation == "" || generation == "none" {
 		t.Fatalf("generation = %q, want a credential-derived value", generation)
 	}
 	for _, scope := range scopes {
+		if scope.Kind == scopeRunner {
+			if scope.Key != "runner:runner-1" || scope.Generation != "" {
+				t.Fatalf("runner scope = %+v, want the unqualified runner-wide key", scope)
+			}
+			continue
+		}
 		if scope.Generation != generation {
 			t.Fatalf("scope %s generation = %q, want %q", scope.Kind, scope.Generation, generation)
 		}

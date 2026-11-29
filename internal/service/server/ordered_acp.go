@@ -1030,7 +1030,7 @@ func (e *acpMemberExecutor) collectTurn(ctx context.Context, stream acpTurnStrea
 			}
 			terminal := *event.Terminal
 			usage = mergeACPTurnUsage(usage, terminal.Usage, model)
-			logACPTurnResult(terminal, model, correlation)
+			logACPTurnResult(terminal, model, correlation, member.Runtime.ACP, member.Runtime.Generation)
 			return acpCoreOutcomeFor(terminal, member, model, text.String(), usage)
 		}
 	}
@@ -1135,7 +1135,7 @@ func (e *acpMemberExecutor) streamTurn(ctx context.Context, client acpTurnClient
 			// cancel, whatever happens while rendering it.
 			terminalSeen = true
 			usage = mergeACPTurnUsage(usage, terminal.Usage, model)
-			logACPTurnResult(terminal, model, correlation)
+			logACPTurnResult(terminal, model, correlation, member.Runtime.ACP, member.Runtime.Generation)
 			// Publish provenance before the terminal frame: an absent report must
 			// reach accounting as absent, a reported zero as a measurement.
 			outcome.OmitUsage = usage == nil || !usage.Reported
@@ -1280,9 +1280,12 @@ func acpTerminalMessage(terminal acprunner.TurnResult) string {
 
 // logACPTurnResult records the single terminal outcome of one runner turn,
 // correlated to the consumer request that caused it and to the turn the runner
-// acknowledged. Usage is reported by PRESENCE and provenance, never as values
-// that could be mistaken for a measured zero.
-func logACPTurnResult(terminal acprunner.TurnResult, model string, correlation string) {
+// acknowledged. It repeats the DISPATCH coordinates the runner terminal does not
+// carry (runner identity, credential generation) so the terminal line names the
+// same runtime the dispatch and acknowledgement named, and the runner generation
+// the acknowledgement reported. Usage is reported by PRESENCE and provenance,
+// never as values that could be mistaken for a measured zero.
+func logACPTurnResult(terminal acprunner.TurnResult, model string, correlation string, acp *config.ACPProviderConfig, credentialGeneration string) {
 	usageSource := "none"
 	if terminal.Usage != nil {
 		usageSource = terminal.Usage.Source
@@ -1290,13 +1293,19 @@ func logACPTurnResult(terminal acprunner.TurnResult, model string, correlation s
 			usageSource = "unknown"
 		}
 	}
+	runnerID := ""
+	if acp != nil {
+		runnerID = acp.RunnerID
+	}
 	slog.Default().Info("acp turn result",
 		"request_model", model,
 		"request_id", correlation,
 		"turn_id", terminal.TurnID,
 		"outcome", terminal.Outcome,
 		"stop_reason", terminal.StopReason,
+		"runner_id", runnerID,
 		"runner_generation", terminal.RunnerGeneration,
+		"credential_generation", credentialGeneration,
 		"profile_id", terminal.ProfileID,
 		"instance_id", terminal.InstanceID,
 		"credential_version", terminal.CredentialVersion,
@@ -1419,7 +1428,7 @@ func classifyACPDialFailure(err error) *attemptFailure {
 	}
 	// A runner that is down, restarting or unreachable affects its profiles;
 	// the next eligible member may still serve.
-	return &attemptFailure{Kind: failureTransient, Message: err.Error()}
+	return &attemptFailure{Kind: failureRunner, Message: err.Error()}
 }
 
 // acpStartConfirmedPrePrompt reports whether a turn/start failure provably

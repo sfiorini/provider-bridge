@@ -373,6 +373,16 @@ func convertToolResultContent(content any) []format.CoreContentBlock {
 // FromCoreResponse — CoreResponse → anthropic.MessageResponse
 // ============================================================================
 
+// inboundUsage renders the wire usage of a Core report. Absent usage is
+// rendered as null instead of an all-zero measurement: the bridge never claims
+// a count no verified source reported.
+func inboundUsage(usage format.CoreUsage) Usage {
+	if !usage.Present() {
+		return Usage{Absent: true}
+	}
+	return Usage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens}
+}
+
 // FromCoreResponse converts a Core response to the Anthropic Messages
 // non-streaming response shape.
 func (a *AnthropicClientAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreResponse) (any, error) {
@@ -390,10 +400,7 @@ func (a *AnthropicClientAdapter) FromCoreResponse(ctx context.Context, resp *for
 		Model:        resp.Model,
 		Content:      []ContentBlock{},
 		StopSequence: "",
-		Usage: Usage{
-			InputTokens:  resp.Usage.InputTokens,
-			OutputTokens: resp.Usage.OutputTokens,
-		},
+		Usage:        inboundUsage(resp.Usage),
 	}
 
 	hasToolUse := false
@@ -576,6 +583,10 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 	deltaEmitted := false // message_delta with stop_reason emitted
 	var pendingStopReason string
 	inputTokens := 0
+	// usageSeen records that a verified Core source reported usage, so a
+	// message_delta either carries a measurement or omits usage entirely — it
+	// never fabricates an all-zero measurement.
+	usageSeen := false
 
 	for event := range events {
 		if a.hooks.OnStreamEvent(ctx, event) {
@@ -597,7 +608,8 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 						Role:    "assistant",
 						Model:   model,
 						Content: []ContentBlock{},
-						Usage:   Usage{InputTokens: 0, OutputTokens: 0},
+						// Nothing is measured yet: the usage is absent, not zero.
+						Usage: Usage{Absent: true},
 					},
 				})
 			}
@@ -610,7 +622,8 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 					Message: &MessageResponse{
 						ID: msgID, Type: "message", Role: "assistant", Model: model,
 						Content: []ContentBlock{},
-						Usage:   Usage{InputTokens: 0, OutputTokens: 0},
+						// Nothing is measured yet: the usage is absent, not zero.
+						Usage: Usage{Absent: true},
 					},
 				})
 			}
@@ -706,7 +719,8 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 			if event.StopReason != "" {
 				pendingStopReason = event.StopReason
 			}
-			if event.Usage != nil {
+			if event.Usage != nil && event.Usage.Present() {
+				usageSeen = true
 				if event.Usage.InputTokens > 0 {
 					inputTokens = event.Usage.InputTokens
 				}
@@ -715,14 +729,18 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 			// output usage as soon as they are known.
 			if pendingStopReason != "" && !deltaEmitted {
 				deltaEmitted = true
-				usage := Usage{InputTokens: inputTokens}
-				if event.Usage != nil {
-					usage.OutputTokens = event.Usage.OutputTokens
+				var usage *Usage
+				if usageSeen {
+					measured := Usage{InputTokens: inputTokens}
+					if event.Usage != nil {
+						measured.OutputTokens = event.Usage.OutputTokens
+					}
+					usage = &measured
 				}
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(pendingStopReason, "", false)},
-					Usage: &usage,
+					Usage: usage,
 				})
 			}
 
@@ -738,17 +756,24 @@ func (a *AnthropicClientAdapter) anthropicStreamLoop(
 				if stop == "" {
 					stop = "end_turn"
 				}
-				usage := Usage{}
-				if event.Usage != nil {
-					usage.OutputTokens = event.Usage.OutputTokens
+				if event.Usage != nil && event.Usage.Present() {
+					usageSeen = true
 					if event.Usage.InputTokens > 0 {
 						inputTokens = event.Usage.InputTokens
 					}
 				}
+				var usage *Usage
+				if usageSeen {
+					measured := Usage{InputTokens: inputTokens}
+					if event.Usage != nil {
+						measured.OutputTokens = event.Usage.OutputTokens
+					}
+					usage = &measured
+				}
 				send(StreamEvent{
 					Type:  "message_delta",
 					Delta: StreamDelta{StopReason: inboundStopReason(stop, "", false)},
-					Usage: &usage,
+					Usage: usage,
 				})
 			}
 			send(StreamEvent{Type: "message_stop"})

@@ -338,8 +338,11 @@ ACP member served, the gate requires:
   evidence of model selection);
 - terminal coordinates — runner id, profile, instance, credential version, model
   option, runner generation — that repeat the dispatch exactly;
-- exactly one line in `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` for the request, naming
-  the qualified `provider/model` and, when present, the same `turn_id`.
+- at least one line in `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` for the request, EVERY
+  one of them naming the qualified `provider/model` and, when present, the same
+  `turn_id`. A turn may generate more than once (a tool round trip is a second
+  model request); the MCP fixture therefore requires at least TWO generations
+  correlated to that request, which one generation can never prove.
 
 For a request that must not reach an agent (native rejections, `count_tokens`,
 HTTP-served members of a mixed wrapper), it requires ZERO turns, ZERO upstream
@@ -353,6 +356,20 @@ The MCP nonce must appear in the DECODED assistant message content of the served
 answer (a raw substring match would accept an echo in an unrelated field), the
 prompt must not contain it, and exactly one new fixture invocation must exist.
 
+The matrix also refuses the request features an ACP turn cannot represent, before
+any turn and before any upstream work: Responses `tools`, `instructions`
+(system role) and `previous_response_id`, Chat `tools`, a `system` role message
+and tool-call/tool-result history. Each must be a native 400 naming the field,
+with zero turns and zero upstream captures — silently dropping such a field would
+answer a different request than the caller sent.
+
+Served Messages requests (the mixed wrapper's HTTP member and the plain HTTP
+model) are validated natively, not by status alone: typed `message` object with
+the `msg_` id type, assistant role, `text` content blocks, a mapped `stop_reason`,
+and `usage` that is either a measured object or explicit `null`; streaming
+requires `message_start` (typed id, public model), `message_delta` with a stop
+reason and a final `message_stop`.
+
 ### Required coordinates
 
 | Variable | Meaning |
@@ -364,7 +381,7 @@ prompt must not contain it, and exactly one new fixture invocation must exist.
 | `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
 | `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to, in `provider/model` form (the gate splits it to check independent upstream evidence) |
 | `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
-| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress (the runner's egress proxy or the runner itself), one line per generated request: `{"request_id","turn_id","provider","model"}`. It must not be the bridge log: it is the independent record of which provider/model generated each answer |
+| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress — use the shipped producer below, never the bridge log. One line per generated request: `{"request_id","turn_id","provider","model","path","at"}`. It is the independent record of which provider/model generated each answer |
 | `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | the fixture's **evidence** endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}`. It requires the bearer token below and should be a private address the agent cannot reach |
 | `PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN` | the evidence bearer token (`PB_MCP_FIXTURE_EVIDENCE_TOKEN` on the fixture). The gate first proves an unauthenticated read is refused |
 | `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt that asks for the tool's output and contains **no** nonce |
@@ -397,10 +414,11 @@ member.
   `response.in_progress`, item lifecycle before the deltas, deltas that add up to
   the terminal `output_text`, typed `output_text` content parts, exactly one
   `response.completed`, and the requested public model on every frame.
-- **Chat Completions** collected and streaming: stable chunk identity, one role
-  chunk, one finish chunk, a usage-only final chunk with an empty `choices` array
-  after the finish (the fixture asks for `include_usage`), then `[DONE]`, and no
-  `tool_calls` leaking agent traffic.
+- **Chat Completions** collected and streaming: the `chatcmpl-` id type, stable
+  chunk identity, one role chunk, one finish chunk, at most one usage-only chunk
+  with an empty `choices` array after the finish when the agent measured usage
+  (absent usage is omitted, never rendered as a fabricated zero), then `[DONE]`,
+  and no `tool_calls` leaking agent traffic.
 - **Chat stream typing**: every chunk carries `object`, `created` and a stable
   `id`, the single choice has `index` 0, the usage-only chunk carries numeric
   `prompt_tokens`/`completion_tokens`/`total_tokens`, and `[DONE]` is last.
@@ -417,7 +435,11 @@ member.
   - `msg="acp turn started"` — the runner acknowledgement, adding
     `runner_generation` and the `applied_model_option` the agent reported;
   - `msg="acp turn result"` — the single terminal outcome with `outcome`,
-    `stop_reason`, `usage_reported` and `usage_source`.
+    `stop_reason`, `runner_id`, `runner_generation`, `credential_generation`,
+    `profile_id`, `instance_id`, `credential_version`, `model_option`,
+    `usage_reported` and `usage_source`. The terminal repeats the dispatch
+    coordinates the runner terminal does not carry, and its runner generation
+    must equal the acknowledgement's.
 
   The gate joins those lines per `turn_id`, requires the request id to match on
   all three, and then asserts **per request** that a served request produced
@@ -440,6 +462,35 @@ member.
 
 Every request, redacted body, dispatch record and digest is written to the
 evidence directory, including `summary.json`.
+
+### Runnable upstream capture producer
+
+`PB_ACP_QUALIFY_UPSTREAM_CAPTURE` is written by
+`internal/e2e/acpqualification/upstreamcapture`, a small reverse proxy that sits
+in front of the agent's vendor endpoint. Nothing else in this repository writes
+it, and the gate refuses a path that is also the bridge log.
+
+    go build -o /tmp/pb-upstream ./internal/e2e/acpqualification/upstreamcapture
+    /tmp/pb-upstream \
+      -addr 127.0.0.1:8940 \
+      -upstream https://<vendor-endpoint> \
+      -provider <provider-label> \
+      -out /var/log/pb-upstream-capture.jsonl
+
+Point the agent's provider base URL (the endpoint its vendor SDK calls) at
+`http://127.0.0.1:8940` so the agent's egress traverses the proxy, and give the
+gate the same file.
+
+Correlation is end to end and needs no cooperation from the bridge: the gate
+embeds a unique `qual-<16 hex>` token in the prompt of every fixture request,
+the agent forwards that prompt upstream, and the proxy recovers the token from
+the request body (or from `-header <name>` when a deployment propagates request
+ids itself). A request without a token, without a parseable `model`, on a
+non-generating path, or whose upstream answer was not 2xx is forwarded and NOT
+recorded — an unattributable request must never look like evidence. Because a
+tool round trip issues a second model request, one gate request can legitimately
+produce several lines with the same `request_id`; the proxy appends one line per
+generation.
 
 ### Runnable MCP fixture
 

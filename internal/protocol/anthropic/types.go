@@ -128,6 +128,20 @@ type Usage struct {
 	// all-zero report, and the bridge would bill an absent report as zero
 	// tokens. It is never serialized: it is not part of the Anthropic wire.
 	Reported bool `json:"-"`
+	// Absent marks a usage the BRIDGE renders as absent because no verified
+	// source reported counts. It serializes as JSON null, never as a
+	// fabricated all-zero measurement, and is not part of the count fields.
+	Absent bool `json:"-"`
+}
+
+// MarshalJSON renders an absent usage as null. A usage with counts keeps the
+// exact Anthropic wire shape.
+func (u Usage) MarshalJSON() ([]byte, error) {
+	if u.Absent {
+		return []byte("null"), nil
+	}
+	type usageAlias Usage
+	return json.Marshal(usageAlias(u))
 }
 
 // UnmarshalJSON decodes a usage object and marks it as reported. A missing

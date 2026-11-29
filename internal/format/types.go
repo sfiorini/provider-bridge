@@ -240,15 +240,23 @@ const UsageProvenanceUpstream = "upstream"
 // diagnostic: it is logged and never billed.
 const UsageProvenanceAgentContext = "agent-context"
 
-// Billable reports whether these counts may be billed: absent usage, and usage
-// whose known provenance is diagnostic (the agent's context-window occupancy),
-// are never billable. A reported all-zero measurement from a trusted source
-// stays billable as the zero it was measured to be.
+// Billable reports whether these counts may be billed. Only a measured report
+// from a TRUSTED provenance is: absent usage, the agent's context-window
+// occupancy (diagnostic) and any unknown or unlabelled source are never
+// billable. A reported all-zero measurement from a trusted source stays billable
+// as the zero it was measured to be.
 func (u *CoreUsage) Billable() bool {
-	if !u.Present() {
+	if u == nil || !u.Present() {
 		return false
 	}
-	return u.Source != UsageProvenanceAgentContext
+	switch u.Source {
+	case UsageProvenanceUpstream, UsageProvenanceAgentPrompt:
+		return true
+	default:
+		// "" and any unrecognized label is an unverified source: it may be
+		// diagnostic, estimated or synthesized, so it never becomes a bill.
+		return false
+	}
 }
 
 // ============================================================================

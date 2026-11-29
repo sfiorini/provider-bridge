@@ -100,6 +100,10 @@ const (
 	// scopeProvider is one provider key: credentials rejected by the
 	// upstream (401/403) quarantine here.
 	scopeProvider scopeKind = "provider"
+	// scopeRunner is one ACP runner: an unreachable or crashed runner cools
+	// here, so every profile it hosts skips together instead of each offer
+	// rediscovering the outage.
+	scopeRunner scopeKind = "runner"
 )
 
 // healthScope is one namespaced availability domain.
@@ -169,13 +173,34 @@ func quotaScope(c provider.ProviderCandidate, generation string) healthScope {
 	return healthScope{Kind: scopeQuota, Key: "quota:" + c.ProviderKey + ":" + generation, Generation: generation}
 }
 
+// runnerScope returns the availability domain of one ACP runner. It is
+// deliberately NOT credential-scoped: a crashed, restarting or unreachable
+// runner is unavailable for every profile and instance it hosts, whatever
+// credential generation each of them holds, and rotation must not hide that.
+func runnerScope(runnerID string) healthScope {
+	return healthScope{Kind: scopeRunner, Key: "runner:" + runnerID}
+}
+
 // credentialGeneration derives a short, non-reversible identifier for the
 // provider's active credential. Rotation therefore produces a new scope key and
 // immediately recovers from a quota block scoped to the old credential.
 func credentialGeneration(pm *provider.ProviderManager, providerKey string) string {
+	return credentialGenerationAt(pm, providerKey, -1)
+}
+
+// credentialGenerationAt derives the credential generation of the API key at one
+// rotation index (-1 = the provider's active index). A managed attempt pins the
+// index it will actually use, so the recorded generation names the key that
+// signed the request rather than whichever key happened to be active when the
+// scope was derived.
+func credentialGenerationAt(pm *provider.ProviderManager, providerKey string, idx int) string {
 	key := ""
 	if pm != nil {
-		key = pm.ProviderAPIKey(providerKey)
+		if idx >= 0 {
+			key = pm.ProviderAPIKeyIndex(providerKey, idx)
+		} else {
+			key = pm.ProviderAPIKey(providerKey)
+		}
 	}
 	if key == "" {
 		return "none"
@@ -196,7 +221,13 @@ func scopesForGeneration(c provider.ProviderCandidate, generation string) []heal
 // generation of the manager it was resolved from (the pinned snapshot manager
 // for a managed request).
 func scopesForCandidate(pm *provider.ProviderManager, c provider.ProviderCandidate) []healthScope {
-	return scopesForGeneration(c, credentialGeneration(pm, c.ProviderKey))
+	return scopesForCandidateAt(pm, c, -1)
+}
+
+// scopesForCandidateAt returns the scopes of one HTTP candidate scoped to the
+// API key at one rotation index (-1 = active).
+func scopesForCandidateAt(pm *provider.ProviderManager, c provider.ProviderCandidate, idx int) []healthScope {
+	return scopesForGeneration(c, credentialGenerationAt(pm, c.ProviderKey, idx))
 }
 
 // acpCredentialGeneration derives the health generation of one pinned ACP
@@ -216,16 +247,25 @@ func acpCredentialGeneration(acp *config.ACPProviderConfig) string {
 // scopesForMember returns the health scopes of one planned member. A member
 // whose runtime was pinned at plan time scopes its state to that exact
 // generation, so a graph commit or a credential rotation during the request
-// cannot inherit or clear another generation's cooldown.
+// cannot inherit or clear another generation's cooldown. A member on a runner
+// also carries the runner scope: a crashed or unreachable runner affects every
+// profile it hosts, not just the offer this attempt happened to address.
 func scopesForMember(pm *provider.ProviderManager, member attemptMember) []healthScope {
 	if member.Runtime.ACP == nil {
-		return scopesForCandidate(pm, member.Candidate)
+		if member.Runtime.Generation != "" {
+			return scopesForGeneration(member.Candidate, member.Runtime.Generation)
+		}
+		return scopesForCandidateAt(pm, member.Candidate, member.Runtime.keyIndex())
 	}
 	generation := member.Runtime.Generation
 	if generation == "" {
 		generation = acpCredentialGeneration(member.Runtime.ACP)
 	}
-	return scopesForGeneration(member.Candidate, generation)
+	scopes := scopesForGeneration(member.Candidate, generation)
+	if runner := member.Runtime.ACP.RunnerID; runner != "" {
+		scopes = append(scopes, runnerScope(runner))
+	}
+	return scopes
 }
 
 // ============================================================================
@@ -286,23 +326,48 @@ type admission struct {
 
 // orderedHealth tracks durable quota/quarantine state and ephemeral transport
 // cooldowns, and serializes half-open probes per scope.
+//
+// Durable writes are ASYNCHRONOUS and therefore reorderable: an upsert captured
+// before a success cleared the scope could otherwise land after the delete and
+// resurrect a cooldown the in-memory state already dropped. Every in-memory
+// change to a scope therefore bumps a per-scope version, and each durable write
+// carries the version it was captured at. Writes for one scope are serialized,
+// and a write whose version is no longer current is discarded — a late upsert
+// can never resurrect cleared state, and a late delete can never remove a newer
+// report.
 type orderedHealth struct {
 	mu      sync.Mutex
 	entries map[string]*healthEntry
 	leases  map[string]*healthLease
-	now     func() time.Time
-	jitter  func(time.Duration) time.Duration
-	durable store.OperationalStateStore
-	log     *slog.Logger
+	// versions is the monotonic per-scope change counter that orders durable
+	// writes. Keys are bounded by the scope-key space (provider/model pairs and
+	// their generations).
+	versions map[string]uint64
+	now      func() time.Time
+	jitter   func(time.Duration) time.Duration
+	durable  store.OperationalStateStore
+	log      *slog.Logger
+}
+
+// healthWriteMutexes serializes durable writes per scope key. It is package
+// level because health registries are rebuilt on restart and the ordering
+// guarantee must hold across instances sharing the store.
+var healthWriteMutexes sync.Map // scopeKey -> *sync.Mutex
+
+// healthWriteMutex returns the write serialization mutex for one scope.
+func healthWriteMutex(scopeKey string) *sync.Mutex {
+	mu, _ := healthWriteMutexes.LoadOrStore(scopeKey, &sync.Mutex{})
+	return mu.(*sync.Mutex)
 }
 
 // newOrderedHealth builds an empty registry. durable may be nil (tests, or a
 // deployment without persistence).
 func newOrderedHealth(durable store.OperationalStateStore) *orderedHealth {
 	return &orderedHealth{
-		entries: make(map[string]*healthEntry),
-		leases:  make(map[string]*healthLease),
-		now:     time.Now,
+		entries:  make(map[string]*healthEntry),
+		leases:   make(map[string]*healthLease),
+		versions: make(map[string]uint64),
+		now:      time.Now,
 		jitter: func(base time.Duration) time.Duration {
 			if base <= 0 {
 				return 0
@@ -364,7 +429,8 @@ func (h *orderedHealth) admit(scope healthScope, owner string) admission {
 		// apply to this credential.
 		delete(h.entries, scope.Key)
 		delete(h.leases, scope.Key)
-		h.persistDelete(scope.Key)
+		version := h.bumpVersionLocked(scope.Key)
+		h.persistDelete(scope.Key, version)
 		return admission{Allowed: true}
 	}
 	if entry.CoolUntil.After(now) {
@@ -434,8 +500,9 @@ func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
 			// Someone else holds the current probe: clear the counters but keep
 			// its lease.
 			delete(h.entries, scope.Key)
+			version := h.bumpVersionLocked(scope.Key)
 			h.mu.Unlock()
-			h.persistDelete(scope.Key)
+			h.persistDelete(scope.Key, version)
 			return
 		}
 	}
@@ -448,8 +515,9 @@ func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
 	}
 	delete(h.entries, scope.Key)
 	delete(h.leases, scope.Key)
+	version := h.bumpVersionLocked(scope.Key)
 	h.mu.Unlock()
-	h.persistDelete(scope.Key)
+	h.persistDelete(scope.Key, version)
 }
 
 // reportQuota cools a quota scope. A hint (upstream Retry-After) wins; without
@@ -523,16 +591,36 @@ func (h *orderedHealth) reportBlock(scope healthScope, hint time.Duration, reaso
 	}
 	entry.CoolUntil = now.Add(cooldown)
 	snapshot := *entry
+	version := h.bumpVersionLocked(scope.Key)
 	h.mu.Unlock()
 
 	if durable || scope.Kind == scopeQuota {
-		h.persist(scope, snapshot)
+		h.persist(scope, snapshot, version)
 	}
 	return cooldown
 }
 
-// persist writes a durable row (best-effort).
-func (h *orderedHealth) persist(scope healthScope, entry healthEntry) {
+// bumpVersionLocked advances a scope's durable-write version. The caller holds
+// h.mu.
+func (h *orderedHealth) bumpVersionLocked(scopeKey string) uint64 {
+	if h.versions == nil {
+		h.versions = make(map[string]uint64)
+	}
+	h.versions[scopeKey]++
+	return h.versions[scopeKey]
+}
+
+// versionCurrent reports whether version is still the newest change for a scope.
+func (h *orderedHealth) versionCurrent(scopeKey string, version uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.versions[scopeKey] == version
+}
+
+// persist writes a durable row (best-effort), at the version the state change
+// captured. A write for a superseded version is dropped instead of resurrecting
+// state the in-memory registry already cleared.
+func (h *orderedHealth) persist(scope healthScope, entry healthEntry, version uint64) {
 	if h.durable == nil {
 		return
 	}
@@ -549,6 +637,14 @@ func (h *orderedHealth) persist(scope healthScope, entry healthEntry) {
 		row.CoolUntilMillis = entry.CoolUntil.UnixMilli()
 	}
 	go func() {
+		writeMu := healthWriteMutex(scope.Key)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if !h.versionCurrent(scope.Key, version) {
+			h.log.Debug("ordered attempt health: superseded durable write dropped",
+				"scope", scope.Key, "version", version)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.durable.UpsertOperationalState(ctx, row); err != nil {
@@ -557,12 +653,22 @@ func (h *orderedHealth) persist(scope healthScope, entry healthEntry) {
 	}()
 }
 
-// persistDelete removes a durable row (best-effort).
-func (h *orderedHealth) persistDelete(scopeKey string) {
+// persistDelete removes a durable row (best-effort) at the version that cleared
+// the scope. A delete for a superseded version is dropped: a newer report for
+// the same scope must survive it.
+func (h *orderedHealth) persistDelete(scopeKey string, version uint64) {
 	if h.durable == nil {
 		return
 	}
 	go func() {
+		writeMu := healthWriteMutex(scopeKey)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if !h.versionCurrent(scopeKey, version) {
+			h.log.Debug("ordered attempt health: superseded durable delete dropped",
+				"scope", scopeKey, "version", version)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.durable.DeleteOperationalState(ctx, scopeKey); err != nil {
@@ -693,13 +799,27 @@ type memberRuntime struct {
 	// ACP is a copy of the provider's durable runner/profile/credential
 	// reference, taken once at plan time.
 	ACP *config.ACPProviderConfig
-	// Generation is the health-scope generation of the pinned credential.
+	// Generation is the health-scope generation of the pinned credential. For an
+	// HTTP member it is the generation of the API key at KeyIndex.
 	Generation string
+	// KeyIndex is the API-key rotation index this attempt pinned at plan time
+	// (nil = not pinned, use the provider's active index). Execution signs the
+	// request with exactly this key, so the health generation and the wire agree.
+	KeyIndex *int
 	// Unusable reports that the pinned reference cannot serve at all (no
 	// profile, no bound credential generation, no runner identity) and
 	// classifies the failure execution must report. ACP is nil in that case.
 	Unusable     string
 	UnusableKind failureKind
+}
+
+// keyIndex returns the pinned rotation index, or -1 when the attempt did not pin
+// one.
+func (r memberRuntime) keyIndex() int {
+	if r.KeyIndex == nil {
+		return -1
+	}
+	return *r.KeyIndex
 }
 
 // ineligibleMember records a member skipped before dispatch, with the reason.
@@ -820,6 +940,18 @@ func (s *Server) planOrderedAttempt(snap *runtime.ConfigSnapshot, inbound inboun
 		}
 		if resolver, ok := s.memberExecutorFor(candidate.Protocol).(orderedMemberRuntimeResolver); ok {
 			member.Runtime = resolver.PinMemberRuntime(snap, candidate)
+		}
+		if member.Runtime.ACP == nil {
+			// An HTTP member has no extension runtime, but its credential
+			// generation is just as immutable: pin the API-key rotation index
+			// here, derive the health generation from THAT key, and hand the
+			// index to execution. A concurrent rotation therefore cannot make
+			// the attempt send one key while its cooldown names another.
+			if pm := snapshotManager(snap); pm != nil {
+				idx := pm.ActiveKeyIndex(candidate.ProviderKey)
+				member.Runtime.KeyIndex = &idx
+				member.Runtime.Generation = credentialGenerationAt(pm, candidate.ProviderKey, idx)
+			}
 		}
 		reason := s.memberIneligibility(inbound, member, opts)
 		if reason == "" && opts.PreviousResponseID != "" {
@@ -972,6 +1104,18 @@ func (st *attemptState) capture(record completionRecord) {
 	st.completion = &record
 }
 
+// failCompletion reclassifies the captured completion of a committed attempt
+// whose stream failed afterwards. The consumer received an error terminal, so
+// accounting, plugin hooks and usage records must see an error — a completion
+// captured as "success" before the truncation was detected must never survive.
+func (st *attemptState) failCompletion(failure *attemptFailure) {
+	if st.completion == nil || failure == nil {
+		return
+	}
+	st.completion.Status = "error"
+	st.completion.Error = failure.Message
+}
+
 // flushCompletion emits the captured completion for a committed attempt.
 func (st *attemptState) flushCompletion(s *Server) {
 	if st.completion == nil {
@@ -1062,6 +1206,10 @@ const (
 	// failureInternal is a bridge-side failure (conversion, configuration):
 	// terminal 502 unless nothing was written and a sibling can serve.
 	failureInternal
+	// failureRunner is an ACP runner that is down, restarting or unreachable:
+	// replay-safe (no prompt was dispatched) but attributable to the RUNNER, so
+	// its whole profile set cools instead of one offer at a time.
+	failureRunner
 )
 
 // attemptFailure is one classified failed attempt.
@@ -1070,12 +1218,16 @@ type attemptFailure struct {
 	Status     int
 	Message    string
 	RetryAfter time.Duration
+	// ClientGone marks a failure caused by the consumer connection going away.
+	// Committed output cannot be retried and a downstream disconnect must never
+	// penalize member health, so the coordinator records it without a cooldown.
+	ClientGone bool
 }
 
 // retryable reports whether another member may serve the request.
 func (f *attemptFailure) retryable() bool {
 	switch f.Kind {
-	case failureTransient, failureQuota, failureCredential, failureModelMissing, failureInternal:
+	case failureTransient, failureQuota, failureCredential, failureModelMissing, failureInternal, failureRunner:
 		return true
 	default:
 		return false
@@ -1175,10 +1327,41 @@ func (e *orderedError) retryAfterSeconds() string {
 	return strconv.FormatInt(seconds, 10)
 }
 
-// orderedOutcome is the result of a successful coordination.
+// orderedOutcome is the result of a coordination that committed output.
 type orderedOutcome struct {
 	Member    attemptMember
 	Committed bool
+	// Failed reports a committed attempt whose stream ended in a failure. The
+	// consumer received the protocol-native terminal and accounting recorded an
+	// error, never a success.
+	Failed  bool
+	Failure *attemptFailure
+}
+
+// reportCommittedFailureHealth records the health of a committed attempt that
+// failed afterwards. Only a scope the failure implicates cools: the offer always
+// (a truncated stream or a 5xx body is the upstream's fault), and the runner
+// when the failure is a runner outage. A success is never reported: nothing
+// clears a cooldown for an attempt the consumer saw fail.
+func reportCommittedFailureHealth(rt *orderedRuntime, scopes []healthScope, member attemptMember, failure *attemptFailure) {
+	if failure == nil {
+		return
+	}
+	if failure.Kind == failureRunner {
+		if runner, ok := scopeForKind(scopes, scopeRunner); ok {
+			cool := rt.health.reportTransient(runner, failure.RetryAfter, failure.Message)
+			slog.Default().Warn("ordered attempt: committed runner failure cooled the runner scope",
+				"runner", strings.TrimPrefix(runner.Key, "runner:"),
+				"provider", member.Candidate.ProviderKey, "cooldown", cool, "reason", failure.Message)
+		}
+	}
+	if offer, ok := scopeForKind(scopes, scopeOffer); ok {
+		cool := rt.health.reportTransient(offer, failure.RetryAfter, failure.Message)
+		slog.Default().Warn("ordered attempt: committed failure cooled the offer scope",
+			"provider", member.Candidate.ProviderKey, "model_slug", member.Candidate.ModelSlug,
+			"scope", offer.Key, "credential_generation", offer.Generation,
+			"cooldown", cool, "reason", failure.Message)
+	}
 }
 
 // ============================================================================
@@ -1274,16 +1457,20 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				for _, held := range admittedScopes {
 					rt.health.release(held, owner)
 				}
-				if decision.Quarantined || scope.Kind == scopeProvider || scope.Kind == scopeOffer {
-					skippedOther++
-					otherWaits = append(otherWaits, decision.RetryAfter)
-					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (%s cooling)",
-						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, scope.Kind))
-				} else {
+				if scope.Kind == scopeQuota {
+					// The SCOPE CLASS decides the aggregate error, not the quarantine
+					// flag: a quota block is durable and therefore quarantined, but
+					// "every member is rate limited" must stay a 429 with the
+					// earliest Retry-After, never a 503.
 					skippedQuota++
 					quotaWaits = append(quotaWaits, decision.RetryAfter)
 					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (quota cooling)",
 						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug))
+				} else {
+					skippedOther++
+					otherWaits = append(otherWaits, decision.RetryAfter)
+					diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s skipped (%s cooling)",
+						member.Ordinal, candidate.ProviderKey, candidate.ModelSlug, scope.Kind))
 				}
 				break
 			}
@@ -1308,6 +1495,13 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		// A reload (or credential rotation) landing mid-request can therefore
 		// not swap the upstream endpoint, key or price under a served attempt.
 		attemptCtx = withPinnedRuntime(attemptCtx, plan.Snapshot, pm)
+		// Pin the exact API key the plan derived this attempt's health
+		// generation from: every client helper and rotation path reads it, so
+		// the credential that signs the request is the credential the scope
+		// names.
+		if idx := member.Runtime.keyIndex(); idx >= 0 {
+			attemptCtx = provider.WithPinnedKeyIndex(attemptCtx, candidate.ProviderKey, idx)
+		}
 		// A member attempt never performs a nested retry of its own.
 		attemptCtx = provider.WithSingleAttempt(attemptCtx)
 
@@ -1321,6 +1515,24 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		}
 
 		if committed {
+			if failure != nil {
+				// A committed attempt that failed afterwards is a FAILED request.
+				// Bytes already reached the consumer (and at most one
+				// protocol-native failure terminal), so no other member may
+				// contribute — but the outcome is not a success: the completion is
+				// reclassified as an error, the implicated scopes cool (a downstream
+				// disconnect never does), and nothing is cleared as a success.
+				state.failCompletion(failure)
+				if !failure.ClientGone {
+					reportCommittedFailureHealth(rt, scopes, member, failure)
+				}
+				state.flushCompletion(s)
+				slog.Default().Info("ordered attempt committed then failed",
+					"model", plan.Model, "provider", candidate.ProviderKey,
+					"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal,
+					"client_gone", failure.ClientGone, "reason", failure.Message)
+				return &orderedOutcome{Member: member, Committed: true, Failed: true, Failure: failure}, nil
+			}
 			for _, scope := range scopes {
 				rt.health.reportSuccess(scope, owner)
 			}
@@ -1420,6 +1632,30 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				"model_slug", candidate.ModelSlug,
 				"scope", scope.Key, "credential_generation", scope.Generation,
 				"cooldown", cool, "reason", failure.Message)
+		case failureRunner:
+			// A runner that is down or crashed is an outage of the RUNNER: cool
+			// that scope so every profile it hosts skips immediately instead of
+			// rediscovering the same outage through its own offer.
+			if runner, ok := scopeForKind(scopes, scopeRunner); ok {
+				cool := rt.health.reportTransient(runner, failure.RetryAfter, failure.Message)
+				otherWaits = append(otherWaits, cool)
+				slog.Default().Warn("ordered attempt: runner cooldown",
+					"model", plan.Model, "runner", strings.TrimPrefix(runner.Key, "runner:"),
+					"provider", candidate.ProviderKey, "model_slug", candidate.ModelSlug,
+					"scope", runner.Key, "cooldown", cool, "reason", failure.Message)
+			} else {
+				slog.Default().Error("ordered attempt: member has no runner scope; failure not recorded",
+					"provider", candidate.ProviderKey, "model_slug", candidate.ModelSlug)
+			}
+			if offer, ok := scopeForKind(scopes, scopeOffer); ok {
+				cool := rt.health.reportTransient(offer, failure.RetryAfter, failure.Message)
+				otherWaits = append(otherWaits, cool)
+				slog.Default().Warn("ordered attempt: transient cooldown",
+					"model", plan.Model, "provider", candidate.ProviderKey,
+					"model_slug", candidate.ModelSlug,
+					"scope", offer.Key, "credential_generation", offer.Generation,
+					"cooldown", cool, "reason", failure.Message)
+			}
 		}
 
 		diagnostics = append(diagnostics, fmt.Sprintf("%d:%s/%s failed: %s",

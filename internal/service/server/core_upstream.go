@@ -80,6 +80,22 @@ func (o *coreUpstreamOutcome) StreamUsage() (format.CoreUsage, bool) {
 	return o.streamUsage, o.streamUsage.Present()
 }
 
+// ReportedUsage returns the verified usage the attempt reported, and whether a
+// verified source reported it at all. An outcome marked OmitUsage reports
+// nothing. The value comes from the Core result the attempt produced — never
+// from a re-decoded consumer wire, which could only repeat what an adapter
+// chose to render.
+func (o *coreUpstreamOutcome) ReportedUsage() (format.CoreUsage, bool) {
+	if o == nil || o.OmitUsage {
+		return format.CoreUsage{}, false
+	}
+	if o.CoreResp != nil {
+		usage := o.CoreResp.Usage
+		return usage, usage.Present()
+	}
+	return o.StreamUsage()
+}
+
 // teeCoreUsage wraps a Core event channel so the outcome remembers the last
 // usage report without altering the events the inbound adapter renders.
 func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOutcome) <-chan format.CoreStreamEvent {

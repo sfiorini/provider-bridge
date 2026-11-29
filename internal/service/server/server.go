@@ -81,9 +81,13 @@ type Server struct {
 	traceWriter     trace.Writer
 
 	// clientCaches holds lazily-created HTTP clients for runtime-reloaded providers.
-	// Keyed by provider key, invalidated when Runtime reloads.
-	clientCache   map[string]*chat.Client
-	googleCache   map[string]*google.Client
+	// Keyed by provider key and TAGGED with the provider manager the client was
+	// built from: the manager is the immutable identity of one published
+	// revision (a reload builds a new one), so a read can never serve an entry
+	// that belongs to a different generation. Every entry is invalidated when
+	// the live manager changes.
+	clientCache   map[string]cachedChatClient
+	googleCache   map[string]cachedGoogleClient
 	clientCacheMu sync.RWMutex
 	googleCacheMu sync.RWMutex
 	// planObserver, when set, runs between route resolution and member
@@ -139,11 +143,27 @@ func (s *Server) invalidateClientCacheOnManagerChange() {
 	if s.clientCacheMgr == pm {
 		return
 	}
-	s.clientCache = make(map[string]*chat.Client)
+	s.clientCache = make(map[string]cachedChatClient)
 	s.clientCacheMgr = pm
 	s.googleCacheMu.Lock()
-	s.googleCache = make(map[string]*google.Client)
+	s.googleCache = make(map[string]cachedGoogleClient)
 	s.googleCacheMu.Unlock()
+}
+
+// cachedChatClient is one cached chat upstream client, tagged with the manager
+// whose endpoint, API key and HTTP client it was built from. A cache read by a
+// request pinned to a DIFFERENT (for example pre-reload) manager must treat the
+// entry as absent: the cache is a per-generation accelerator, never a shared
+// pool of live state.
+type cachedChatClient struct {
+	client *chat.Client
+	mgr    *provider.ProviderManager
+}
+
+// cachedGoogleClient is the google-genai counterpart of cachedChatClient.
+type cachedGoogleClient struct {
+	client *google.Client
+	mgr    *provider.ProviderManager
 }
 
 func (s *Server) runtimeSnapshot() *runtime.ConfigSnapshot {
@@ -237,9 +257,26 @@ func (s *Server) activeChatClient(providerKey string) any {
 }
 
 // activeChatClientFor is the pinned-snapshot variant: a managed attempt builds its
-// chat upstream client from the revision it was resolved against.
+// chat upstream client from the revision it was resolved against, and — when the
+// attempt pinned a rotation index — from the exact API key that index selects.
+// The health scope of the attempt is derived from the same key, so a rotation
+// landing between planning and dispatch cannot make the recorded generation name
+// a key the request never used.
 func (s *Server) activeChatClientFor(ctx context.Context, providerKey string) any {
+	if idx, ok := provider.PinnedKeyIndex(ctx, providerKey); ok {
+		return s.chatClientIndexFor(ctx, providerKey, idx)
+	}
 	return s.chatClientFromSnapshot(s.snapshotFor(ctx), providerKey)
+}
+
+// snapshotManager returns the provider manager of one snapshot (nil for a nil
+// snapshot or a runtime booted without one). It is the immutable identity used
+// to tag and validate every cached client.
+func snapshotManager(snap *runtime.ConfigSnapshot) *provider.ProviderManager {
+	if snap == nil {
+		return nil
+	}
+	return snap.ProviderMgr
 }
 
 // chatClientFromSnapshot builds (or returns) the chat upstream client for
@@ -247,12 +284,18 @@ func (s *Server) activeChatClientFor(ctx context.Context, providerKey string) an
 func (s *Server) chatClientFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string) any {
 	s.invalidateClientCacheOnManagerChange()
 	// Check runtime-driven cache first.
+	manager := snapshotManager(snap)
+	// A cache entry belongs to the manager it was BUILT from. Serving it to a
+	// request pinned to another manager would hand that request the live
+	// revision's endpoint and API key — precisely the transport swap the pinned
+	// runtime exists to prevent. Miss instead, and build from the pinned
+	// snapshot below.
 	s.clientCacheMu.RLock()
-	if cached, ok := s.clientCache[providerKey]; ok {
-		s.clientCacheMu.RUnlock()
-		return cached
-	}
+	cached, ok := s.clientCache[providerKey]
 	s.clientCacheMu.RUnlock()
+	if ok && manager != nil && cached.mgr == manager {
+		return cached.client
+	}
 
 	if snap == nil {
 		return s.chatClients[providerKey]
@@ -319,7 +362,7 @@ func (s *Server) cacheChatClient(mgr *provider.ProviderManager, cacheKey string,
 	if s.activeProviderManager() != mgr {
 		return false
 	}
-	s.clientCache[cacheKey] = client
+	s.clientCache[cacheKey] = cachedChatClient{client: client, mgr: mgr}
 	return true
 }
 
@@ -339,7 +382,7 @@ func (s *Server) cacheGoogleClient(mgr *provider.ProviderManager, providerKey st
 	}
 	s.googleCacheMu.Lock()
 	defer s.googleCacheMu.Unlock()
-	s.googleCache[providerKey] = client
+	s.googleCache[providerKey] = cachedGoogleClient{client: client, mgr: mgr}
 	return true
 }
 
@@ -360,12 +403,15 @@ func (s *Server) chatClientIndexFor(ctx context.Context, providerKey string, idx
 func (s *Server) chatClientIndexFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string, idx int) *chat.Client {
 	s.invalidateClientCacheOnManagerChange()
 	cacheKey := providerKey + "\x00" + strconv.Itoa(idx)
+	pm := snapshotManager(snap)
+	// Same generation tag as chatClientFromSnapshot: a rotation-indexed client
+	// built from another revision's key pool is not this request's client.
 	s.clientCacheMu.RLock()
-	if cached, ok := s.clientCache[cacheKey]; ok {
-		s.clientCacheMu.RUnlock()
-		return cached
-	}
+	cached, ok := s.clientCache[cacheKey]
 	s.clientCacheMu.RUnlock()
+	if ok && pm != nil && cached.mgr == pm {
+		return cached.client
+	}
 	// R6: key, manager, and def all come from the SAME snapshot; a
 	// second live defs read after the key could pair a pre-reload key
 	// with a post-reload BaseURL. See activeChatClient for the full
@@ -373,7 +419,6 @@ func (s *Server) chatClientIndexFromSnapshot(snap *runtime.ConfigSnapshot, provi
 	if snap == nil {
 		return nil
 	}
-	pm := snap.ProviderMgr
 	if pm == nil {
 		return nil
 	}
@@ -450,22 +495,38 @@ func (s *Server) activeGoogleClient(providerKey string) any {
 	return s.googleClientFromSnapshot(s.runtimeSnapshot(), providerKey)
 }
 
-// activeGoogleClientFor is the pinned-snapshot variant of activeGoogleClient.
+// activeGoogleClientFor is the pinned-snapshot variant of activeGoogleClient, and
+// pins the rotation index when the attempt selected one, so the key in the
+// ?key= query param is exactly the key the health scope names.
 func (s *Server) activeGoogleClientFor(ctx context.Context, providerKey string) any {
+	if idx, ok := provider.PinnedKeyIndex(ctx, providerKey); ok {
+		return s.googleClientFromSnapshotIndex(s.snapshotFor(ctx), providerKey, idx)
+	}
 	return s.googleClientFromSnapshot(s.snapshotFor(ctx), providerKey)
 }
 
 // googleClientFromSnapshot builds (or returns) the google-genai client for
-// providerKey from ONE snapshot.
+// providerKey from ONE snapshot, using the provider's active API key.
 func (s *Server) googleClientFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string) any {
+	return s.googleClientFromSnapshotIndex(snap, providerKey, -1)
+}
+
+// googleClientFromSnapshotIndex builds (or returns) the google-genai client for
+// providerKey from ONE snapshot and a specific rotation index (-1 = active).
+func (s *Server) googleClientFromSnapshotIndex(snap *runtime.ConfigSnapshot, providerKey string, idx int) any {
 	s.invalidateClientCacheOnManagerChange()
 	// Check runtime-driven cache first.
-	s.googleCacheMu.RLock()
-	if cached, ok := s.googleCache[providerKey]; ok {
-		s.googleCacheMu.RUnlock()
-		return cached
+	manager := snapshotManager(snap)
+	cacheKey := providerKey
+	if idx >= 0 {
+		cacheKey = providerKey + "\x00" + strconv.Itoa(idx)
 	}
+	s.googleCacheMu.RLock()
+	cached, ok := s.googleCache[cacheKey]
 	s.googleCacheMu.RUnlock()
+	if ok && manager != nil && cached.mgr == manager {
+		return cached.client
+	}
 
 	if snap == nil {
 		return s.googleClients[providerKey]
@@ -489,10 +550,15 @@ func (s *Server) googleClientFromSnapshot(snap *runtime.ConfigSnapshot, provider
 	}
 	apiKey := def.APIKey
 	if mgr != nil {
-		// Google-genai clients are built from the ACTIVE API key. Google
-		// rotation is explicitly out of scope (design D4): these clients
-		// are cached per provider and never rotate on 429/402.
-		apiKey = mgr.ProviderAPIKey(providerKey)
+		// Google-genai clients are built from the requested rotation index (the
+		// active one by default). Google rotation is explicitly out of scope
+		// (design D4): these clients are cached per provider and never rotate on
+		// 429/402.
+		if idx >= 0 {
+			apiKey = mgr.ProviderAPIKeyIndex(providerKey, idx)
+		} else {
+			apiKey = mgr.ProviderAPIKey(providerKey)
+		}
 	}
 	client := google.NewClient(google.ClientConfig{
 		BaseURL:   def.BaseURL,
@@ -505,7 +571,7 @@ func (s *Server) googleClientFromSnapshot(snap *runtime.ConfigSnapshot, provider
 	// Same contract as activeChatClient: cache only while mgr still owns
 	// the caches; serve the built client uncached when a reload swapped
 	// the manager after this snapshot was taken.
-	s.cacheGoogleClient(mgr, providerKey, client)
+	s.cacheGoogleClient(mgr, cacheKey, client)
 	return client
 }
 
@@ -533,8 +599,8 @@ func New(cfg Config) *Server {
 		sessionManager:  cfg.SessionManager,
 		usageTracker:    cfg.UsageTracker,
 		traceWriter:     cfg.TraceWriter,
-		clientCache:     make(map[string]*chat.Client),
-		googleCache:     make(map[string]*google.Client),
+		clientCache:     make(map[string]cachedChatClient),
+		googleCache:     make(map[string]cachedGoogleClient),
 	}
 	// The ACP executor is part of the ordered attempt seam, not an optional
 	// feature: an ACP offer is only servable through it.

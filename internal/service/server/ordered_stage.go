@@ -62,6 +62,13 @@ const (
 // stagedAttemptWriter is an http.ResponseWriter that holds an attempt's output
 // until commit. It implements io.Writer and http.Flusher so the existing wire
 // writers need no knowledge of it.
+//
+// After the commit the writer is no longer a pass-through: it reassembles SSE
+// frames and gates them, tracking the terminal the client actually received. A
+// managed stream carries EXACTLY ONE terminal, and nothing follows it. Without
+// that gate the writer could only see pre-commit frames — and a stream that
+// committed at its first text delta would report "no terminal" at Finish and
+// append response.failed after response.completed.
 type stagedAttemptWriter struct {
 	mu     sync.Mutex
 	dst    http.ResponseWriter
@@ -73,7 +80,7 @@ type stagedAttemptWriter struct {
 	abortErr  error
 
 	// pending holds staged bytes; post holds post-commit SSE frame fragments
-	// that still need the model rewrite.
+	// that still need the model rewrite and the terminal gate.
 	pending []byte
 	post    []byte
 
@@ -84,10 +91,31 @@ type stagedAttemptWriter struct {
 	start     time.Time
 	now       func() time.Time
 
-	sawTerminal bool
-	sawFailure  bool
-	failureMsg  string
-	writeErr    error
+	// sawTerminal records a validated success terminal in the stream (staged or
+	// already forwarded); terminalForwarded/failureWritten record the ONE
+	// terminal frame that actually reached the client. sawFailure/failureMsg
+	// describe an upstream failure frame, whether or not it was forwarded.
+	sawTerminal       bool
+	sawFailure        bool
+	terminalForwarded bool
+	failureWritten    bool
+	failureMsg        string
+	writeErr          error
+}
+
+// stageOutcome is the result of closing one staged attempt.
+type stageOutcome struct {
+	// Committed reports that bytes reached the client: no other member may
+	// contribute, and the request belongs to this attempt.
+	Committed bool
+	// Failure describes what went wrong AFTER the commit (nil on success).
+	Failure *attemptFailure
+	// Rendered reports that the failure terminal already reached the client, so
+	// the caller must not emit a second one.
+	Rendered bool
+	// ClientGone reports that the destination rejected the write. Nothing more
+	// can be sent, and a downstream disconnect must not penalize health.
+	ClientGone bool
 }
 
 // newStagedAttemptWriter builds a staging writer around dst.
@@ -130,8 +158,9 @@ func (w *stagedAttemptWriter) Flush() {}
 func (w *stagedAttemptWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	if w.committed {
+		err := w.emitLocked(p, false)
 		w.mu.Unlock()
-		return w.passThrough(p)
+		return len(p), err
 	}
 	if w.aborted {
 		err := w.abortErr
@@ -156,12 +185,13 @@ func (w *stagedAttemptWriter) Write(p []byte) (int, error) {
 	commit := w.classifyPendingLocked()
 	aborted := w.aborted
 	abortErr := w.abortErr
-	w.mu.Unlock()
-
+	var emitErr error
 	if commit {
-		if err := w.Commit(); err != nil {
-			return 0, err
-		}
+		emitErr = w.commitLocked()
+	}
+	w.mu.Unlock()
+	if emitErr != nil {
+		return 0, emitErr
 	}
 	if aborted {
 		return 0, abortErr
@@ -169,47 +199,63 @@ func (w *stagedAttemptWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// classifyPendingLocked classifies complete staged frames and reports whether the
-// attempt must commit now. The caller holds the lock.
+// classifyPendingLocked classifies every complete staged frame and reports
+// whether the attempt must commit now. The caller holds the lock.
+//
+// The FIRST deciding frame sets the outcome: a semantic or terminal-success
+// frame commits, a failure frame before either aborts so another member may
+// serve. Frames after the decision only update the terminal record — they are
+// part of the same buffer the commit write emits through the frame gate.
 func (w *stagedAttemptWriter) classifyPendingLocked() bool {
 	if w.protocol != stageResponsesSSE {
 		// A buffered JSON body is classified by its status in Finish: error
 		// statuses never commit, so the coordinator can still fall back.
 		return false
 	}
+	commit := false
+	decided := false
 	offset := 0
 	for {
 		idx := bytes.Index(w.pending[offset:], []byte("\n\n"))
 		if idx < 0 {
-			return false
+			return commit
 		}
 		end := offset + idx + 2
 		frame := w.pending[offset:end]
+		offset = end
 		class, message := classifySSEFrame(frame)
-		switch class {
-		case frameSemantic, frameTerminalSuccess:
-			// Commit: every staged lifecycle frame is flushed in order with
-			// the frame that decided the commit.
-			if class == frameTerminalSuccess {
-				w.sawTerminal = true
-			}
-			return true
-		case frameFailure:
+		if class == frameTerminalSuccess {
+			w.sawTerminal = true
+		}
+		if class == frameFailure {
 			w.sawFailure = true
 			w.failureMsg = message
+		}
+		if decided {
+			continue
+		}
+		switch class {
+		case frameFailure:
+			decided = true
 			w.aborted = true
 			w.abortErr = fmt.Errorf("%w: upstream failure frame: %s", errStageAbort, message)
-			return false
+		case frameSemantic, frameTerminalSuccess:
+			decided = true
+			commit = true
 		}
-		offset = end
 	}
 }
 
-// Commit flushes the staged status, headers and bytes, then switches to
-// passthrough. It is idempotent.
+// Commit flushes the staged status, headers and bytes, then switches to the
+// post-commit frame gate. It is idempotent.
 func (w *stagedAttemptWriter) Commit() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.commitLocked()
+}
+
+// commitLocked performs the one-way transition from staging to the wire.
+func (w *stagedAttemptWriter) commitLocked() error {
 	if w.committed {
 		return nil
 	}
@@ -224,64 +270,95 @@ func (w *stagedAttemptWriter) Commit() error {
 	}
 	w.dst.WriteHeader(status)
 	w.committed = true
-	if len(w.pending) == 0 {
-		return nil
-	}
 	payload := w.pending
 	w.pending = nil
-	if w.transform != nil {
-		payload = w.transform(payload)
+	return w.emitLocked(payload, false)
+}
+
+// emitLocked writes bytes to the client: whole for a buffered body, and frame by
+// frame through the terminal gate for an SSE stream. A trailing partial frame is
+// kept for the next write (or flushed by Finish).
+func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
+	if len(p) > 0 {
+		if w.protocol != stageResponsesSSE {
+			if w.transform != nil {
+				p = w.transform(p)
+			}
+			if err := w.writeRawLocked(p); err != nil {
+				return err
+			}
+		} else {
+			w.post = append(w.post, p...)
+			for {
+				idx := bytes.Index(w.post, []byte("\n\n"))
+				if idx < 0 {
+					break
+				}
+				frame := w.post[:idx+2]
+				w.post = w.post[idx+2:]
+				if out, forward := w.gateFrameLocked(frame); forward {
+					if err := w.writeRawLocked(out); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
-	if _, err := w.dst.Write(payload); err != nil {
+	if final && len(w.post) > 0 {
+		tail := w.post
+		w.post = nil
+		if w.transform != nil {
+			tail = w.transform(tail)
+		}
+		return w.writeRawLocked(tail)
+	}
+	return nil
+}
+
+// gateFrameLocked decides whether one complete post-commit frame may reach the
+// client. Exactly one terminal is forwarded, and nothing follows it: a stream
+// that already reported response.completed can never append response.failed, and
+// a forwarded failure never gains a second failure terminal.
+func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
+	class, message := classifySSEFrame(frame)
+	settled := w.terminalForwarded || w.failureWritten
+	switch class {
+	case frameTerminalSuccess:
+		if settled {
+			return nil, false
+		}
+		w.sawTerminal = true
+		w.terminalForwarded = true
+	case frameFailure:
+		if settled {
+			return nil, false
+		}
+		w.sawFailure = true
+		w.failureWritten = true
+		w.failureMsg = message
+	default:
+		if settled {
+			// Nothing may follow the single terminal of a managed stream.
+			return nil, false
+		}
+	}
+	if w.transform != nil {
+		frame = w.transform(frame)
+	}
+	return frame, true
+}
+
+// writeRawLocked writes bytes straight to the destination and records a failure.
+func (w *stagedAttemptWriter) writeRawLocked(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if _, err := w.dst.Write(p); err != nil {
 		w.writeErr = err
 		return err
 	}
 	w.flush()
 	return nil
-}
-
-// passThrough writes post-commit bytes to the client. When a frame transformer is
-// set, SSE frames are reassembled so a JSON object split across writes is still
-// rewritten correctly.
-func (w *stagedAttemptWriter) passThrough(p []byte) (int, error) {
-	w.mu.Lock()
-	transform := w.transform
-	protocol := w.protocol
-	if transform == nil || protocol != stageResponsesSSE {
-		w.mu.Unlock()
-		return w.writeRaw(p)
-	}
-	w.post = append(w.post, p...)
-	var out bytes.Buffer
-	for {
-		idx := bytes.Index(w.post, []byte("\n\n"))
-		if idx < 0 {
-			break
-		}
-		frame := w.post[:idx+2]
-		w.post = w.post[idx+2:]
-		out.Write(transform(frame))
-	}
-	w.mu.Unlock()
-	if out.Len() > 0 {
-		if _, err := w.writeRaw(out.Bytes()); err != nil {
-			return 0, err
-		}
-	}
-	return len(p), nil
-}
-
-// writeRaw writes bytes straight to the destination and records a failure.
-func (w *stagedAttemptWriter) writeRaw(p []byte) (int, error) {
-	n, err := w.dst.Write(p)
-	if err != nil {
-		w.mu.Lock()
-		w.writeErr = err
-		w.mu.Unlock()
-		return n, err
-	}
-	w.flush()
-	return n, nil
 }
 
 // flush flushes the destination when it supports it.
@@ -298,97 +375,131 @@ func (w *stagedAttemptWriter) Committed() bool {
 	return w.committed
 }
 
-// Finish closes the attempt and returns its classification: whether the attempt
-// committed, and — when it did not — why it failed. A successful empty response
-// and a complete 2xx JSON body are both committed here.
-func (w *stagedAttemptWriter) Finish() (committed bool, failure *attemptFailure) {
-	w.mu.Lock()
-	status := w.status
-	aborted := w.aborted
-	abortErr := w.abortErr
-	sawTerminal := w.sawTerminal
-	sawFailure := w.sawFailure
-	failureMsg := w.failureMsg
-	writeErr := w.writeErr
-	pending := len(w.pending)
-	protocol := w.protocol
-	committedFlag := w.committed
-	post := len(w.post)
-	w.mu.Unlock()
+// clientGoneOutcome classifies a rejected client write: the attempt committed
+// (bytes were handed to the connection) but nothing more can be delivered, and
+// a downstream disconnect must never penalize member health.
+func (w *stagedAttemptWriter) clientGoneOutcome(err error) stageOutcome {
+	return stageOutcome{
+		Committed:  true,
+		ClientGone: true,
+		Failure: &attemptFailure{Kind: failureCanceled, ClientGone: true,
+			Message: fmt.Sprintf("client connection failed: %v", err)},
+	}
+}
 
-	if writeErr != nil {
-		return true, &attemptFailure{Kind: failureTransient,
-			Message: fmt.Sprintf("client write failed: %v", writeErr)}
+// Finish closes the attempt and returns its classification. A successful empty
+// response and a complete 2xx JSON body are committed here. A committed stream
+// that reached no terminal is closed with ONE protocol-native failure terminal.
+func (w *stagedAttemptWriter) Finish() stageOutcome {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.writeErr != nil {
+		return w.clientGoneOutcome(w.writeErr)
 	}
-	if committedFlag {
-		// Flush any trailing SSE fragment that never formed a complete frame.
-		if post > 0 {
-			w.mu.Lock()
-			tail := w.post
-			w.post = nil
-			transform := w.transform
-			w.mu.Unlock()
-			if len(tail) > 0 {
-				if transform != nil {
-					tail = transform(tail)
-				}
-				if _, err := w.writeRaw(tail); err != nil {
-					return true, &attemptFailure{Kind: failureTransient,
-						Message: fmt.Sprintf("client write failed: %v", err)}
-				}
-			}
-		}
-		if protocol == stageResponsesSSE && !sawTerminal {
-			// The client already has content, but the upstream never produced
-			// a terminal event: close the stream with a native failure rather
-			// than letting a truncated stream look successful.
-			return true, &attemptFailure{Kind: failureTransient,
-				Message: "upstream stream ended without a terminal event"}
-		}
-		return true, nil
+	if w.committed {
+		return w.finishCommittedLocked()
 	}
+	status := w.status
 	if status >= 400 {
-		retryAfter := w.headerRetryAfter()
+		retryAfter := w.headerRetryAfterLocked()
 		if status == http.StatusTooManyRequests || status == http.StatusPaymentRequired {
-			return false, &attemptFailure{Kind: failureQuota, Status: status,
-				Message: fmt.Sprintf("upstream rejected the request with HTTP %d", status), RetryAfter: retryAfter}
+			return stageOutcome{Failure: &attemptFailure{Kind: failureQuota, Status: status,
+				Message: fmt.Sprintf("upstream rejected the request with HTTP %d", status), RetryAfter: retryAfter}}
 		}
-		return false, &attemptFailure{Kind: classifyStatus(status), Status: status,
-			Message: fmt.Sprintf("upstream returned HTTP %d", status), RetryAfter: retryAfter}
+		return stageOutcome{Failure: &attemptFailure{Kind: classifyStatus(status), Status: status,
+			Message: fmt.Sprintf("upstream returned HTTP %d", status), RetryAfter: retryAfter}}
 	}
-	if sawFailure {
-		return false, &attemptFailure{Kind: failureTransient, Status: status,
-			Message: failureMsg, RetryAfter: w.headerRetryAfter()}
+	if w.sawFailure {
+		return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+			Message: w.failureMsg, RetryAfter: w.headerRetryAfterLocked()}}
 	}
-	if aborted {
-		return false, &attemptFailure{Kind: failureTransient, Message: abortErr.Error()}
+	if w.aborted {
+		return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Message: w.abortErr.Error()}}
 	}
-	if protocol == stageResponsesSSE && !sawTerminal {
+	if w.protocol == stageResponsesSSE && !w.sawTerminal {
 		// EOF without a terminal event is a failure, even after staged
 		// lifecycle output (a truncated stream must never look successful).
 		message := "upstream stream ended without a terminal event"
-		if pending == 0 {
+		if len(w.pending) == 0 {
 			message = "upstream stream produced no output"
 		}
-		return false, &attemptFailure{Kind: failureTransient, Status: status, Message: message}
+		return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status, Message: message}}
 	}
 	if status == 0 || (status >= 200 && status < 300) {
 		// A successful empty response is eligible to commit.
-		if err := w.Commit(); err != nil {
-			return true, &attemptFailure{Kind: failureTransient,
-				Message: fmt.Sprintf("client write failed: %v", err)}
+		if err := w.commitLocked(); err != nil {
+			return w.clientGoneOutcome(err)
 		}
-		return true, nil
+		return stageOutcome{Committed: true}
 	}
-	return false, &attemptFailure{Kind: failureTransient, Status: status,
-		Message: fmt.Sprintf("upstream returned HTTP %d without a body", status)}
+	return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+		Message: fmt.Sprintf("upstream returned HTTP %d without a body", status)}}
 }
 
-// headerRetryAfter reads the parsed Retry-After of the staged upstream headers.
-func (w *stagedAttemptWriter) headerRetryAfter() time.Duration {
-	w.mu.Lock()
+// finishCommittedLocked classifies an already-committed attempt.
+func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
+	if err := w.emitLocked(nil, true); err != nil {
+		return w.clientGoneOutcome(err)
+	}
+	if w.protocol != stageResponsesSSE {
+		return stageOutcome{Committed: true}
+	}
+	switch {
+	case w.sawTerminal || w.terminalForwarded:
+		// The client received the validated success terminal.
+		return stageOutcome{Committed: true}
+	case w.failureWritten:
+		// The upstream failure terminal already reached the client: report the
+		// committed failure without appending a second one.
+		message := w.failureMsg
+		if message == "" {
+			message = "upstream reported an error"
+		}
+		return stageOutcome{Committed: true, Rendered: true,
+			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
+	default:
+		message := "upstream stream ended without a terminal event"
+		if err := w.emitFailureTerminalLocked(message); err != nil {
+			return w.clientGoneOutcome(err)
+		}
+		return stageOutcome{Committed: true, Rendered: true,
+			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
+	}
+}
+
+// emitFailureTerminalLocked writes the one native failure terminal of a
+// committed stream whose upstream produced none. It goes through the same frame
+// transform as the rest of the stream, so a public wrapper ID is preserved.
+func (w *stagedAttemptWriter) emitFailureTerminalLocked(message string) error {
+	frame := []byte("event: response.failed\ndata: " + string(mustFailureFrame(message)) + "\n\n")
+	if w.transform != nil {
+		frame = w.transform(frame)
+	}
+	return w.writeRawLocked(frame)
+}
+
+// mustFailureFrame encodes the response.failed payload.
+func mustFailureFrame(message string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"status": "failed",
+			"error": map[string]any{
+				"code":    "upstream_error",
+				"message": message,
+			},
+		},
+	})
+	if err != nil {
+		return []byte(`{"type":"response.failed"}`)
+	}
+	return payload
+}
+
+// headerRetryAfterLocked reads the parsed Retry-After of the staged headers.
+func (w *stagedAttemptWriter) headerRetryAfterLocked() time.Duration {
 	raw := w.header.Get("Retry-After")
-	w.mu.Unlock()
 	return parseRetryAfter(raw, w.now())
 }
 

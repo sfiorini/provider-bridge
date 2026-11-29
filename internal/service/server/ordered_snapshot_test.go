@@ -209,6 +209,16 @@ func TestOrderedHealthKeysMatchAdmissionAfterRotation(t *testing.T) {
 	if entry := env.healthEntry("quota:acp:" + newGeneration); entry != nil {
 		t.Fatalf("the late old-generation failure poisoned the rotated generation %q: %+v", newGeneration, entry)
 	}
+	// The RUNNER scope is deliberately unqualified: a runner that is down is down
+	// for every profile and instance it hosts, and rotating a credential cannot
+	// fix that. It must therefore stay cooling across the rotation.
+	runnerEntry := env.healthEntry("runner:runner-1")
+	if runnerEntry == nil {
+		t.Fatal("a runner-unavailable failure did not cool the runner scope: every profile on the runner would retry it")
+	}
+	if runnerEntry.Generation != "" {
+		t.Fatalf("runner scope generation = %q, want an unqualified runner-wide entry", runnerEntry.Generation)
+	}
 
 	// Rotation recovers immediately: the rotated generation is admitted.
 	route, err := rt.Current().ProviderMgr.ResolveModel("qualified")
@@ -223,6 +233,10 @@ func TestOrderedHealthKeysMatchAdmissionAfterRotation(t *testing.T) {
 		t.Fatalf("planned members = %d, want 1", len(plan.Members))
 	}
 	for _, scope := range scopesForMember(rt.Current().ProviderMgr, plan.Members[0]) {
+		if scope.Kind == scopeRunner {
+			// Runner-wide state is not credential-scoped (see above).
+			continue
+		}
 		if decision := env.srv.orderedRuntimeFor().health.admit(scope, "post-rotation-probe"); !decision.Allowed {
 			t.Fatalf("the rotated generation was not admitted for scope %q: %+v", scope.Key, decision)
 		}

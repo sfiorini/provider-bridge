@@ -261,9 +261,11 @@ const (
 )
 
 // Billable reports whether this usage is a verified measurement of turn
-// consumption. Diagnostic sources are never billable.
+// consumption. Only the agent-reported prompt source is trusted: the
+// context-window source is diagnostic, and an absent or unrecognized source is
+// unverified, so neither may be billed.
 func (u *TurnUsage) Billable() bool {
-	return u != nil && u.Source != UsageSourceAgentContext
+	return u != nil && u.Source == UsageSourceAgentReported
 }
 
 // DiagnosticEvent is a runner-side diagnostic, safe to log and forward.

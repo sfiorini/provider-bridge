@@ -140,6 +140,12 @@ func (pm *ProviderManager) runWithRotation(ctx context.Context, providerKey stri
 		return fmt.Errorf("provider %q not found", providerKey)
 	}
 	start := pm.ActiveKeyIndex(providerKey)
+	if pinned, ok := PinnedKeyIndex(ctx, providerKey); ok {
+		// A managed ordered attempt pinned the index whose credential its health
+		// scope names; use exactly that key so the report cannot name a key this
+		// request never sent.
+		start = pinned
+	}
 	if IsSingleAttempt(ctx) {
 		// A managed ordered attempt owns retry: exactly one key, no rotation.
 		return attempt(start)

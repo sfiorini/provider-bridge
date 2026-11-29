@@ -470,7 +470,7 @@ func TestActiveGoogleClientUsesBootManagerKeyWhenSnapshotMgrNil(t *testing.T) {
 	srv.googleCacheMu.RLock()
 	cached := srv.googleCache["goog"]
 	srv.googleCacheMu.RUnlock()
-	if cached == nil {
+	if cached.client == nil {
 		t.Fatal("googleCache[goog] = nil, want the boot-manager client cached")
 	}
 }
@@ -950,14 +950,14 @@ func TestChatClientCacheRefusesClientFromRetiredManager(t *testing.T) {
 	srv.clientCacheMu.RLock()
 	cached := srv.clientCache["main"]
 	srv.clientCacheMu.RUnlock()
-	if cached == nil {
+	if cached.client == nil {
 		t.Fatal("clientCache[main] = nil after the refused store")
 	}
-	if cached == stale {
+	if cached.client == stale {
 		t.Fatal("clientCache[main] retained a client built from a retired manager's key")
 	}
 	req := &chat.ChatRequest{Model: "m", Messages: []chat.ChatMessage{{Role: "user", Content: "hi"}}}
-	if _, err := cached.CreateChat(context.Background(), req); err != nil {
+	if _, err := cached.client.CreateChat(context.Background(), req); err != nil {
 		t.Fatalf("CreateChat() error = %v", err)
 	}
 	mu.Lock()
@@ -972,7 +972,7 @@ func TestChatClientCacheRefusesClientFromRetiredManager(t *testing.T) {
 	srv.googleCacheMu.RLock()
 	cachedGoogle := srv.googleCache["main"]
 	srv.googleCacheMu.RUnlock()
-	if cachedGoogle == staleGoogle {
+	if cachedGoogle.client == staleGoogle {
 		t.Fatal("googleCache[main] retained a client built from a retired manager's key")
 	}
 }
@@ -1054,13 +1054,13 @@ func TestChatClientStoreAfterMidBuildReloadNotCached(t *testing.T) {
 	srv.clientCacheMu.RLock()
 	cached := srv.clientCache["main"]
 	srv.clientCacheMu.RUnlock()
-	if cached != nil {
+	if cached.client != nil {
 		t.Fatal("clientCache[main] holds a client after the refused store, want no entry")
 	}
 	srv.googleCacheMu.RLock()
 	cachedGoogle := srv.googleCache["main"]
 	srv.googleCacheMu.RUnlock()
-	if cachedGoogle != nil {
+	if cachedGoogle.client != nil {
 		t.Fatal("googleCache[main] holds a client after the refused store, want no entry")
 	}
 
