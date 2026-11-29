@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MaterialOutlinedButton } from "../../components/MaterialButton";
 import { MaterialOutlinedTextField } from "../../components/MaterialTextField";
 import { MaterialSelect } from "../../components/MaterialSelect";
+import { getConfigGraph } from "../../rpc/configGraph";
 import { ApiError, apiFetch } from "../../rpc/http";
 import { queryKeys } from "../../rpc/queryKeys";
 import type { ConfigGraph } from "../../rpc/types";
@@ -31,9 +32,10 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const offers = graph.resources.filter(r => r.kind === "provider_offer" && r.id.startsWith(`${provider}/`));
   const options = discovery?.probe.modelOptions ?? [];
   const advertised = new Set(options.map(o => o.value));
-  const disappeared = discovery ? offers.filter(o => o.value.enabled !== false && typeof o.value.upstream_name === "string" && o.value.upstream_name && !advertised.has(o.value.upstream_name)).map(o => o.value.upstream_name as string).sort() : [];
+  const disappeared = discovery && Array.isArray(discovery.probe.modelOptions) ? offers.filter(o => o.value.enabled !== false && typeof o.value.upstream_name === "string" && o.value.upstream_name && !advertised.has(o.value.upstream_name)).map(o => o.value.upstream_name as string).sort() : [];
   const update = (key: string, value: string) => setFields(current => ({ ...current, [key]: value }));
-  const refreshGraph = async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.configGraph }); const fresh = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); if (fresh) setRevision(fresh.revision); };
+  const refreshGraph = async () => { const fresh = await getConfigGraph(); queryClient.setQueryData(queryKeys.configGraph, fresh); setRevision(fresh.revision); return fresh; };
+  const bound = typeof acp?.credential_instance === "string" && !!acp.credential_instance && typeof acp?.profile_id === "string" && !!acp.profile_id && typeof acp?.credential_version === "number" && acp.credential_version > 0;
   const run = async (action: () => Promise<void>) => {
     setBusy(true); setMessage("");
     try { await action(); } catch (error) { setMessage(error instanceof Error ? error.message : "Request failed."); }
@@ -42,12 +44,15 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const lifecycleError = async (error: unknown, key: string) => {
     const raw = error instanceof ApiError && error.raw && typeof error.raw === "object" ? error.raw as Record<string, unknown> : {};
     const status = typeof raw.status === "string" ? raw.status : "";
-    try { await refreshGraph(); } catch { setMessage(`Could not refresh the graph. ${status ? `Server status: ${status}. ` : ""}${error instanceof Error ? error.message : "Request failed."}`); return; }
+    const ambiguous = !(error instanceof ApiError) || error.status >= 500;
+    let fresh: ConfigGraph;
+    try { fresh = await refreshGraph(); } catch { setMessage(`Could not refresh the graph. ${status ? `Server status: ${status}. ` : ""}${ambiguous ? "The outcome may have committed. Inspect the graph and credential status before retrying. " : ""}${error instanceof Error ? error.message : "Request failed."}`); return; }
+    if (fresh.resources.some(r => r.kind === "provider" && r.id === key && r.value.protocol === "acp")) setProvider(key);
     if (status === "unbound" || status === "revoked_pending_runner") {
       setProvider(key);
       setMessage(`Server status: ${status}. The graph was changed; runner reconciliation is pending. ${typeof raw.note === "string" ? raw.note : ""} ${typeof raw.error === "string" ? raw.error : ""}`);
     } else {
-      setMessage(`${error instanceof Error ? error.message : "Request failed."}${error instanceof ApiError && error.status === 409 ? " Graph refreshed; review and retry your changes." : ""}`);
+      setMessage(`${error instanceof Error ? error.message : "Request failed."}${ambiguous ? " The outcome may have committed. Inspect the refreshed graph and credential status before retrying." : error instanceof ApiError && error.status === 409 ? " Graph refreshed; review and retry your changes." : ""}`);
     }
   };
   const credential = (operation: "enroll" | "rotate") => run(async () => {
@@ -61,6 +66,7 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
     }
   });
   const probe = () => run(async () => {
+    if (!bound) { setMessage("Enroll a credential before testing this provider."); return; }
     const result = await apiFetch<Discovery>(`/acp/runners/${encodeURIComponent(runner)}/probe`, { method: "POST", body: { instanceId: acp?.credential_instance || "", profileId: acp?.profile_id || "", credentialVersion: acp?.credential_version || 0, prompt: "Reply with exactly: OK" } });
     setDiscovery(result);
     setMessage(result.probe.prompt?.outcome === "success" ? "Authentication test succeeded." : `Authentication test: ${result.probe.prompt?.error?.message || result.probe.prompt?.outcome || "no result"}`);
@@ -69,11 +75,11 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
     const response = await patch.mutateAsync({ baseRevision: graph.revision, changes: [{ kind: "provider_offer", id, field: "enabled", value: enabled }] });
     setMessage(response.result === "committed" || response.result === "restartRequired" ? "Offer updated." : `${response.result}: ${response.errors?.map(e => e.message).join(", ") || "Reload and try again."}`);
   });
-  const field = (key: string, label: string) => <MaterialOutlinedTextField key={key} label={label} value={fields[key] || ""} onInput={value => update(key, value)} />;
+  const field = (key: string, label: string) => <MaterialOutlinedTextField key={key} label={label} value={fields[key] || ""} disabled={busy} onInput={value => update(key, value)} />;
   return <section className="resource-section" aria-label="ACP management">
     <h2>ACP management</h2>
     <p>Enroll an installed OpenCode profile using a write-only API key. Enrollment tests the key before saving it. ACP requests cannot carry tools, history, system instructions, sampling controls or structured output; Messages requires verified token limits.</p>
-    <MaterialSelect label="ACP provider" value={provider} onChange={value => { setProvider(value); setDiscovery(null); setMessage(""); setRevision(graph.revision); setSecret(""); }} options={[{ value: "", label: "New ACP provider" }, ...providers.map(p => ({ value: p.id, label: p.id }))]} />
+    <MaterialSelect label="ACP provider" disabled={busy} value={provider} onChange={value => { if (busy) return; setProvider(value); setDiscovery(null); setMessage(""); setRevision(graph.revision); setSecret(""); }} options={[{ value: "", label: "New ACP provider" }, ...providers.map(p => ({ value: p.id, label: p.id }))]} />
     {!provider && <div className="acp-fields">
       {field("provider", "Provider ID")}{field("profile_id", "Installed profile ID")}{field("instance_id", "Credential instance ID")}{field("runner_id", "Runner ID")}{field("address", "Runner address")}{field("server_name", "TLS server name")}{field("ca_file", "CA file")}{field("cert_file", "Client certificate file")}{field("key_file", "Client key file")}{field("bridge_id", "Bridge identity")}
     </div>}
@@ -83,14 +89,14 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
       <MaterialOutlinedButton disabled={busy || !secret} onClick={() => credential("enroll")}>Enroll key</MaterialOutlinedButton>{" "}
       <MaterialOutlinedButton disabled={busy} onClick={() => run(async () => { const result = await apiFetch<{ instances: unknown[] }>(`/acp/providers/${encodeURIComponent(provider)}/credential`); setMessage(`Credential status: ${JSON.stringify(result.instances)}`); })}>Credential status</MaterialOutlinedButton>{" "}
       <MaterialOutlinedButton disabled={busy || !runner} onClick={() => run(async () => { const result = await apiFetch<{ profiles: { id: string; authMethods: string[] }[] }>(`/acp/runners/${encodeURIComponent(runner)}/profiles`); setMessage(`Installed profiles: ${result.profiles.map(p => `${p.id} (${p.authMethods.join(", ")})`).join(", ") || "none"}`); })}>Installed profiles</MaterialOutlinedButton>{" "}
-      <MaterialOutlinedButton disabled={busy || !runner} onClick={probe}>Test and discover</MaterialOutlinedButton>{" "}
+      <MaterialOutlinedButton disabled={busy || !runner || !bound} onClick={probe}>Test and discover</MaterialOutlinedButton>{" "}
       <MaterialOutlinedButton disabled={busy} onClick={() => run(async () => { try { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/revoke`, { method: "POST", body: { base_revision: revision } }); setMessage("Credential revoked."); await refreshGraph(); } catch (error) { await lifecycleError(error, provider); } })}>Revoke key</MaterialOutlinedButton>
       <h3>Enabled offers</h3>
       <ul>{offers.map(o => <li key={o.id}>{o.id} — {o.value.enabled === false ? "disabled" : "enabled"}{" "}<MaterialOutlinedButton disabled={busy} onClick={() => toggle(o.id, o.value.enabled === false)}>{o.value.enabled === false ? "Enable" : "Disable"}</MaterialOutlinedButton></li>)}</ul>
-      {discovery && <><h3>Discovered offers</h3>{disappeared.length ? <p role="alert">Previously enabled offers no longer discovered: {disappeared.join(", ")}</p> : null}<ul>{options.map(o => <li key={o.value}>{o.name || o.value} ({o.value})</li>)}</ul></>}
+      {discovery && <><h3>Discovered offers</h3>{!Array.isArray(discovery.probe.modelOptions) && <p>Model discovery is unavailable; existing selections are unchanged.</p>}{disappeared.length ? <p role="alert">Previously enabled offers no longer discovered: {disappeared.join(", ")}</p> : null}<ul>{options.map(o => <li key={o.value}>{o.name || o.value} ({o.value})</li>)}</ul></>}
       {discovery && <MaterialSelect label="Discovered model" value={option} onChange={setOption} options={[{ value: "", label: "Choose a model" }, ...options.map(o => ({ value: o.value, label: o.name || o.value }))]} />}
       <MaterialOutlinedTextField label="Exact model option" value={option} onInput={setOption} />{" "}
-      <MaterialOutlinedButton disabled={busy || !option.trim()} onClick={() => run(async () => { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/offers`, { method: "POST", body: { model_option: option } }); setMessage("Offer verified and enabled."); setOption(""); await refreshGraph(); })}>Verify and enable offer</MaterialOutlinedButton>
+      <MaterialOutlinedButton disabled={busy || !option.trim()} onClick={() => run(async () => { try { await apiFetch(`/acp/providers/${encodeURIComponent(provider)}/offers`, { method: "POST", body: { model_option: option } }); setMessage("Offer verified and enabled."); setOption(""); await refreshGraph(); } catch (error) { await lifecycleError(error, provider); } })}>Verify and enable offer</MaterialOutlinedButton>
     </>}
     {message && <p role="status">{message}</p>}
   </section>;

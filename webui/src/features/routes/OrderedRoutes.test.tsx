@@ -31,6 +31,8 @@ test("stale candidate is rejected and disabled provider offers are unavailable",
 
 test("unrelated graph revision advances and conflicting wrapper draft can be retried", async () => {
   const graph = fixture(); const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const competing = { ...graph, revision: "rev-3", resources: graph.resources.map(r => r.kind === "route" && r.id === "wrapper" ? { ...r, value: { members: [{ provider: "other", model: "slow" }] } } : r) };
+  vi.spyOn(api, "getConfigGraph").mockResolvedValue(competing);
   const patch = vi.spyOn(api, "patchConfigGraph").mockResolvedValueOnce({ result: "revisionConflict", revision: "rev-3" }).mockResolvedValueOnce({ result: "committed", revision: "rev-4" });
   const tree = (data: typeof graph) => <QueryClientProvider client={client}><OrderedRoutes graph={data} /></QueryClientProvider>;
   const { rerender } = render(tree(graph)); await select("Wrapper", "wrapper");
@@ -38,7 +40,21 @@ test("unrelated graph revision advances and conflicting wrapper draft can be ret
   rerender(tree({ ...graph, revision: "rev-2" })); fireEvent.click(button("Save wrapper"));
   await waitFor(() => expect(patch).toHaveBeenCalledWith(expect.objectContaining({ baseRevision: "rev-2" })));
   expect(await screen.findByText(/revisionConflict/)).toBeInTheDocument();
-  rerender(tree({ ...graph, revision: "rev-3" })); fireEvent.click(button("Use latest revision"));
+  expect(screen.getByText("Current saved members")).toBeInTheDocument();
+  expect(screen.getAllByText("other/slow").length).toBeGreaterThan(0); fireEvent.click(button("Use latest revision"));
   expect(screen.getByText(/other\/slow/)).toBeInTheDocument(); fireEvent.click(button("Save wrapper"));
   await waitFor(() => expect(patch).toHaveBeenLastCalledWith(expect.objectContaining({ baseRevision: "rev-3", changes: [expect.objectContaining({ value: [{ provider: "anthropic", model: "claude-sonnet" }, { provider: "other", model: "slow" }] })] })));
+});
+
+test("failed conflict refresh blocks overwrite until a successful fetch", async () => {
+  const graph = fixture(); const client = new QueryClient();
+  vi.spyOn(api, "patchConfigGraph").mockResolvedValue({ result: "revisionConflict", revision: "rev-2" });
+  vi.spyOn(api, "getConfigGraph").mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ ...graph, revision: "rev-2" });
+  render(<QueryClientProvider client={client}><OrderedRoutes graph={graph} /></QueryClientProvider>);
+  await select("Wrapper", "wrapper"); fireEvent.click(button("Save wrapper"));
+  expect(await screen.findByText(/Could not refresh the graph/)).toBeInTheDocument();
+  expect(button("Use latest revision")).toBeUndefined();
+  fireEvent.click(button("Retry graph refresh"));
+  await waitFor(() => expect(button("Use latest revision")).toBeDefined());
+  expect(screen.getByText("Current saved members")).toBeInTheDocument();
 });
