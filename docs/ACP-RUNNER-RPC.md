@@ -110,7 +110,8 @@ both `serverAuth` and `clientAuth` extended key usages.
   before upgrading from a Windows build that used a marker file. Startup
   sweeps abandoned atomic-write temporaries (`*.secret.tmp`,
   `state.json.tmp`, `.store-identity-*`) while preserving live secrets and
-  the volume identity.
+  the volume identity; a temporary that cannot be removed fails startup
+  closed instead of leaving secret material behind for the next process.
 - Peer identity is then checked against the configured `bridgeIdentity`. Only
   that identity may use the RPC surface. The runner's own identity is accepted
   for `runner/health` only (readiness), and its `initialize` response carries no
@@ -228,7 +229,17 @@ must re-handshake before starting turns.
   Retiring is idempotent (`alreadyDraining`, `alreadyRevoked`), a missing
   version answers `not_found`, and `matchGraphRevision` pins the
   predecessor's own commit revision so a retire can never touch an
-  in-flight enrollment's stage.
+  in-flight enrollment's stage. A protected stage - probe-verified,
+  graph-confirmed, recovered or leased - is only reachable behind an exact
+  `matchGraphRevision` (or its exact stage ID), exactly like a scoped
+  revoke. Completion of a revoked predecessor is reported only after the
+  secret deletion is confirmed: a retry that still finds the secret
+  re-reports the recorded probe leases (so a failed probe cancellation is
+  retried with its process reap) and retries the deletion, answering an
+  error instead of `alreadyRevoked` until the tombstone's cleanup is done.
+  A drain whose secret erase fails keeps the revoked tombstone in memory
+  and the manifest; the periodic sweep and the next load retry the
+  deletion instead of dropping an unaccounted secret.
 - **Lease**: turns acquire a lease on a bound version until cleanup. Retired and
   revoked versions refuse new leases. `leaseTTL` must cover `turnTimeout`,
   cancellation grace, and the bounded cleanup window (session close, interrupt,
@@ -342,7 +353,17 @@ recorded TLS root and prove possession of the recorded store key. Changes
 to the CA file do not change the recorded root. Only a verified store's
 `not_found` response completes the intent. If a new root or volume replaces
 the original, keep the old runner reachable under the original trust until
-cleanup completes.
+cleanup completes. A durable pending revocation fails closed while a
+surviving unpinned reference may still own the same
+runner/instance/version: without a store proof such a reference cannot be
+partitioned to another volume, so the intent stays listed (no dial, no
+attempt charge) until the reference is removed, re-enrolled at a verified
+store, or the intent is explicitly cancelled - the graph hook records the
+intent with its executable transport, and neither the hook nor recovery
+erases the credential the survivor may still reference. The startup retry
+queue holds every runner exactly once per round: each durable intent is
+dialed and charged once per round, and a completed intent is never
+re-created from a stale row copy.
 
 `GET /api/v1/acp/revocations` lists exhausted intents and older intents
 that lack store proof. Unpinned intents require operator cleanup at the

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1274,4 +1275,244 @@ func mustStageID() string {
 		panic(err)
 	}
 	return id
+}
+
+// ----------------------------------------------------------------------------
+// Remaining security audit findings: retire completion honesty, protected
+// stages, startup hygiene fail-closed, drained tombstones
+// ----------------------------------------------------------------------------
+
+// stageProtectedForProbe stages one version, leases it for a management
+// probe and marks the probe verified, which makes the stage protected: it
+// may only be retired or revoked behind an exact graph revision match.
+func stageProtectedForProbe(t *testing.T, store *CredentialStore, instance string, revision uint64) CredentialInfo {
+	t.Helper()
+	staged, err := store.Stage(StageRequest{
+		InstanceID: instance, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: revision, StageID: mustStageID(),
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	lease, err := store.AcquireStagedLease(LeaseRequest{
+		InstanceID: instance, Version: staged.Version, Owner: "probe", TTL: time.Hour,
+	}, staged.StageID)
+	if err != nil {
+		t.Fatalf("staged probe lease: %v", err)
+	}
+	if err := store.protectProbedStage(lease.ID, staged.StageID); err != nil {
+		t.Fatalf("protect probed stage: %v", err)
+	}
+	return staged
+}
+
+// blockSecretDeletion replaces a secret file with a non-empty directory so
+// every deletion attempt fails until unblockSecretDeletion clears it.
+func blockSecretDeletion(t *testing.T, store *CredentialStore, instance string, version uint64) string {
+	t.Helper()
+	secret := store.secretPath(store.instanceDir(instance), version)
+	if err := os.Remove(secret); err != nil {
+		t.Fatalf("remove secret before fault injection: %v", err)
+	}
+	if err := os.Mkdir(secret, 0o700); err != nil {
+		t.Fatalf("replace secret with directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(secret, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("make secret directory non-empty: %v", err)
+	}
+	return secret
+}
+
+// TestRetireRequiresRevisionForProtectedStage: a probe-verified stage is
+// protected exactly like a scoped revoke - an unpinned retire must never
+// revoke a live enrollment's stage, while the exact revision match drains
+// it as usual.
+func TestRetireRequiresRevisionForProtectedStage(t *testing.T) {
+	store := newCredentialStore(t, "", 5, newFakeClock())
+	staged := stageProtectedForProbe(t, store, credInstanceA, 9)
+
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version}); !errors.Is(err, ErrCredentialNotBound) {
+		t.Fatalf("unpinned retire of a protected stage = %v, want ErrCredentialNotBound", err)
+	}
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 8, MatchGraphRevision: true}); !errors.Is(err, ErrGraphRevision) {
+		t.Fatalf("mismatching-revision retire of a protected stage = %v, want ErrGraphRevision", err)
+	}
+	res, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 9, MatchGraphRevision: true})
+	if err != nil || res.Info.State != credentialRevoked {
+		t.Fatalf("revision-pinned retire of a protected stage = %+v, %v; want revoked", res, err)
+	}
+	if len(res.CancelledLeases) != 1 {
+		t.Fatalf("protected stage retire lost the probe lease: %+v", res)
+	}
+}
+
+// TestRetireRetryKeepsTombstoneUntilDeletionConfirmed: a retire whose secret
+// deletion fails must not report completion, and its idempotent retry must
+// keep the durable revoked tombstone, retry the deletion and hand the
+// probe's cancellation identity back until deletion is confirmed and the
+// caller releases the lease.
+func TestRetireRetryKeepsTombstoneUntilDeletionConfirmed(t *testing.T) {
+	store := newCredentialStore(t, t.TempDir(), 5, newFakeClock())
+	staged := stageProtectedForProbe(t, store, credInstanceA, 9)
+	secret := blockSecretDeletion(t, store, credInstanceA, staged.Version)
+	req := RetireRequest{InstanceID: credInstanceA, Version: staged.Version, GraphRevision: 9, MatchGraphRevision: true}
+
+	first, err := store.Retire(req)
+	if err == nil {
+		t.Fatal("retire reported completion although the secret deletion failed")
+	}
+	if first.Info.State != credentialRevoked || len(first.CancelledLeases) != 1 {
+		t.Fatalf("failed retire result = %+v, want the revoked tombstone and the probe lease", first)
+	}
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked {
+		t.Fatalf("durable tombstone after the failed deletion = %+v, %v", status, err)
+	}
+
+	// The retry must not report completion while the deletion keeps failing
+	// and must re-report the probe's cancellation identity so a previously
+	// failed probe cancellation is retried.
+	second, err := store.Retire(req)
+	if err == nil {
+		t.Fatal("retire retry reported completion although the deletion still failed")
+	}
+	if !second.AlreadyRevoked || len(second.CancelledLeases) != 1 || second.CancelledLeases[0].InstanceID != credInstanceA {
+		t.Fatalf("retire retry = %+v, want AlreadyRevoked with the preserved cancellation identity", second)
+	}
+
+	// Once the deletion succeeds the retry completes, and the cancellation
+	// identity keeps coming back until the caller releases it.
+	if err := os.RemoveAll(secret); err != nil {
+		t.Fatalf("clear the deletion fault: %v", err)
+	}
+	third, err := store.Retire(req)
+	if err != nil {
+		t.Fatalf("retire retry after the fault cleared: %v", err)
+	}
+	if !third.AlreadyRevoked || len(third.CancelledLeases) != 1 {
+		t.Fatalf("completed retire = %+v, want the preserved cancellation identity", third)
+	}
+	if _, err := os.Stat(secret); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("secret survived the completed retire: %v", err)
+	}
+
+	// A fourth retire is a clean no-op while the probe lease is still
+	// recorded; once the caller releases it (the runner's cancel path) the
+	// periodic sweep collects the drained tombstone.
+	fourth, err := store.Retire(req)
+	if err != nil || len(fourth.CancelledLeases) != 1 {
+		t.Fatalf("retire before the probe released its lease = %+v, %v", fourth, err)
+	}
+	store.ReleaseLease(third.CancelledLeases[0].ID)
+	store.Sweep()
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("drained tombstone not collected after the probe lease released: %+v, %v", status, err)
+	}
+}
+
+// TestDrainedVersionKeepsTombstoneWhenSecretEraseFails: the drain of a
+// retired predecessor must not drop its manifest tombstone while the secret
+// file survives on disk - the periodic sweep retries the deletion instead
+// of leaving an unaccounted secret behind.
+func TestDrainedVersionKeepsTombstoneWhenSecretEraseFails(t *testing.T) {
+	store := newCredentialStore(t, t.TempDir(), 5, newFakeClock())
+	bound := stageAndBind(t, store, credInstanceA, credProfile, credSecretA, 9)
+	leaseID := mustLease(t, store, bound)
+	secret := blockSecretDeletion(t, store, credInstanceA, bound.Version)
+	if _, err := store.Retire(RetireRequest{InstanceID: credInstanceA, Version: bound.Version, GraphRevision: 9, MatchGraphRevision: true}); err != nil {
+		t.Fatalf("retire bound predecessor: %v", err)
+	}
+
+	// The last lease drains, but the tombstone must survive the failed
+	// secret deletion.
+	store.ReleaseLease(leaseID)
+	status, err := store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked {
+		t.Fatalf("drained version dropped despite failed secret erase: %+v, %v", status, err)
+	}
+	store.Sweep()
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 1 || status.Versions[0].State != credentialRevoked {
+		t.Fatalf("sweep dropped the tombstone despite failed secret erase: %+v, %v", status, err)
+	}
+
+	// Once the deletion succeeds the sweep collects the tombstone.
+	if err := os.RemoveAll(secret); err != nil {
+		t.Fatalf("clear the deletion fault: %v", err)
+	}
+	store.Sweep()
+	status, err = store.Status(credInstanceA)
+	if err != nil || len(status.Versions) != 0 {
+		t.Fatalf("tombstone not collected after the deletion succeeded: %+v, %v", status, err)
+	}
+}
+
+// TestStartupFailsClosedWhenTempCleanupFails: the startup sweep of
+// abandoned atomic-write temporaries must surface removal failures and fail
+// closed instead of leaving secret-bearing leftovers behind.
+func TestStartupFailsClosedWhenTempCleanupFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission-based fault injection is not enforced on this platform")
+	}
+	dir := t.TempDir()
+	store := newCredentialStore(t, dir, 3, newFakeClock())
+	if _, err := store.Stage(StageRequest{
+		InstanceID: credInstanceA, ProfileID: credProfile, AuthMethod: "api-key",
+		Secret: credSecretA, GraphRevision: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before restart: %v", err)
+	}
+
+	// An abandoned non-empty store-identity temporary cannot be removed:
+	// startup must fail closed.
+	identityTemp := filepath.Join(dir, ".store-identity-crash")
+	if err := os.Mkdir(identityTemp, 0o700); err != nil {
+		t.Fatalf("create abandoned identity temporary: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(identityTemp, "seed"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("fill abandoned identity temporary: %v", err)
+	}
+	if _, err := OpenCredentialStore(dir, 3); err == nil {
+		t.Fatal("startup succeeded although an abandoned identity temporary cannot be removed")
+	}
+	if err := os.RemoveAll(identityTemp); err != nil {
+		t.Fatalf("clear the identity fault: %v", err)
+	}
+
+	// An orphaned instance directory (crash between mkdir and manifest
+	// write) whose secret cannot be removed fails startup too.
+	orphan := filepath.Join(dir, "i-orphan")
+	if err := os.Mkdir(orphan, 0o700); err != nil {
+		t.Fatalf("create orphaned instance directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, "v000001.secret"), []byte("leftover"), 0o600); err != nil {
+		t.Fatalf("create orphaned secret: %v", err)
+	}
+	if err := os.Chmod(orphan, 0o500); err != nil {
+		t.Fatalf("restrict orphaned directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(orphan, 0o700) })
+	if _, err := OpenCredentialStore(dir, 3); err == nil {
+		t.Fatal("startup succeeded although an orphaned secret cannot be removed")
+	}
+
+	// With the fault cleared the same startup sweeps the leftovers.
+	if err := os.Chmod(orphan, 0o700); err != nil {
+		t.Fatalf("restore orphaned directory permissions: %v", err)
+	}
+	reopened, err := OpenCredentialStore(dir, 3, WithClock(newFakeClock().Now))
+	if err != nil {
+		t.Fatalf("startup after the faults cleared: %v", err)
+	}
+	defer reopened.Close()
+	if _, err := os.Stat(filepath.Join(orphan, "v000001.secret")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphaned secret survived the startup sweep: %v", err)
+	}
+	if _, err := os.Stat(store.secretPath(store.instanceDir(credInstanceA), 1)); err != nil {
+		t.Fatalf("live secret did not survive the startup sweep: %v", err)
+	}
 }

@@ -213,6 +213,13 @@ func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.F
 		}
 	}
 	rows := make([]store.OperationalStateRow, 0)
+	// Every credential reference a graph write removes becomes a durable
+	// revocation intent, even when a surviving unpinned legacy provider may
+	// still reference the same runner/instance/version: the row preserves
+	// the executable transport, and reconcile fails the revocation closed
+	// while that reference survives (acpRevocationBlockedByUnpinned) - the
+	// recorded intent must never erase a credential the graph still
+	// references through a store it cannot prove.
 	for _, key := range sortedProviderKeys(old.Providers) {
 		def := old.Providers[key]
 		if def.Protocol != config.ProtocolACP || def.ACP == nil {

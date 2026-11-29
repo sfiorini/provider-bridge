@@ -629,6 +629,22 @@ func (r *Router) reconcileACPRunners(ctx context.Context, runnerIDs []string) (m
 	r.acpMu.Lock()
 	defer r.acpMu.Unlock()
 
+	// The startup retry queue feeds this function; a duplicated runner id
+	// would process every intent twice in one pass - dialing twice,
+	// charging the durable attempt budget twice and re-upserting stale row
+	// copies whose intent already completed during the first pass. Dedup
+	// first so every intent is attempted exactly once per call.
+	deduplicated := make([]string, 0, len(runnerIDs))
+	seenRunners := make(map[string]bool, len(runnerIDs))
+	for _, id := range runnerIDs {
+		if seenRunners[id] {
+			continue
+		}
+		seenRunners[id] = true
+		deduplicated = append(deduplicated, id)
+	}
+	runnerIDs = deduplicated
+
 	cfg, err := r.store.LoadAll()
 	if err != nil {
 		return nil, fmt.Errorf("load config for acp reconcile: %w", err)
@@ -797,6 +813,14 @@ func (r *Router) reconcilePendingRevocation(ctx context.Context, cfg *config.Con
 				break
 			}
 		}
+		if err == nil && acpRevocationBlockedByUnpinned(cfg, transport.RunnerID, target.InstanceID, target.Version) {
+			// A surviving unpinned reference may still own this credential at
+			// an unknown store: fail closed and keep the intent durable (no
+			// dial, no attempt charge) until the reference is removed,
+			// re-enrolled at a verified store, or the intent is explicitly
+			// cancelled.
+			err = errors.New("an unpinned credential reference prevents safe revocation")
+		}
 		if err == nil {
 			_, err = r.attemptACPRevocation(ctx, cfg, transport, target.InstanceID, target.Version, &row)
 			if err == nil {
@@ -807,6 +831,29 @@ func (r *Router) reconcilePendingRevocation(ctx context.Context, cfg *config.Con
 	}
 	outcome.PendingRevocations = append(outcome.PendingRevocations, view)
 	outcome.RevocationErrs = append(outcome.RevocationErrs, fmt.Sprintf("revoke %s version %d: %v", target.InstanceID, target.Version, err))
+}
+
+// acpRevocationBlockedByUnpinned reports whether a surviving unpinned
+// reference on the recorded runner may still own the credential a pending
+// revocation would erase. Without a store proof such a reference cannot be
+// partitioned to another volume, so the revocation fails closed until the
+// reference is removed, re-enrolled at a verified store, or the intent is
+// explicitly cancelled. References pinned to another store never block: a
+// different volume's same-named instance and version is a different
+// credential.
+func acpRevocationBlockedByUnpinned(cfg *config.Config, runnerID, instance string, version uint64) bool {
+	if cfg == nil || runnerID == "" {
+		return false
+	}
+	for _, key := range sortedProviderKeys(cfg.ProviderDefs) {
+		def := cfg.ProviderDefs[key]
+		if !isACPProviderDef(def) || def.ACP.StoreID != "" || def.ACP.RunnerID != runnerID ||
+			def.ACP.CredentialInstance != instance || def.ACP.CredentialVersion != version {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // attemptACPRevocation charges the durable budget before dialing, so outages
@@ -984,61 +1031,60 @@ func (r *Router) ReconcileACPAtStartup(ctx context.Context) {
 			if outcome == nil {
 				continue
 			}
+			// Each runner enters the next retry round at most once, no matter
+			// how many independent intents (binds, revocations, predecessor
+			// cleanups) still wait for it: a duplicated queue entry would dial
+			// and charge every intent twice per round.
+			retryRunner := false
 			if outcome.Error != "" {
-				failed = append(failed, runnerID)
+				retryRunner = true
 				slog.Warn("acp startup reconcile attempt failed; retrying",
 					"runner", runnerID, "attempt", attempt, "error", outcome.Error)
-				continue
-			}
-			for _, ref := range outcome.Missing {
-				slog.Warn("acp startup reconcile found a committed credential missing at the runner; re-enroll it",
-					"runner", runnerID, "instance", ref.InstanceID, "version", ref.Version)
-			}
-			for _, info := range outcome.Recovered {
-				slog.Info("acp startup reconcile recovered an interrupted bind",
-					"runner", runnerID, "instance", info.InstanceID, "version", info.Version)
-			}
-			// A failed recovery bind leaves a committed reference staged at the
-			// runner: retry it within the same bounded budget as every other
-			// recoverable failure.
-			if len(outcome.RecoveryErrs) > 0 {
-				failed = append(failed, runnerID)
-				for _, bindErr := range outcome.RecoveryErrs {
-					slog.Warn("acp startup reconcile could not recover an interrupted bind; retrying",
-						"runner", runnerID, "attempt", attempt, "error", bindErr)
+			} else {
+				for _, ref := range outcome.Missing {
+					slog.Warn("acp startup reconcile found a committed credential missing at the runner; re-enroll it",
+						"runner", runnerID, "instance", ref.InstanceID, "version", ref.Version)
 				}
-				continue
-			}
-			retryRevocations := false
-			for _, target := range outcome.PendingRevocations {
-				if target.Exhausted || target.TransportMissing {
-					slog.Warn("acp startup reconcile found a pending revocation that requires operator action",
+				for _, info := range outcome.Recovered {
+					slog.Info("acp startup reconcile recovered an interrupted bind",
+						"runner", runnerID, "instance", info.InstanceID, "version", info.Version)
+				}
+				// A failed recovery bind leaves a committed reference staged at the
+				// runner: retry it within the same bounded budget as every other
+				// recoverable failure.
+				if len(outcome.RecoveryErrs) > 0 {
+					retryRunner = true
+					for _, bindErr := range outcome.RecoveryErrs {
+						slog.Warn("acp startup reconcile could not recover an interrupted bind; retrying",
+							"runner", runnerID, "attempt", attempt, "error", bindErr)
+					}
+				}
+				for _, target := range outcome.PendingRevocations {
+					if target.Exhausted || target.TransportMissing {
+						slog.Warn("acp startup reconcile found a pending revocation that requires operator action",
+							"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
+						continue
+					}
+					slog.Warn("acp startup reconcile could not finish a pending revocation; it stays durable for the next retry",
 						"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
-					continue
+					retryRunner = true
 				}
-				slog.Warn("acp startup reconcile could not finish a pending revocation; it stays durable for the next retry",
-					"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
-				retryRevocations = true
-			}
-			if retryRevocations {
-				failed = append(failed, runnerID)
-			}
-			for _, warning := range outcome.Unpinned {
-				slog.Warn("acp startup reconcile requires operator action for a credential reference",
-					"runner", runnerID, "reference", warning)
-			}
-			retryPredecessors := false
-			for _, target := range outcome.PredecessorCleanups {
-				if target.Exhausted || target.TransportMissing {
-					slog.Warn("acp startup reconcile found a predecessor cleanup that requires operator action",
+				for _, warning := range outcome.Unpinned {
+					slog.Warn("acp startup reconcile requires operator action for a credential reference",
+						"runner", runnerID, "reference", warning)
+				}
+				for _, target := range outcome.PredecessorCleanups {
+					if target.Exhausted || target.TransportMissing {
+						slog.Warn("acp startup reconcile found a predecessor cleanup that requires operator action",
+							"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
+						continue
+					}
+					slog.Warn("acp startup reconcile could not finish a predecessor cleanup; it stays durable for the next retry",
 						"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
-					continue
+					retryRunner = true
 				}
-				slog.Warn("acp startup reconcile could not finish a predecessor cleanup; it stays durable for the next retry",
-					"runner", runnerID, "instance", target.InstanceID, "version", target.Version, "attempts", target.Attempts)
-				retryPredecessors = true
 			}
-			if retryPredecessors {
+			if retryRunner {
 				failed = append(failed, runnerID)
 			}
 		}

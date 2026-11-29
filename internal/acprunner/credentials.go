@@ -389,13 +389,17 @@ func (s *CredentialStore) load() error {
 	}
 	// Startup hygiene: a crash between an atomic write and its rename can
 	// leave secret-bearing temporary files. The volume lock guarantees no
-	// other process is mid-write, so abandoned temporaries are removed now.
+	// other process is mid-write, so abandoned temporaries are removed now;
+	// one that cannot be removed fails startup closed instead of leaving
+	// secret material behind for a later process to inherit.
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		if strings.HasPrefix(entry.Name(), ".store-identity-") {
-			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
+			// A crashed atomic identity write leaves a file; anything else
+			// under this prefix inside the exclusive volume is equally
+			// garbage.
+			if err := os.Remove(filepath.Join(s.dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: remove abandoned store identity temporary %q: %v", ErrCredentialStore, entry.Name(), err)
+			}
 		}
 	}
 	for _, entry := range entries {
@@ -408,7 +412,9 @@ func (s *CredentialStore) load() error {
 			if errors.Is(err, os.ErrNotExist) {
 				// Orphaned directory (crash between mkdir and manifest write):
 				// remove any secret files so nothing unaccounted for survives.
-				s.removeOrphanSecrets(dir)
+				if oerr := s.removeOrphanSecrets(dir); oerr != nil {
+					return oerr
+				}
 				continue
 			}
 			return fmt.Errorf("%w: read credential manifest: %v", ErrCredentialStore, err)
@@ -519,10 +525,10 @@ func (s *CredentialStore) load() error {
 	return nil
 }
 
-func (s *CredentialStore) removeOrphanSecrets(dir string) {
+func (s *CredentialStore) removeOrphanSecrets(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return fmt.Errorf("%w: read orphaned credential directory: %v", ErrCredentialStore, err)
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -530,9 +536,12 @@ func (s *CredentialStore) removeOrphanSecrets(dir string) {
 		}
 		name := entry.Name()
 		if strings.HasSuffix(name, ".secret") || strings.HasSuffix(name, ".tmp") {
-			_ = os.Remove(filepath.Join(dir, name))
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: remove orphaned credential file %q: %v", ErrCredentialStore, name, err)
+			}
 		}
 	}
+	return nil
 }
 
 // Stage writes one write-only secret version. The secret is fingerprinted for
@@ -830,11 +839,35 @@ func (s *CredentialStore) Retire(req RetireRequest) (RetireResult, error) {
 	if req.StageID != "" && req.StageID != ver.StageID {
 		return RetireResult{}, ErrCredentialNotStaged
 	}
+	// A protected stage - one a management probe verified, a committed graph
+	// reference confirmed, or a lease still holds - may only be retired behind
+	// an exact graph revision match, exactly like a scoped revoke: an unpinned
+	// retire must never revoke a live enrollment's stage.
+	if ver.State == credentialStaged && (ver.ProbeVerified || ver.graphConfirmed || ver.recovered || len(ver.leases) > 0) &&
+		req.StageID == "" && !req.MatchGraphRevision && req.GraphRevision == 0 {
+		return RetireResult{}, ErrCredentialNotBound
+	}
 	switch ver.State {
 	case credentialRetired:
 		return RetireResult{Info: infoOf(inst, ver), AlreadyDraining: true}, nil
 	case credentialRevoked:
-		return RetireResult{Info: infoOf(inst, ver), AlreadyRevoked: true}, nil
+		// A previous attempt already revoked this version. Completion is
+		// reported only after the tombstone's cleanup is confirmed: the
+		// recorded cancellation identities go back to the caller (a probe
+		// whose cancellation failed is retried) and the secret deletion is
+		// retried - a deletion that still fails keeps the intent pending
+		// instead of reporting completion.
+		res := RetireResult{Info: infoOf(inst, ver), AlreadyRevoked: true}
+		for _, lease := range ver.leases {
+			res.CancelledLeases = append(res.CancelledLeases, *lease)
+		}
+		if err := s.removeSecret(s.instanceDir(req.InstanceID), ver.Version); err != nil {
+			// The revoked tombstone stays durable in memory and the manifest;
+			// the deletion and the probe cancellation are retried on the next
+			// retire call.
+			return res, err
+		}
+		return res, nil
 	case credentialStaged:
 		// A staged predecessor lost the commit race: no turn can ever hold
 		// its lease, only a disposable management probe can. Revoke it and
@@ -1397,7 +1430,17 @@ func (s *CredentialStore) collectDrained(inst *instanceCredentials, keep *creden
 }
 
 func (s *CredentialStore) dropVersion(inst *instanceCredentials, ver *credentialVersion) {
-	s.removeSecret(s.instanceDir(inst.instanceID), ver.Version)
+	if err := s.removeSecret(s.instanceDir(inst.instanceID), ver.Version); err != nil {
+		// The secret could not be erased: keep a revoked tombstone in memory
+		// (the manifest still carries the version) so the periodic sweep and
+		// the next load retry the deletion instead of dropping an
+		// unaccounted secret from the manifest while it lives on disk.
+		ver.State = credentialRevoked
+		if ver.RevokedAt == nil {
+			ver.RevokedAt = ptrTime(s.now())
+		}
+		return
+	}
 	if inst.boundVersion == ver.Version {
 		inst.boundVersion = 0
 	}

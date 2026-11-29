@@ -46,13 +46,18 @@ type fakeACPRunner struct {
 	// requested.
 	suppressAppliedOption bool
 
-	staged     []acprunner.StageRequest
-	binds      []acprunner.BindRequest
-	revokes    []acprunner.RevokeRequest
-	retires    []acprunner.RetireRequest
-	probes     []acprunner.ProbeRequest
-	reconciles []acprunner.ReconcileRequest
-	statusIDs  []string
+	staged  []acprunner.StageRequest
+	binds   []acprunner.BindRequest
+	revokes []acprunner.RevokeRequest
+	retires []acprunner.RetireRequest
+	// revokeDials and retireDials count every credential/retire call,
+	// including the ones a configured error answers - the durable retry
+	// budget is charged per dial, not per recorded success.
+	revokeDials int
+	retireDials int
+	probes      []acprunner.ProbeRequest
+	reconciles  []acprunner.ReconcileRequest
+	statusIDs   []string
 }
 
 func newFakeACPRunner() *fakeACPRunner {
@@ -131,6 +136,7 @@ func (f *fakeACPRunner) Bind(_ context.Context, req acprunner.BindRequest) (acpr
 func (f *fakeACPRunner) Revoke(_ context.Context, req acprunner.RevokeRequest) (acprunner.RevokeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.revokeDials++
 	if f.revokeErr != nil {
 		return acprunner.RevokeResponse{}, f.revokeErr
 	}
@@ -144,6 +150,7 @@ func (f *fakeACPRunner) Revoke(_ context.Context, req acprunner.RevokeRequest) (
 func (f *fakeACPRunner) Retire(_ context.Context, req acprunner.RetireRequest) (acprunner.RetireResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.retireDials++
 	if f.retireErr != nil {
 		return acprunner.RetireResponse{}, f.retireErr
 	}
@@ -245,6 +252,18 @@ func (f *fakeACPRunner) reconcileRequests() []acprunner.ReconcileRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]acprunner.ReconcileRequest(nil), f.reconciles...)
+}
+
+func (f *fakeACPRunner) revokeDialCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.revokeDials
+}
+
+func (f *fakeACPRunner) retireDialCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.retireDials
 }
 
 func (f *fakeACPRunner) statusInstances() []string {
