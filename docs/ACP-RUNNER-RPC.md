@@ -113,7 +113,7 @@ both `serverAuth` and `clientAuth` extended key usages.
 | `credential/revoke` | bridge → runner | revoke one or all versions; cancels exactly the matching turns |
 | `credential/status` | bridge → runner | redacted per-instance versions, states, fingerprint, lease counts |
 | `credential/reconcile` | bridge → runner | compare with durable graph references; reclaim abandoned stages |
-| `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation |
+| `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation; a credentialed probe requires the profile to declare `credentialEnv` and re-verifies the staged auth method against the profile's supported methods before any process starts |
 | `turn/start` | bridge → runner | validate, lease, launch, negotiate, create session, confirm exact model, then stream |
 | `turn/cancel` | bridge → runner | send ACP `session/cancel` once, drain, escalate if needed |
 | `turn/update` | runner → bridge | ordered update (seq, kind, text/tool/permission/usage/diagnostic) |
@@ -249,11 +249,18 @@ and the rollback path are in
 
 Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
 `Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.
-The enrollment order is: stage with the expected graph revision → commit the
+The enrollment order is: stage with the expected graph revision → probe the
+staged credential with one real generation (rejected before commit) → commit the
 graph → bind with the returned stage ID, version and the same revision. A losing stage is reclaimed by
 `Reconcile`; a failed bind keeps the previous version serving. The graph
 revision and the credential generation are recorded so a restart cannot confuse
-an old stage with the committed one.
+an old stage with the committed one. A revocation that committed in the graph
+but failed at the runner is persisted as a durable pending revocation: every
+reconcile (per-runner, global and the retryable startup sweep) retries it, and
+`GET /api/v1/acp/revocations` with `POST /api/v1/acp/revocations/cancel` list
+and abandon them. A credentialed probe or turn on a profile without
+`credentialEnv` is refused with `invalid_params`: such a profile can never
+inject the secret, so its "successful" generation would prove nothing.
 
 ## Verification
 

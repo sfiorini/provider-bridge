@@ -262,6 +262,13 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		return
 	}
 
+	// An import that carries ACP providers must meet the ACP management
+	// authentication rule before anything is staged; the apply path enforces
+	// the same rule again when the staged rows commit.
+	if importTouchesACP(cfg) && !r.requireACPManagementAuth(w) {
+		return
+	}
+
 	// An import document is often a masked export: its secret fields hold the
 	// mask placeholders the management API emits ("/config/export" without
 	// include_secrets) rather than credentials. Resolve them against what the
@@ -482,7 +489,32 @@ func (r *Router) handleListChanges(w http.ResponseWriter, req *http.Request) {
 
 // POST /changes/apply
 func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request) {
-	err := r.configGraphService().ApplyPending(req.Context())
+	// Applying staged changes that touch an ACP provider shares the ACP
+	// lifecycle boundary: fail closed without a configured management token,
+	// commit under the ACP lifecycle lock, and record pending revocations
+	// for credential references the apply removed.
+	touchesACP, err := r.pendingChangesTouchACP()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to inspect pending changes: %v", err))
+		return
+	}
+	var beforeCfg *config.Config
+	if touchesACP {
+		if !r.requireACPManagementAuth(w) {
+			return
+		}
+		cfg, err := r.store.LoadAll()
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to read the current config: %v", err))
+			return
+		}
+		beforeCfg = cfg
+		r.acpMu.Lock()
+	}
+	err = r.configGraphService().ApplyPending(req.Context())
+	if touchesACP {
+		r.acpMu.Unlock()
+	}
 	if errors.Is(err, store.ErrRevisionConflict) {
 		respondError(w, http.StatusConflict, "revisionConflict", err.Error())
 		return
@@ -490,6 +522,9 @@ func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to apply changes: %v", err))
 		return
+	}
+	if touchesACP {
+		r.afterACPGraphEdit(req.Context(), beforeCfg)
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{

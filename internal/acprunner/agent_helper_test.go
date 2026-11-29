@@ -273,6 +273,35 @@ func (h *helperAgent) handlePrompt(msg helperMsg) {
 	case "refusal":
 		h.chunk("I cannot help with that.")
 		h.respond(msg.ID, map[string]any{"stopReason": "refusal"})
+	case "auth-verify":
+		// Recording upstream for the staged-credential authentication tests:
+		// the helper classifies the credential the runner actually injected
+		// (never the raw value) and answers like a vendor endpoint would.
+		key := os.Getenv("HELPER_API_KEY")
+		class := "valid"
+		switch {
+		case key == "":
+			class = "missing"
+		case strings.HasPrefix(key, "invalid"):
+			class = "invalid"
+		case strings.HasPrefix(key, "revoked"):
+			class = "revoked"
+		}
+		h.log("auth_verify", map[string]any{"injected": key != "", "class": class})
+		switch class {
+		case "missing":
+			h.respondError(msg.ID, -32001, "upstream rejected: no credential was injected")
+		case "invalid":
+			h.respondError(msg.ID, -32001, "upstream 401: invalid api key")
+		case "revoked":
+			h.respondError(msg.ID, -32001, "upstream 401: revoked api key")
+		default:
+			h.chunk("ok")
+			h.respond(msg.ID, map[string]any{
+				"stopReason": "end_turn",
+				"usage":      map[string]any{"inputTokens": 11, "outputTokens": 3, "totalTokens": 14},
+			})
+		}
 	case "unsolicited-cancel":
 		h.respond(msg.ID, map[string]any{"stopReason": "cancelled"})
 	case "unknown-stop":

@@ -1084,3 +1084,41 @@ func TestUpdateCountStopsAgent(t *testing.T) {
 		t.Fatalf("limit: updates=%d result=%+v", len(updates), res)
 	}
 }
+
+func TestProbeReverifiesStagedAuthMethodAgainstProfile(t *testing.T) {
+	// A staged version records the auth method it was enrolled with. If the
+	// runner's profile inventory is reconfigured and no longer supports that
+	// method, a probe must refuse to inject the secret instead of silently
+	// verifying it through an auth model the profile no longer declares.
+	tm := newTestManager(t, newTestProfile(t, "auth-verify"))
+	staged, err := tm.creds.Stage(StageRequest{
+		InstanceID:    "inst-authmodel",
+		ProfileID:     tm.profile.ID,
+		AuthMethod:    "api-key",
+		Secret:        "valid-secret",
+		GraphRevision: 9,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	reconfigured := tm.profile
+	reconfigured.AuthMethods = []string{"oauth"}
+	tm.manager.profiles[tm.profile.ID] = reconfigured
+
+	_, err = tm.manager.Probe(context.Background(), 1, ProbeRequest{
+		InstanceID:        "inst-authmodel",
+		ProfileID:         tm.profile.ID,
+		CredentialVersion: staged.Version,
+		StageID:           staged.StageID,
+		Prompt:            "Reply with exactly: OK",
+	})
+	if !errors.Is(err, ErrUnsupportedAuth) {
+		t.Fatalf("probe with drifted auth model error = %v, want ErrUnsupportedAuth", err)
+	}
+	// The refusal happens before any agent process starts.
+	for _, event := range helperEvents(t, helperLogPath(tm.profile)) {
+		if event == "start" {
+			t.Fatal("the rejected probe started an agent process")
+		}
+	}
+}

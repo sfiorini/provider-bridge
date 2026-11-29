@@ -37,6 +37,11 @@ type fakeACPRunner struct {
 	nextVersion   uint64
 	stageHook     func()
 	reconcileHook func()
+	probeHook     func()
+	// suppressAppliedOption models a runner that cannot confirm the
+	// selection: Probe returns no applied option even when one was
+	// requested.
+	suppressAppliedOption bool
 
 	staged     []acprunner.StageRequest
 	binds      []acprunner.BindRequest
@@ -136,12 +141,12 @@ func (f *fakeACPRunner) Status(_ context.Context, instanceID string) ([]acprunne
 
 func (f *fakeACPRunner) Reconcile(_ context.Context, req acprunner.ReconcileRequest) (acprunner.ReconcileResponse, error) {
 	f.mu.Lock()
+	f.reconciles = append(f.reconciles, req)
 	if f.reconcileErr != nil {
 		err := f.reconcileErr
 		f.mu.Unlock()
 		return acprunner.ReconcileResponse{}, err
 	}
-	f.reconciles = append(f.reconciles, req)
 	hook := f.reconcileHook
 	f.mu.Unlock()
 	if hook != nil {
@@ -152,12 +157,26 @@ func (f *fakeACPRunner) Reconcile(_ context.Context, req acprunner.ReconcileRequ
 
 func (f *fakeACPRunner) Probe(_ context.Context, req acprunner.ProbeRequest) (acprunner.ProbeResult, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.probeErr != nil {
-		return acprunner.ProbeResult{}, f.probeErr
+		err := f.probeErr
+		f.mu.Unlock()
+		return acprunner.ProbeResult{}, err
 	}
 	f.probes = append(f.probes, req)
-	return f.probeResult, nil
+	hook := f.probeHook
+	result := f.probeResult
+	suppress := f.suppressAppliedOption
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	// A conforming runner confirms the requested selection: the fake echoes
+	// the requested model option unless the test pins a mismatch or
+	// suppresses the confirmation on purpose.
+	if !suppress && result.AppliedModelOption == "" && req.ModelOption != "" {
+		result.AppliedModelOption = req.ModelOption
+	}
+	return result, nil
 }
 
 func (f *fakeACPRunner) Close() error { return nil }

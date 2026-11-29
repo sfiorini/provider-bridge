@@ -412,11 +412,14 @@ func New(cfg Config) *Server {
 	if cfg.Runtime != nil && cfg.Store != nil {
 		apiRouter := api.NewRouter(s.store, s.runtime, s.stats, s.pluginRegistry, s)
 		s.mux.Handle("/api/v1/", http.StripPrefix("/api/v1", apiRouter))
-		// Startup reconciliation is automatic and best-effort: it realigns
-		// every configured ACP runner with the committed graph and recovers
-		// credential binds interrupted by a crash between commit and bind.
+		// Startup reconciliation is automatic and retryable: it realigns
+		// every configured ACP runner with the committed graph, recovers
+		// credential binds interrupted by a crash between commit and bind,
+		// and retries runners (and durable pending revocations) with capped
+		// backoff, so a runner container that starts after the bridge still
+		// converges without a manual call.
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			apiRouter.ReconcileACPAtStartup(ctx)
 		}()

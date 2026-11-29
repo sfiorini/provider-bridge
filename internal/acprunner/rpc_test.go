@@ -1424,3 +1424,164 @@ func TestStartAcknowledgementPrecedesEveryUpdate(t *testing.T) {
 		t.Fatal("expected ordered updates before terminal")
 	}
 }
+
+// ----------------------------------------------------------------------------
+// Staged-credential authentication against the real runner
+// ----------------------------------------------------------------------------
+
+// helperAuthClasses decodes the auth_verify classifications the helper agent
+// recorded, proving the runner actually injected each staged secret into the
+// agent process (the recording upstream).
+func helperAuthClasses(t *testing.T, path string) []string {
+	t.Helper()
+	out := make([]string, 0)
+	for _, entry := range readHelperLog(t, path) {
+		if entry["event"] != "auth_verify" {
+			continue
+		}
+		if class, ok := entry["class"].(string); ok {
+			out = append(out, class)
+		}
+	}
+	return out
+}
+
+func TestStagedProbeVerifiesCredentialOverRealRunner(t *testing.T) {
+	tr := startTestRunner(t, "auth-verify", nil)
+	client := tr.dial(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	stage := func(secret string) CredentialInfo {
+		staged, err := client.Stage(ctx, StageRequest{
+			InstanceID:    "inst-auth",
+			ProfileID:     "helper",
+			AuthMethod:    "api-key",
+			Secret:        secret,
+			GraphRevision: 9,
+		})
+		if err != nil {
+			t.Fatalf("stage %q: %v", secret, err)
+		}
+		return staged
+	}
+	probeStaged := func(info CredentialInfo) ProbeResult {
+		probe, err := client.Probe(ctx, ProbeRequest{
+			InstanceID:        "inst-auth",
+			ProfileID:         "helper",
+			CredentialVersion: info.Version,
+			StageID:           info.StageID,
+			Prompt:            "Reply with exactly: OK",
+		})
+		if err != nil {
+			t.Fatalf("probe staged version %d: %v", info.Version, err)
+		}
+		return probe
+	}
+
+	// An invalid secret must fail the staged probe: the recording upstream
+	// answers with the vendor's rejection and the previous generation is
+	// retained (nothing was bound).
+	invalid := stage("invalid-secret")
+	if probe := probeStaged(invalid); probe.Prompt == nil || probe.Prompt.Outcome != OutcomeFailure {
+		t.Fatalf("invalid-credential probe = %+v, want a failed prompt outcome", probe)
+	}
+
+	// A working secret must pass the staged probe with one real generation.
+	valid := stage("valid-secret")
+	probe := probeStaged(valid)
+	if probe.Prompt == nil || probe.Prompt.Outcome != OutcomeSuccess {
+		t.Fatalf("valid-credential probe = %+v, want a successful prompt outcome", probe)
+	}
+
+	// The recording upstream must show the runner injected both secrets,
+	// classified by content, in attempt order.
+	classes := helperAuthClasses(t, helperLogPath(tr.profile))
+	if len(classes) != 2 || classes[0] != "invalid" || classes[1] != "valid" {
+		t.Fatalf("recording upstream classifications = %v", classes)
+	}
+
+	// Bind the working secret, then revoke it: a probe of the revoked
+	// version must be refused before any process starts.
+	if _, err := client.Bind(ctx, BindRequest{
+		StageID:       valid.StageID,
+		InstanceID:    "inst-auth",
+		Version:       valid.Version,
+		GraphRevision: 9,
+	}); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err := client.Revoke(ctx, RevokeRequest{InstanceID: "inst-auth", Version: valid.Version}); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := client.Probe(ctx, ProbeRequest{
+		InstanceID:        "inst-auth",
+		ProfileID:         "helper",
+		CredentialVersion: valid.Version,
+		Prompt:            "Reply with exactly: OK",
+	}); !isRPCError(err, CodeRevoked) {
+		t.Fatalf("probe on revoked credential error = %v, want revoked", err)
+	}
+
+	// The invalid stage was never bound and never served a generation.
+	status, err := client.Status(ctx, "inst-auth")
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if len(status) != 1 || status[0].BoundVersion != 0 {
+		t.Fatalf("status after failed probes = %+v, want no bound version", status)
+	}
+}
+
+func TestCredentialedProbeAndTurnRequireCredentialInjection(t *testing.T) {
+	// A profile without credentialEnv can never inject a secret, so a
+	// credentialed probe or turn on it would run anonymously and "succeed"
+	// regardless of the secret. Both must be rejected up front.
+	tr := startTestRunner(t, "auth-verify", func(cfg *ServerConfig) {
+		profile := cfg.Profiles[0]
+		profile.CredentialEnv = ""
+		cfg.Profiles[0] = profile
+	})
+	client := tr.dial(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	staged, err := client.Stage(ctx, StageRequest{
+		InstanceID:    "inst-noinject",
+		ProfileID:     "helper",
+		AuthMethod:    "api-key",
+		Secret:        "valid-secret",
+		GraphRevision: 9,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if _, err := client.Probe(ctx, ProbeRequest{
+		InstanceID:        "inst-noinject",
+		ProfileID:         "helper",
+		CredentialVersion: staged.Version,
+		StageID:           staged.StageID,
+		Prompt:            "Reply with exactly: OK",
+	}); !isRPCError(err, CodeInvalidParams) {
+		t.Fatalf("staged probe without credential injection error = %v, want invalid_params", err)
+	}
+	if _, err := client.Bind(ctx, BindRequest{
+		StageID:       staged.StageID,
+		InstanceID:    "inst-noinject",
+		Version:       staged.Version,
+		GraphRevision: 9,
+	}); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err := client.StartTurn(ctx, TurnRequest{
+		TurnID:            "turn-noinject",
+		InstanceID:        "inst-noinject",
+		CredentialVersion: staged.Version,
+		ProfileID:         "helper",
+		ModelOption:       "recorder/rec-a",
+		Prompt:            "Reply OK",
+		PermissionMode:    PermissionDeny,
+	}); !isRPCError(err, CodeInvalidParams) {
+		t.Fatalf("credentialed turn without credential injection error = %v, want invalid_params", err)
+	}
+}

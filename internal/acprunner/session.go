@@ -679,6 +679,9 @@ func (m *Manager) validateTurn(req TurnRequest) (Profile, error) {
 	if len(req.Images) > 0 && !profile.PromptCaps.Image {
 		return Profile{}, fmt.Errorf("%w: images are not negotiated for profile %q", ErrTurnPromptCaps, profile.ID)
 	}
+	if req.CredentialVersion > 0 && profile.CredentialEnv == "" {
+		return Profile{}, fmt.Errorf("%w: profile %q declares no credentialEnv, so a credentialed turn could never inject the secret it is charged with", ErrUnsupportedAuth, profile.ID)
+	}
 	if req.Prompt == "" && len(req.Images) == 0 {
 		return Profile{}, fmt.Errorf("%w: prompt is empty", ErrTurnPrompt)
 	}
@@ -2034,6 +2037,14 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 	if err := validatePermission(profile, req.PermissionMode); err != nil {
 		return nil, err
 	}
+	// A credentialed probe must actually inject the staged or bound secret
+	// into the agent process. A profile without a credential environment can
+	// never verify authentication: its probe would run anonymously and
+	// "succeed" regardless of the secret, so fail closed before a process
+	// starts.
+	if req.CredentialVersion > 0 && profile.CredentialEnv == "" {
+		return nil, fmt.Errorf("%w: profile %q declares no credentialEnv, so a credentialed probe cannot inject the secret it is meant to verify", ErrUnsupportedAuth, profile.ID)
+	}
 	registered := false
 	m.mu.Lock()
 	if m.closed {
@@ -2079,6 +2090,18 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 			return nil, err
 		}
 		lease = acquired
+		// Re-verify the provider-specific auth model at probe time: the
+		// version was staged against this profile's supported methods, but the
+		// runner's profile inventory may have been reconfigured since. A probe
+		// must never inject a secret through an auth method the profile no
+		// longer supports.
+		if _, info, secretErr := m.creds.Secret(lease.ID); secretErr != nil {
+			m.creds.ReleaseLease(lease.ID)
+			return nil, secretErr
+		} else if !contains(profile.AuthMethods, info.AuthMethod) {
+			m.creds.ReleaseLease(lease.ID)
+			return nil, fmt.Errorf("%w: credential version %d of %q was staged with auth method %q, which profile %q no longer supports", ErrUnsupportedAuth, req.CredentialVersion, req.InstanceID, info.AuthMethod, profile.ID)
+		}
 	}
 	turn := &activeTurn{
 		limits:   m.limits,

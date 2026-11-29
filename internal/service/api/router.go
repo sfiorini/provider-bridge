@@ -2,6 +2,8 @@ package api
 
 import (
 	"net/http"
+	"time"
+
 	"providerbridge/internal/service/configgraph"
 	"sync"
 
@@ -26,6 +28,9 @@ type Router struct {
 	registry   *plugin.Registry
 	acpFactory ACPRunnerFactory
 	acpLogins  *acpLoginStore
+	// acpStartupRetryBackoff is the base backoff of the retryable ACP startup
+	// recovery; zero selects the production default of one second.
+	acpStartupRetryBackoff time.Duration
 	// acpMu serializes the ACP credential lifecycle (enrollment, rotation,
 	// revocation, reconciliation) inside this process. Graph commits stay
 	// serialized by the config graph writer lock; this mutex adds the runner
@@ -115,6 +120,8 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	mux.HandleFunc("POST /acp/providers/{key}/login", acp(r.handleACPProviderLogin))
 	mux.HandleFunc("GET /acp/login/callback", acp(r.handleACPLoginCallback))
 	mux.HandleFunc("POST /acp/reconcile", acp(r.handleACPReconcile))
+	mux.HandleFunc("GET /acp/revocations", acp(r.handleACPListRevocations))
+	mux.HandleFunc("POST /acp/revocations/cancel", acp(r.handleACPCancelRevocation))
 
 	// Offer endpoints
 	mux.HandleFunc("POST /providers/{key}/offers", r.handleCreateOffer)

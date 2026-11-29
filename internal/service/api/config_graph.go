@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"providerbridge/internal/config"
 	"providerbridge/internal/service/configgraph"
 )
 
@@ -49,13 +50,51 @@ func (r *Router) handlePatchConfigGraph(w http.ResponseWriter, req *http.Request
 		return
 	}
 
+	// A patch that touches an ACP provider shares the ACP lifecycle
+	// boundary: it fails closed without a configured management token and
+	// commits serialized against enrollment, rotation, revocation and
+	// reconcile, and removed credential references become durable pending
+	// revocations.
+	touchesACP, beforeCfg, err := r.acpPatchGuardContext(body)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "config_graph_error", fmt.Sprintf("failed to read the current config: %v", err))
+		return
+	}
+	if touchesACP && !r.requireACPManagementAuth(w) {
+		return
+	}
+	r.acpMu.Lock()
 	resp, err := r.configGraphService().Patch(req.Context(), body)
+	r.acpMu.Unlock()
 	if err != nil {
 		slog.Default().Error("patch config graph failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "config_graph_error", fmt.Sprintf("failed to update config graph: %v", err))
 		return
 	}
+	if touchesACP && configGraphCommitted(resp) {
+		r.afterACPGraphEdit(req.Context(), beforeCfg)
+	}
 	respondConfigGraphPatch(w, resp)
+}
+
+// acpPatchGuardContext loads the config snapshot needed to decide whether a
+// graph patch touches ACP, and to snapshot the state the edit starts from
+// (including the runner coordinates a removed reference must be revoked at).
+func (r *Router) acpPatchGuardContext(body configgraph.PatchRequest) (bool, *config.Config, error) {
+	cfg, err := r.store.LoadAll()
+	if err != nil {
+		return false, nil, err
+	}
+	if !patchTouchesACP(cfg, body) {
+		return false, nil, nil
+	}
+	return true, cfg, nil
+}
+
+// configGraphCommitted reports whether a graph response describes a durable
+// commit (published now or pending a restart), as opposed to a rejection.
+func configGraphCommitted(resp configgraph.PatchResponse) bool {
+	return resp.Result == configgraph.ResultCommitted || resp.Result == configgraph.ResultRestartRequired
 }
 
 func (r *Router) handleValidateConfigGraph(w http.ResponseWriter, req *http.Request) {
@@ -94,7 +133,15 @@ func (r *Router) handleCreateConfigResource(w http.ResponseWriter, req *http.Req
 		return
 	}
 
+	// Creating an ACP provider through the generic resource surface must
+	// meet the same authentication and lifecycle rules as ACP management.
+	touchesACP := createdProviderTouchesACP(kind, body.Value)
+	if touchesACP && !r.requireACPManagementAuth(w) {
+		return
+	}
+	r.acpMu.Lock()
 	resp, err := r.configGraphService().CreateResource(req.Context(), kind, body.ID, body.Value)
+	r.acpMu.Unlock()
 	if err != nil {
 		slog.Default().Error("create config graph resource failed", "kind", kind, "id", body.ID, "error", err)
 		respondError(w, http.StatusInternalServerError, "config_graph_error", fmt.Sprintf("failed to create config resource: %v", err))
@@ -120,13 +167,45 @@ func (r *Router) handleDeleteConfigResource(w http.ResponseWriter, req *http.Req
 		respondError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
+	// Deleting an ACP provider removes its credential reference; it must
+	// meet the ACP authentication rule and hand the removed reference to
+	// the durable pending-revocation machinery.
+	touchesACP, beforeCfg, err := r.acpDeleteGuardContext(kind, id)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "config_graph_error", fmt.Sprintf("failed to read the current config: %v", err))
+		return
+	}
+	if touchesACP && !r.requireACPManagementAuth(w) {
+		return
+	}
+	r.acpMu.Lock()
 	resp, err := r.configGraphService().DeleteResource(req.Context(), kind, id, baseRevision)
+	r.acpMu.Unlock()
 	if err != nil {
 		slog.Default().Error("delete config graph resource failed", "kind", kind, "id", id, "error", err)
 		respondError(w, http.StatusInternalServerError, "config_graph_error", fmt.Sprintf("failed to delete config resource: %v", err))
 		return
 	}
+	if touchesACP && configGraphCommitted(resp) {
+		r.afterACPGraphEdit(req.Context(), beforeCfg)
+	}
 	respondConfigGraphPatch(w, resp)
+}
+
+// acpDeleteGuardContext reports whether deleting one resource removes an
+// ACP provider, and snapshots the state the deletion starts from.
+func (r *Router) acpDeleteGuardContext(kind configgraph.ResourceKind, id string) (bool, *config.Config, error) {
+	if kind != configgraph.ResourceProvider {
+		return false, nil, nil
+	}
+	cfg, err := r.store.LoadAll()
+	if err != nil {
+		return false, nil, err
+	}
+	if def, ok := cfg.ProviderDefs[id]; !ok || !isACPProviderDef(def) {
+		return false, nil, nil
+	}
+	return true, cfg, nil
 }
 
 func respondConfigGraphPatch(w http.ResponseWriter, resp configgraph.PatchResponse) {
