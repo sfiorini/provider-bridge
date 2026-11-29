@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"providerbridge/internal/config"
@@ -33,6 +35,10 @@ type fixtureOptions struct {
 	mutateConfig  func(*config.Config)
 	routerOptions []RouterOption
 }
+
+// memDBSeq names the per-fixture shared-cache memory databases uniquely
+// across the whole test binary.
+var memDBSeq int64
 
 // newFixture creates a test fixture for API e2e tests.
 func newFixture(t *testing.T) *testFixture {
@@ -99,8 +105,12 @@ func newFixtureWithOptions(t *testing.T, opts fixtureOptions) *testFixture {
 
 	rt := runtime.NewRuntime(cfg, nil, nil)
 
-	// Build in-memory SQLite store.
-	database, err := sql.Open("sqlite", ":memory:")
+	// Build in-memory SQLite store. Use a shared-cache named memory database:
+	// database/sql opens additional connections under concurrency, and a
+	// plain ":memory:" DSN would hand each new connection its own empty
+	// database. The unique name keeps each fixture isolated.
+	seq := atomic.AddInt64(&memDBSeq, 1)
+	database, err := sql.Open("sqlite", fmt.Sprintf("file:api_fixture_%d?mode=memory&cache=shared", seq))
 	if err != nil {
 		t.Fatalf("sql.Open error = %v", err)
 	}

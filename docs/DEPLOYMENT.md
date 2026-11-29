@@ -202,19 +202,27 @@ deployment without a runner simply have no ACP offers.
 |---|---|---|---|
 | **Add a runner** | A new container, its certificate, its private network, its per-instance credential volume | Deployment (administrator) | This document, Compose |
 | **Install an agent profile** | A new executable, argv template, auth methods, model-selection mechanism and sandbox policy inside an existing runner image | Deployment (administrator) | `profiles:` in the runner configuration + image rebuild |
-| **Enroll a provider instance** | A graph entry binding a runner identity, a profile ID and a credential generation to a model offer | Runtime (console / management API) | Console, once story 3C lands |
+| **Enroll a provider instance** | A graph entry binding a runner identity, a profile ID and a credential generation to a model offer | Runtime (management API, story 3C) | Management API |
 
 A consumer never supplies a command, environment, working directory, MCP URL or
 credential. It selects a public model ID; the gateway picks the runner.
 
 > **Status of the console half.** Story 3C (authenticated bridge management
-> endpoints for enrollment, status, probe, discovery, rotation and revoke) is
-> not implemented in this repository version. There is therefore **no supported
-> way to register a runner or enroll credentials through the gateway today**,
-> and no endpoint to call. Everything below that concerns Compose, PKI,
+> endpoints for enrollment, status, probe, discovery, rotation and revoke) **is
+> implemented**: `POST /api/v1/acp/providers/{key}/enroll`, `bind`, `rotate`,
+> `revoke`, `POST /api/v1/acp/providers/{key}/offers`, `GET /api/v1/acp/runners/{runner}/health|profiles|probe`,
+> `POST /api/v1/acp/reconcile` and `GET /api/v1/acp/revocations` with
+> `POST /api/v1/acp/revocations/cancel`. Every ACP-changing surface (including
+> graph edits, imports, staged-change applies and offer mutations) fails
+> closed without a configured management token and commits serialized under
+> the ACP lifecycle lock. Everything below that concerns Compose, PKI,
 > profiles, readiness, isolation, troubleshooting and rollback is implemented
-> and documented here; the console steps are marked with the exact dependency
-> until 3C lands.
+> and documented here. **Vendor authentication qualification is OPEN** (see
+> the qualification-status note in
+> [ACP-RUNNER-RPC.md](ACP-RUNNER-RPC.md)): the enrollment probe verifies a
+> staged credential against the runner's recording harness, but no evidence
+> in this branch shows a real vendor key against the live vendor endpoint on
+> the shipping Linux artifact.
 
 ### 1. Build the qualified agent image
 
@@ -381,23 +389,38 @@ startup with a credential-directory or workspace-directory error, inspect the
 volume and recreate it (you lose staged credentials, which are replaceable by
 rotation) rather than widening permissions.
 
-### 6. Register and discover it (console, once 3C lands)
+### 6. Register and discover it (management API)
 
-Story 3C owns the authenticated bridge management endpoints; they do not exist
-in this version. The intended flow, so you can plan for it, is the enrollment
-order from the RPC contract: choose the installed profile → create the provider
-instance (`protocol: acp`, runner identity, profile ID) → enter the provider key
-write-only (or complete the profile's supported device/browser login) → test
-authentication with a disposable session → discover models → enable the offers
-you want, in order → save at the expected graph revision. The runner stages the
-secret with that revision, the graph commits, then the runner binds the stage.
-A failed bind keeps the previous version serving; a losing stage is reclaimed by
-reconciliation.
+The authenticated bridge management endpoints implement the enrollment
+order from the RPC contract. With the management token configured
+(`server.auth_token`), the flow is:
 
-Until then, do **not** hand-edit an ACP instance into `config.yml`: the graph
-validation that accepts `protocol: acp`, the credential references and the
-management endpoints all arrive together in 3C. HTTP providers are unaffected
-and keep working exactly as documented above.
+1. Choose the installed profile: `GET /api/v1/acp/runners/{runner}/profiles`
+   (the runner identity is the `runner.id` from the runner config).
+2. Enroll the provider: `POST /api/v1/acp/providers/{key}/enroll` with the
+   runner coordinates, `profile_id`, `auth_method` and the write-only
+   provider key. The runner stages the secret, the bridge probes it with one
+   real generation (a refused or rejected probe never commits), the graph
+   commits at the expected revision, then the runner binds the stage. A failed
+   bind keeps the previous version serving and reconcile recovers it
+   automatically; a losing stage is reclaimed by reconciliation.
+3. Discover models: `POST /api/v1/acp/runners/{runner}/probe` - the response
+   lists the exact advertised options and flags previously enabled offers
+   whose selection disappeared upstream.
+4. Enable offers: `POST /api/v1/acp/providers/{key}/offers` with the exact
+   `model_option` (the runner must confirm the applied selection), an optional
+   slug and optional explicit prices - an explicit zero is a real price.
+5. Rotate with `POST .../rotate` (runner coordinates are immutable on an
+   existing provider), revoke with `POST .../revoke`. A revoke that commits in
+   the graph but fails at the runner stays as a durable pending revocation
+   listed by `GET /api/v1/acp/revocations`, retried by every reconcile, and
+   can be abandoned with `POST /api/v1/acp/revocations/cancel`.
+
+Device/browser login flows are rejected explicitly (`browser_login_not_implemented`):
+enroll a write-only secret instead. Do **not** hand-edit an ACP instance into
+`config.yml` while the store is live; the management surface owns the
+credential lifecycle. HTTP providers are unaffected and keep working exactly
+as documented above.
 
 ### Egress
 

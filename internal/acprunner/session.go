@@ -2178,8 +2178,16 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 		case promptErr != nil:
 			probe.Outcome = OutcomeFailure
 			probe.Error = &TurnError{Code: "agent_prompt_failed", Message: promptErr.Error()}
-		case resp.StopReason == acp.StopReasonEndTurn, resp.StopReason == acp.StopReasonRefusal:
+		case resp.StopReason == acp.StopReasonEndTurn:
 			probe.Outcome = OutcomeSuccess
+		case resp.StopReason == acp.StopReasonRefusal:
+			// A probe is a verification generation (authentication test or
+			// exact model selection): a refusal proves nothing, and a
+			// vendor-rejected credential often surfaces exactly this way,
+			// so refusal must never count as verification success. Consumer
+			// turns keep mapping refusal to a successful stop.
+			probe.Outcome = OutcomeFailure
+			probe.Error = &TurnError{Code: "agent_refused", Message: "the agent refused the probe prompt; refusal is not authentication or selection proof"}
 		case resp.StopReason == acp.StopReasonMaxTokens, resp.StopReason == acp.StopReasonMaxTurnRequests:
 			probe.Outcome = OutcomeIncomplete
 		case resp.StopReason == acp.StopReasonCancelled:

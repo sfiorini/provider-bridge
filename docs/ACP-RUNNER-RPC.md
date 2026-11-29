@@ -3,11 +3,19 @@
 **Implemented in story 3A (2026-11-28).** This file documents the private
 contract between Provider Bridge and the ACP runner process that
 `internal/acprunner` and `cmd/acp-runner` implement. The normative design is
-[ACP-AND-MODEL-ROUTING-DESIGN.md](ACP-AND-MODEL-ROUTING-DESIGN.md); the
-OpenCode v2.4.2 evidence is in
-[ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md). Packaging
+[ACP-AND-MODEL-ROUTING-DESIGN.md](ACP-AND-MODEL-ROUTING-DESIGN.md). Packaging
 (story 3B) and the authenticated management endpoints (story 3C) consume this
 contract; they do not extend it.
+
+> **Qualification status.** The mechanics below are implemented and unit/e2e
+> tested with a scripted agent (the test binary doubling as an ACP peer) and a
+> recording auth upstream. **Real vendor authentication qualification is
+> OPEN**: no evidence in this branch shows an actual vendor key authenticating
+> against the live vendor endpoint on the shipping Linux artifact. The M1
+> OpenCode qualification harness and its evidence live on the qualification
+> branch (`test(e2e)`: 6d66dcb, cc79aac, d948fc5), not in this tree. Treat
+> vendor login and credential behavior as unverified until that evidence is
+> reproduced on the shipping artifact.
 
 ## Boundary
 
@@ -113,7 +121,7 @@ both `serverAuth` and `clientAuth` extended key usages.
 | `credential/revoke` | bridge → runner | revoke one or all versions; cancels exactly the matching turns |
 | `credential/status` | bridge → runner | redacted per-instance versions, states, fingerprint, lease counts |
 | `credential/reconcile` | bridge → runner | compare with durable graph references; reclaim abandoned stages |
-| `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation; a credentialed probe requires the profile to declare `credentialEnv` and re-verifies the staged auth method against the profile's supported methods before any process starts |
+| `probe` | bridge → runner | disposable session: exact model options, MCP caps, optional authentication-test generation; a credentialed probe requires the profile to declare `credentialEnv` and re-verifies the staged auth method against the profile's supported methods before any process starts. **A refused probe prompt is a failure (`agent_refused`), never an authentication or selection success**; consumer turns keep mapping `refusal` to a successful stop |
 | `turn/start` | bridge → runner | validate, lease, launch, negotiate, create session, confirm exact model, then stream |
 | `turn/cancel` | bridge → runner | send ACP `session/cancel` once, drain, escalate if needed |
 | `turn/update` | runner → bridge | ordered update (seq, kind, text/tool/permission/usage/diagnostic) |
@@ -255,10 +263,17 @@ graph → bind with the returned stage ID, version and the same revision. A losi
 `Reconcile`; a failed bind keeps the previous version serving. The graph
 revision and the credential generation are recorded so a restart cannot confuse
 an old stage with the committed one. A revocation that committed in the graph
-but failed at the runner is persisted as a durable pending revocation: every
-reconcile (per-runner, global and the retryable startup sweep) retries it, and
+but failed at the runner is persisted as a durable pending revocation: the
+intent (and the recoverable runner transport, including after the last
+provider of a runner was deleted) is recorded **inside the same SQLite
+transaction as the graph change** by the store's graph-commit hook, so no
+crash window can lose it. Every reconcile (per-runner, global and the
+retryable startup sweep) retries it, a row whose generation is already gone
+at the runner is completed, automatic retries are bounded per row, and
 `GET /api/v1/acp/revocations` with `POST /api/v1/acp/revocations/cancel` list
-and abandon them. A credentialed probe or turn on a profile without
+and abandon them. A revocation whose generation is already gone at the
+runner (`not_found`) is completed, not retried. A credentialed probe or turn on
+a profile without
 `credentialEnv` is refused with `invalid_params`: such a profile can never
 inject the secret, so its "successful" generation would prove nothing.
 

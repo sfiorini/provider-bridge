@@ -75,6 +75,15 @@ func NewRouter(cfg ConfigStore, rt *runtime.Runtime, st *stats.SessionStats, reg
 		opt(r)
 	}
 
+	// Install the atomic graph-commit hook: every graph write records the
+	// ACP revocation intent (with the recoverable runner transport) in the
+	// same SQLite transaction as the graph change, so no ACP-changing path
+	// and no crash window can lose it. Idempotent: a store shared by several
+	// router instances (tests) re-installs the same stateless hook.
+	if hookSetter, ok := cfg.(store.GraphCommitHookSetter); ok {
+		hookSetter.SetGraphCommitHook(acpGraphCommitHook{})
+	}
+
 	mux := http.NewServeMux()
 
 	// Auth middleware for all API routes.

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -425,8 +426,12 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		})
 	}
 
-	ids, err := r.store.StageChanges(req.Context(), staged)
+	ids, err := r.stageImportUnderACPLock(&cfg, staged)
 	if err != nil {
+		if errors.Is(err, store.ErrRevisionConflict) {
+			respondError(w, http.StatusConflict, "revision_conflict", err.Error())
+			return
+		}
 		respondError(w, http.StatusInternalServerError, "stage_error", err.Error())
 		return
 	}
@@ -440,6 +445,19 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		"count":   len(changes),
 		"message": fmt.Sprintf("config validated; %d pending changes created, call POST /changes/apply to apply", len(changes)),
 	})
+}
+
+// stageImportUnderACPLock writes one import's staged rows. An import that
+// carries ACP providers stages under the ACP lifecycle lock: the apply
+// handler classifies the pending set under the same lock, so a staged
+// import can never slip an ACP-changing row past that classification while
+// an apply is in flight.
+func (r *Router) stageImportUnderACPLock(cfg *config.Config, staged []store.ChangeRow) ([]int64, error) {
+	if importTouchesACP(*cfg) {
+		r.acpMu.Lock()
+		defer r.acpMu.Unlock()
+	}
+	return r.store.StageChanges(context.Background(), staged)
 }
 
 // POST /config/validate
@@ -489,32 +507,32 @@ func (r *Router) handleListChanges(w http.ResponseWriter, req *http.Request) {
 
 // POST /changes/apply
 func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request) {
-	// Applying staged changes that touch an ACP provider shares the ACP
-	// lifecycle boundary: fail closed without a configured management token,
-	// commit under the ACP lifecycle lock, and record pending revocations
-	// for credential references the apply removed.
+	// Applying staged changes that touch an ACP provider or its offers
+	// shares the ACP lifecycle boundary: fail closed without a configured
+	// management token, and classification, graph commit and the revocation
+	// follow-up all run under the ACP lifecycle lock, serialized against
+	// enrollment, rotation, revocation, reconcile and the other
+	// ACP-changing surfaces. The revocation intent (with its recoverable
+	// runner transport) is recorded inside the store transaction by the
+	// graph-commit hook; the follow-up only retries what it recorded.
+	r.acpMu.Lock()
 	touchesACP, err := r.pendingChangesTouchACP()
 	if err != nil {
+		r.acpMu.Unlock()
 		respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to inspect pending changes: %v", err))
 		return
 	}
-	var beforeCfg *config.Config
 	if touchesACP {
 		if !r.requireACPManagementAuth(w) {
+			r.acpMu.Unlock()
 			return
 		}
-		cfg, err := r.store.LoadAll()
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to read the current config: %v", err))
-			return
-		}
-		beforeCfg = cfg
-		r.acpMu.Lock()
 	}
 	err = r.configGraphService().ApplyPending(req.Context())
-	if touchesACP {
-		r.acpMu.Unlock()
+	if err == nil && touchesACP {
+		r.retryPendingACPRevocationsNow(req.Context())
 	}
+	r.acpMu.Unlock()
 	if errors.Is(err, store.ErrRevisionConflict) {
 		respondError(w, http.StatusConflict, "revisionConflict", err.Error())
 		return
@@ -522,9 +540,6 @@ func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "apply_error", fmt.Sprintf("failed to apply changes: %v", err))
 		return
-	}
-	if touchesACP {
-		r.afterACPGraphEdit(req.Context(), beforeCfg)
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{

@@ -49,14 +49,19 @@ func (r *Router) handleCreateOffer(w http.ResponseWriter, req *http.Request) {
 		"cache_read":    body.CacheRead,
 	})
 
-	chID, err := r.store.StageChange(store.ChangeRow{
-		Action:    "create",
-		Resource:  "offer",
-		TargetKey: providerKey + "/" + body.Model,
-		After:     string(afterJSON),
+	// An offer staged on an ACP provider changes ACP-managed state: it
+	// fails closed without a configured management token and stages under
+	// the ACP lifecycle lock, so the apply classification can never miss
+	// the row.
+	chID, ok := r.stageOfferChangeUnderACPLock(w, providerKey, func() (int64, error) {
+		return r.store.StageChange(store.ChangeRow{
+			Action:    "create",
+			Resource:  "offer",
+			TargetKey: providerKey + "/" + body.Model,
+			After:     string(afterJSON),
+		})
 	})
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage change: %v", err))
+	if !ok {
 		return
 	}
 
@@ -65,6 +70,12 @@ func (r *Router) handleCreateOffer(w http.ResponseWriter, req *http.Request) {
 		"status":    "pending",
 	})
 }
+
+// stageOfferChangeUnderACPLock runs one offer staging write, enforcing the
+// ACP management authentication rule and the ACP lifecycle lock when the
+// target provider is (or becomes) an ACP provider. It reports whether the
+// request was staged (ok) or fully handled by an error response. A staging
+// error is surfaced to the caller through respondStageError semantics.
 
 // PATCH /providers/{key}/offers/{model}
 func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
@@ -134,14 +145,17 @@ func (r *Router) handleUpdateOffer(w http.ResponseWriter, req *http.Request) {
 		action = "create"
 	}
 
-	chID, err := r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
-		Action:    action,
-		Resource:  "offer",
-		TargetKey: providerKey + "/" + modelSlug,
-		After:     string(afterJSON),
+	// An offer staged on an ACP provider changes ACP-managed state: fail
+	// closed without a management token, stage under the ACP lifecycle lock.
+	chID, ok := r.stageOfferChangeUnderACPLock(w, providerKey, func() (int64, error) {
+		return r.store.StageChange(store.ChangeRow{ExpectedRevision: revision,
+			Action:    action,
+			Resource:  "offer",
+			TargetKey: providerKey + "/" + modelSlug,
+			After:     string(afterJSON),
+		})
 	})
-	if err != nil {
-		respondStageError(w, err)
+	if !ok {
 		return
 	}
 
@@ -165,14 +179,17 @@ func (r *Router) handleDeleteOffer(w http.ResponseWriter, req *http.Request) {
 		"model_slug":   modelSlug,
 	})
 
-	chID, err := r.store.StageChange(store.ChangeRow{
-		Action:    "delete",
-		Resource:  "offer",
-		TargetKey: providerKey + "/" + modelSlug,
-		Before:    string(beforeJSON),
+	// An offer deleted from an ACP provider changes ACP-managed state: fail
+	// closed without a management token, stage under the ACP lifecycle lock.
+	chID, ok := r.stageOfferChangeUnderACPLock(w, providerKey, func() (int64, error) {
+		return r.store.StageChange(store.ChangeRow{
+			Action:    "delete",
+			Resource:  "offer",
+			TargetKey: providerKey + "/" + modelSlug,
+			Before:    string(beforeJSON),
+		})
 	})
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to stage deletion: %v", err))
+	if !ok {
 		return
 	}
 
@@ -180,6 +197,39 @@ func (r *Router) handleDeleteOffer(w http.ResponseWriter, req *http.Request) {
 		"change_id": chID,
 		"status":    "pending",
 	})
+}
+
+// stageOfferChangeUnderACPLock runs one offer staging write, enforcing the
+// ACP management authentication rule and the ACP lifecycle lock when the
+// target provider is an ACP provider. It reports (changeID, staged); when
+// staged is false the request was fully answered by an error response.
+func (r *Router) stageOfferChangeUnderACPLock(w http.ResponseWriter, providerKey string, stage func() (int64, error)) (int64, bool) {
+	cfg, err := r.store.LoadAll()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "stage_error", fmt.Sprintf("failed to read the current config: %v", err))
+		return 0, false
+	}
+	def, exists := cfg.ProviderDefs[providerKey]
+	if !exists || !isACPProviderDef(def) {
+		// Not an ACP provider: the ordinary staging path applies.
+		chID, err := stage()
+		if err != nil {
+			respondStageError(w, err)
+			return 0, false
+		}
+		return chID, true
+	}
+	if !r.requireACPManagementAuth(w) {
+		return 0, false
+	}
+	r.acpMu.Lock()
+	defer r.acpMu.Unlock()
+	chID, err := stage()
+	if err != nil {
+		respondStageError(w, err)
+		return 0, false
+	}
+	return chID, true
 }
 
 // findOffer looks up an OfferEntry in the current config for the given provider+model.

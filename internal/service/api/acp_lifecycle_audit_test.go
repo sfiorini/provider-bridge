@@ -1,0 +1,702 @@
+// Tests for the second independent ACP lifecycle audit (of commit 38a6cf2):
+// atomic revocation intent with recoverable runner transport, already-gone
+// revoked generations and bounded retries, serialization of classification
+// and commit across every ACP-changing path (staged imports and offer
+// mutations included), revision pinning before the provider load with a full
+// connection/profile/credential identity compare, refusal never counting as
+// authentication success, standalone discovery disappearance flags and
+// explicit-zero pricing.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"providerbridge/internal/acprunner"
+	"providerbridge/internal/config"
+	"providerbridge/internal/service/runtime"
+	"providerbridge/internal/service/store"
+)
+
+func operationalStore(t *testing.T, f *testFixture) store.OperationalStateStore {
+	t.Helper()
+	ops, ok := f.store.(store.OperationalStateStore)
+	if !ok {
+		t.Fatalf("the test store does not persist operational state")
+	}
+	return ops
+}
+
+func pendingRevocationRows(t *testing.T, f *testFixture) []store.OperationalStateRow {
+	t.Helper()
+	rows, err := operationalStore(t, f).LoadOperationalStates(context.Background())
+	if err != nil {
+		t.Fatalf("load operational states: %v", err)
+	}
+	out := make([]store.OperationalStateRow, 0)
+	for _, row := range rows {
+		if row.Kind == acpPendingRevocationKind {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// ----------------------------------------------------------------------------
+// Atomic revocation intent and recoverable runner transport
+// ----------------------------------------------------------------------------
+
+// TestACPGraphWriteRecordsRevocationIntentAtomically proves the store-level
+// invariant: ANY graph write that removes a credential reference records the
+// durable pending revocation - with the recoverable runner transport - inside
+// the same transaction. No handler follow-up runs here, so a process crash
+// immediately after the commit could not lose the intent.
+func TestACPGraphWriteRecordsRevocationIntentAtomically(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	delete(cfg.ProviderDefs, "acp")
+	revision, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatalf("CurrentRevision: %v", err)
+	}
+	if _, err := f.store.SaveConfigIfRevision(context.Background(), cfg, revision); err != nil {
+		t.Fatalf("SaveConfigIfRevision: %v", err)
+	}
+
+	rows := pendingRevocationRows(t, f)
+	if len(rows) != 1 {
+		t.Fatalf("pending revocation rows = %+v, want exactly the removed reference", rows)
+	}
+	target, ok := parseACPRevocationKey(rows[0].ScopeKey)
+	if !ok || target.RunnerID != "runner-1" || target.InstanceID != "acp" || target.Version != 1 {
+		t.Fatalf("pending revocation target = %+v", target)
+	}
+	transport, err := decodeACPTransport(rows[0].Metadata)
+	if err != nil {
+		t.Fatalf("recorded transport: %v", err)
+	}
+	if transport.Address != "127.0.0.1:9" || transport.RunnerID != "runner-1" || transport.ProfileID != "profile-1" {
+		t.Fatalf("recorded transport = %+v, want the runner coordinates the credential lived at", transport)
+	}
+	// The runner was never contacted: the intent is purely durable so far.
+	if revokes := fake.revokeRequests(); len(revokes) != 0 {
+		t.Fatalf("graph write alone issued runner revokes: %+v", revokes)
+	}
+}
+
+// TestACPPendingRevocationRecoversTransportAcrossRestart deletes the LAST
+// provider of a runner while the runner is unreachable, then simulates a
+// bridge restart: startup reconcile must dial the runner with the transport
+// recorded in the pending-revocation row (the fresh graph has no provider
+// left to read it from) and finish the revocation.
+func TestACPPendingRevocationRecoversTransportAcrossRestart(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	fake.mu.Lock()
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "runner down"}
+	fake.mu.Unlock()
+	revision, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatalf("CurrentRevision: %v", err)
+	}
+	resp := f.authRequest(http.MethodDelete, "/config/resources/provider/acp?baseRevision="+revision, nil, acpAuthHeader)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delete the last ACP provider = %d: %s", resp.Code, resp.Body.String())
+	}
+	rows := pendingRevocationRows(t, f)
+	if len(rows) != 1 {
+		t.Fatalf("pending revocation rows after the failed follow-up = %+v, want the durable row", rows)
+	}
+
+	// Simulate the crash/restart: a brand-new router over the same store,
+	// with a dial capture so the recorded transport can be asserted.
+	fake.mu.Lock()
+	fake.revokeErr = nil
+	fake.mu.Unlock()
+	restartedDials := &capturedDials{}
+	dialCapture := WithACPRunnerFactory(func(ctx context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+		restartedDials.mu.Lock()
+		restartedDials.dials = append(restartedDials.dials, acp)
+		restartedDials.mu.Unlock()
+		return fake, nil
+	})
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	restartedRuntime := runtime.NewRuntime(*cfg, nil, nil)
+	restarted := NewRouter(f.store, restartedRuntime, nil, nil, &testServer{rt: restartedRuntime}, dialCapture)
+	restarted.ReconcileACPAtStartup(context.Background())
+
+	revokes := fake.revokeRequests()
+	if len(revokes) != 1 || revokes[0].InstanceID != "acp" || revokes[0].Version != 1 {
+		t.Fatalf("startup revokes = %+v, want the durable pending revocation retried at the deleted provider's runner", revokes)
+	}
+	dials := restartedDials.snapshot()
+	if len(dials) == 0 || dials[0].Address != "127.0.0.1:9" || dials[0].RunnerID != "runner-1" {
+		t.Fatalf("startup dials = %+v, want the transport recorded with the pending revocation (127.0.0.1:9)", dials)
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 0 {
+		t.Fatalf("pending revocation rows after recovery = %+v, want none", rows)
+	}
+}
+
+// TestACPRotationDoesNotRecordPendingRevocation guards the skip rule: a graph
+// write that replaces a credential version on the SAME runner instance is a
+// rotation, and the runner keeps the retired version serving live leases
+// until its own reconcile collects it - no eager revocation may be recorded
+// for it.
+func TestACPRotationDoesNotRecordPendingRevocation(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	// Simulate a rotation committed through the graph: same runner and
+	// instance, new version.
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	def := cfg.ProviderDefs["acp"]
+	def.ACP.CredentialVersion = 2
+	cfg.ProviderDefs["acp"] = def
+	revision, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatalf("CurrentRevision: %v", err)
+	}
+	if _, err := f.store.SaveConfigIfRevision(context.Background(), cfg, revision); err != nil {
+		t.Fatalf("SaveConfigIfRevision: %v", err)
+	}
+
+	if rows := pendingRevocationRows(t, f); len(rows) != 0 {
+		t.Fatalf("rotation recorded pending revocations = %+v, want none (the retired version serves live leases)", rows)
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Already-gone generations and bounded retries
+// ----------------------------------------------------------------------------
+
+// TestACPPendingRevocationTreatsAlreadyGoneGenerationAsComplete: a revoke
+// that answers not_found (the generation was already revoked, collected by a
+// runner reconcile, or unknown to a rebuilt runner) completes the intent
+// instead of retrying forever.
+func TestACPPendingRevocationTreatsAlreadyGoneGenerationAsComplete(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	fake.mu.Lock()
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeNotFound, Message: "credential not found"}
+	fake.mu.Unlock()
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader); resp.Code != http.StatusOK {
+		// The revoke handler clears the reference in the graph; the
+		// already-gone answer is a completed revocation, not a failure.
+		t.Fatalf("revoke of an already-gone generation = %d: %s", resp.Code, resp.Body.String())
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 0 {
+		t.Fatalf("already-gone revocation left pending rows = %+v", rows)
+	}
+}
+
+// TestACPPendingRevocationNotRetriedWhenAlreadyGone retries a durable row
+// whose generation vanished at the runner: reconcile must clear it.
+func TestACPPendingRevocationNotRetriedWhenAlreadyGone(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	fake.mu.Lock()
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "runner down"}
+	fake.mu.Unlock()
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader); resp.Code != http.StatusBadGateway {
+		t.Fatalf("revoke with runner down = %d: %s", resp.Code, resp.Body.String())
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 1 {
+		t.Fatalf("pending revocation rows = %+v, want one durable row", rows)
+	}
+
+	fake.mu.Lock()
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeNotFound, Message: "credential not found"}
+	fake.mu.Unlock()
+	if resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 0 {
+		t.Fatalf("already-gone pending revocation survived reconcile: %+v", rows)
+	}
+}
+
+// TestACPPendingRevocationAutoRetryBudgetIsBounded: past the automatic retry
+// budget a durable row stops triggering runner revokes (it stays listed for
+// the administrator) instead of dialing forever.
+func TestACPPendingRevocationAutoRetryBudgetIsBounded(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	fake.mu.Lock()
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "runner down"}
+	fake.mu.Unlock()
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader); resp.Code != http.StatusBadGateway {
+		t.Fatalf("revoke with runner down = %d: %s", resp.Code, resp.Body.String())
+	}
+	// Push the row past the automatic budget.
+	ops := operationalStore(t, f)
+	row := pendingRevocationRows(t, f)[0]
+	row.FailureCount = acpRevocationAutoAttemptLimit
+	if err := ops.UpsertOperationalState(context.Background(), row); err != nil {
+		t.Fatalf("seed attempt counter: %v", err)
+	}
+
+	if resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+	}
+	if revokes := fake.revokeRequests(); len(revokes) != 0 {
+		t.Fatalf("reconcile retried a row past its automatic retry budget: %+v", revokes)
+	}
+	// The row stays durable and listed so an administrator can act on it.
+	pending := listPendingRevocations(t, f)
+	if len(pending) != 1 || pending[0].Attempts != acpRevocationAutoAttemptLimit {
+		t.Fatalf("budget-exhausted row = %+v, want it listed with its attempt count", pending)
+	}
+	// The metadata must have survived the counter upserts: the row is still
+	// recoverable once the runner is fixed.
+	if rows := pendingRevocationRows(t, f); len(rows) != 1 {
+		t.Fatalf("rows = %+v", rows)
+	} else if _, err := decodeACPTransport(rows[0].Metadata); err != nil {
+		t.Fatalf("budget-exhausted row lost its runner transport: %v", err)
+	}
+}
+
+// TestACPStartupReconcileRetriesFailedRecoveryBinds: an interrupted bind
+// (committed reference still staged at the runner) that fails during startup
+// reconcile is retried within the same bounded budget as every other
+// recoverable failure, and converges once the runner accepts it.
+func TestACPStartupReconcileRetriesFailedRecoveryBinds(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	acp := cfg.ProviderDefs["acp"].ACP
+	// The runner reports the committed version as a retained stage (an
+	// interrupted bind) and refuses the recovery bind at first.
+	fake.mu.Lock()
+	fake.reconcileResult = acprunner.ReconcileResponse{
+		ReconcileResult: acprunner.ReconcileResult{
+			Retained: []acprunner.CredentialInfo{{
+				InstanceID:    acp.CredentialInstance,
+				Version:       acp.CredentialVersion,
+				State:         "staged",
+				GraphRevision: acp.CredentialRevision,
+				StageID:       "stage-1",
+			}},
+		},
+	}
+	fake.bindErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "runner busy"}
+	fake.mu.Unlock()
+
+	router := NewRouter(f.store, f.rt, nil, nil, &testServer{rt: f.rt}, acpFactory(fake), WithACPStartupRetryBackoff(10*time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	router.ReconcileACPAtStartup(ctx)
+	if attempts := len(fake.reconcileRequests()); attempts < 2 {
+		t.Fatalf("startup bind recovery attempts = %d, want bounded retries while the bind fails", attempts)
+	}
+
+	// Once the runner accepts the bind, a later sweep converges.
+	fake.mu.Lock()
+	fake.bindErr = nil
+	fake.mu.Unlock()
+	router.ReconcileACPAtStartup(context.Background())
+	binds := fake.bindRequests()
+	if len(binds) == 0 || binds[len(binds)-1].InstanceID != acp.CredentialInstance || binds[len(binds)-1].Version != acp.CredentialVersion {
+		t.Fatalf("recovery binds = %+v, want the committed reference bound after retry", binds)
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Serialization across every ACP-changing path
+// ----------------------------------------------------------------------------
+
+// TestACPOfferStagingOnACPProviderRequiresManagementToken: the offer staging
+// endpoints are ACP-changing paths - staging an offer change on an ACP
+// provider fails closed without a management token, and the staged row
+// applies through the ACP-guarded apply path when authenticated.
+func TestACPOfferStagingOnACPProviderRequiresManagementToken(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixtureWithoutToken(t, fake)
+
+	for method, path := range map[string]string{
+		http.MethodPost:   "/providers/acp/offers",
+		http.MethodPatch:  "/providers/acp/offers/some-model",
+		http.MethodDelete: "/providers/acp/offers/some-model",
+	} {
+		var body any
+		if method == http.MethodPost {
+			body = map[string]any{"model": "some-model"}
+		} else {
+			body = map[string]any{}
+		}
+		resp := f.authRequest(method, path, body, "")
+		if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "acp_auth_not_configured") {
+			t.Fatalf("%s offer on ACP provider without token = %d: %s", method, resp.Code, resp.Body.String())
+		}
+	}
+
+	// The authenticated fixture stages and applies the same change; the
+	// model must exist for the offer to apply, so it is staged first.
+	authed := newACPFakeFixture(t, fake)
+	if resp := authed.authRequest(http.MethodPut, "/models/some-model", map[string]any{
+		"display_name": "Some Model",
+	}, acpAuthHeader); resp.Code != http.StatusOK && resp.Code != http.StatusAccepted {
+		t.Fatalf("stage model = %d: %s", resp.Code, resp.Body.String())
+	}
+	if resp := authed.authRequest(http.MethodPost, "/changes/apply", nil, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("apply model change = %d: %s", resp.Code, resp.Body.String())
+	}
+	resp := authed.authRequest(http.MethodPost, "/providers/acp/offers", map[string]any{
+		"model": "some-model", "upstream_name": "vendor/model-a", "input_price": 1.0,
+	}, acpAuthHeader)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("stage offer on ACP provider = %d: %s", resp.Code, resp.Body.String())
+	}
+	if resp := authed.authRequest(http.MethodPost, "/changes/apply", nil, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("apply offer change on ACP provider = %d: %s", resp.Code, resp.Body.String())
+	}
+	cfg, err := authed.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if _, exists := cfg.Models["some-model"]; !exists {
+		t.Fatal("the applied offer change did not materialize the model")
+	}
+	def := cfg.ProviderDefs["acp"]
+	found := false
+	for _, offer := range def.Offers {
+		if offer.Model == "some-model" && offer.UpstreamName == "vendor/model-a" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the applied offer change did not materialize the offer: %+v", def.Offers)
+	}
+}
+
+// TestACPGenericOfferResourceChangesOnACPProviderAreGuarded: creating or
+// deleting a provider_offer through the generic graph resource surface on an
+// ACP provider must meet the ACP authentication rule.
+func TestACPGenericOfferResourceChangesOnACPProviderAreGuarded(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixtureWithoutToken(t, fake)
+	revision, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatalf("CurrentRevision: %v", err)
+	}
+
+	// Creating a provider_offer through the generic resource surface on an
+	// ACP provider is an ACP-changing path: it must fail closed without a
+	// management token. (The id rides in the request body on this route.)
+	resp := f.authRequest(http.MethodPost, "/config/resources/provider_offer", map[string]any{
+		"baseRevision": revision,
+		"id":           "acp/guarded-model",
+		"value":        map[string]any{"upstream_name": "vendor/model-a"},
+	}, "")
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "acp_auth_not_configured") {
+		t.Fatalf("create provider_offer on ACP provider without token = %d: %s", resp.Code, resp.Body.String())
+	}
+	// A graph patch carrying a provider_offer operation on an ACP provider
+	// is classified as touching ACP as well.
+	resp = f.authRequest(http.MethodPatch, "/config/graph", map[string]any{
+		"baseRevision": revision,
+		"changes":      []map[string]any{{"kind": "provider_offer", "id": "acp/guarded-model", "value": map[string]any{"upstream_name": "vendor/model-a"}}},
+	}, "")
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "acp_auth_not_configured") {
+		t.Fatalf("graph patch with a provider_offer op on an ACP provider without token = %d: %s", resp.Code, resp.Body.String())
+	}
+}
+
+// TestACPLifecycleAndGraphEditsSerialize is a race-detector smoke test: ACP
+// lifecycle operations (rotation) and ACP-touching graph edits run
+// concurrently; the lifecycle lock plus the store CAS must keep the graph
+// consistent without panics or lost rows.
+func TestACPLifecycleAndGraphEditsSerialize(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixture(t, fake)
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/enroll", map[string]any{
+		"profile_id": "profile-1", "auth_method": "api-key", "secret": "secret",
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("enroll = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	rotationFailures := 0
+	var failuresMu sync.Mutex
+	for worker := 0; worker < 2; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 3; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				resp := f.authRequest(http.MethodPost, "/acp/providers/acp/rotate", map[string]any{
+					"auth_method": "api-key", "secret": fmt.Sprintf("secret-%d-%d", worker, i),
+				}, acpAuthHeader)
+				// Rotation races legitimately: a conflicting revision is a
+				// clean 409; anything else is a serialization failure.
+				if resp.Code != http.StatusOK && resp.Code != http.StatusConflict && resp.Code != http.StatusBadGateway {
+					failuresMu.Lock()
+					rotationFailures++
+					failuresMu.Unlock()
+				}
+			}
+		}(worker)
+	}
+	for worker := 0; worker < 2; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 3; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				revision, err := f.store.CurrentRevision()
+				if err != nil {
+					t.Errorf("CurrentRevision: %v", err)
+					return
+				}
+				resp := f.authRequest(http.MethodPatch, "/config/graph", map[string]any{
+					"baseRevision": revision,
+					"changes":      []map[string]any{{"kind": "model", "id": "gpt-4o", "field": "display_name", "value": fmt.Sprintf("Smoke %d-%d", worker, i)}},
+				}, acpAuthHeader)
+				if resp.Code != http.StatusOK && resp.Code != http.StatusConflict {
+					t.Errorf("graph patch = %d: %s", resp.Code, resp.Body.String())
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(stop)
+
+	if rotationFailures != 0 {
+		t.Fatalf("%d rotations failed outside the clean conflict paths", rotationFailures)
+	}
+	// The graph must still load and its revision parse.
+	revision, err := f.store.CurrentRevision()
+	if err != nil {
+		t.Fatalf("CurrentRevision after concurrency: %v", err)
+	}
+	if _, err := strconv.ParseUint(revision, 10, 64); err != nil {
+		t.Fatalf("revision %q is not a decimal revision: %v", revision, err)
+	}
+	if _, err := f.store.LoadAll(); err != nil {
+		t.Fatalf("LoadAll after concurrency: %v", err)
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Revision pinning and the full identity compare
+// ----------------------------------------------------------------------------
+
+// TestACPCredentialIdentityMatchesFullConnection is the unit contract of the
+// pinned identity: an operation verified against one set of runner
+// coordinates must refuse to commit against any other - a moved runner,
+// changed transport, changed profile or changed credential.
+func TestACPCredentialIdentityMatchesFullConnection(t *testing.T) {
+	pinned := acpCredentialIdentityOf(config.ACPProviderConfig{
+		RunnerID:           "runner-1",
+		Address:            "10.0.0.1:38441",
+		ServerName:         "acp-runner",
+		CAFile:             "/ca.pem",
+		CertFile:           "/bridge.crt",
+		KeyFile:            "/bridge.key",
+		BridgeID:           "provider-bridge",
+		ProfileID:          "opencode",
+		CredentialInstance: "inst-1",
+		CredentialVersion:  4,
+		CredentialRevision: 9,
+	})
+	same := pinned
+	if err := pinned.matches(&config.ACPProviderConfig{
+		RunnerID:           "runner-1",
+		Address:            "10.0.0.1:38441",
+		ServerName:         "acp-runner",
+		CAFile:             "/ca.pem",
+		CertFile:           "/bridge.crt",
+		KeyFile:            "/bridge.key",
+		BridgeID:           "provider-bridge",
+		ProfileID:          "opencode",
+		CredentialInstance: "inst-1",
+		CredentialVersion:  4,
+		CredentialRevision: 9,
+	}); err != nil {
+		t.Fatalf("identical definition must match: %v", err)
+	}
+	_ = same
+	mutations := map[string]func(*config.ACPProviderConfig){
+		"runner":      func(c *config.ACPProviderConfig) { c.RunnerID = "runner-2" },
+		"address":     func(c *config.ACPProviderConfig) { c.Address = "10.0.0.2:38441" },
+		"server name": func(c *config.ACPProviderConfig) { c.ServerName = "other-runner" },
+		"ca file":     func(c *config.ACPProviderConfig) { c.CAFile = "/other-ca.pem" },
+		"cert file":   func(c *config.ACPProviderConfig) { c.CertFile = "/other.crt" },
+		"key file":    func(c *config.ACPProviderConfig) { c.KeyFile = "/other.key" },
+		"bridge id":   func(c *config.ACPProviderConfig) { c.BridgeID = "other-bridge" },
+		"profile":     func(c *config.ACPProviderConfig) { c.ProfileID = "other-profile" },
+		"instance":    func(c *config.ACPProviderConfig) { c.CredentialInstance = "inst-2" },
+		"version":     func(c *config.ACPProviderConfig) { c.CredentialVersion = 5 },
+		"revision":    func(c *config.ACPProviderConfig) { c.CredentialRevision = 10 },
+	}
+	for name, mutate := range mutations {
+		fresh := config.ACPProviderConfig{
+			RunnerID:           "runner-1",
+			Address:            "10.0.0.1:38441",
+			ServerName:         "acp-runner",
+			CAFile:             "/ca.pem",
+			CertFile:           "/bridge.crt",
+			KeyFile:            "/bridge.key",
+			BridgeID:           "provider-bridge",
+			ProfileID:          "opencode",
+			CredentialInstance: "inst-1",
+			CredentialVersion:  4,
+			CredentialRevision: 9,
+		}
+		mutate(&fresh)
+		if err := pinned.matches(&fresh); err == nil {
+			t.Fatalf("a changed %s must fail the identity compare", name)
+		}
+	}
+	if err := pinned.matches(nil); err == nil {
+		t.Fatal("a missing definition must fail the identity compare")
+	}
+}
+
+// TestACPOfferRefusesWhenTransportChangedDuringProbe: a concurrent edit that
+// moves the provider to different runner coordinates during the offer probe
+// must prevent the offer from being enabled under the old coordinates.
+func TestACPOfferRefusesWhenTransportChangedDuringProbe(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	fake.mu.Lock()
+	fake.probeHook = func() {
+		fake.mu.Lock()
+		fake.probeHook = nil
+		fake.mu.Unlock()
+		cfg, err := f.store.LoadAll()
+		if err != nil {
+			t.Errorf("LoadAll during probe: %v", err)
+			return
+		}
+		def := cfg.ProviderDefs["acp"]
+		def.ACP.Address = "10.0.0.99:1"
+		cfg.ProviderDefs["acp"] = def
+		if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
+			t.Errorf("SaveConfig during probe: %v", err)
+		}
+	}
+	fake.mu.Unlock()
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/offers", map[string]any{
+		"model_option": "vendor/model-a", "slug": "acp-fast",
+	}, acpAuthHeader)
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("offer after a transport change during the probe = %d, want 409: %s", resp.Code, resp.Body.String())
+	}
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if _, exists := cfg.Models["acp-fast"]; exists {
+		t.Fatal("an offer was enabled under coordinates it was never verified at")
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Standalone discovery disappearance and explicit-zero pricing
+// ----------------------------------------------------------------------------
+
+// TestACPStandaloneProbeFlagsDisappearedOffers: the standalone runner probe
+// (the discovery surface) reports offers whose upstream option the profile no
+// longer advertises, not only the enroll/rotate responses.
+func TestACPStandaloneProbeFlagsDisappearedOffers(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newFixtureWithOptions(t, fixtureOptions{
+		mutateConfig: func(cfg *config.Config) {
+			cfg.AuthToken = acpTestToken
+			cfg.ProviderDefs["acp"] = config.ProviderDef{
+				Protocol: config.ProtocolACP,
+				ACP: &config.ACPProviderConfig{
+					RunnerID: "runner-1", Address: "127.0.0.1:9", ProfileID: "profile-1",
+				},
+				Offers: []config.OfferEntry{{Model: "gone", UpstreamName: "vendor/model-gone"}},
+			}
+			cfg.Models["gone"] = config.ModelDef{DisplayName: "Gone"}
+		},
+		routerOptions: []RouterOption{acpFactory(fake)},
+	})
+
+	resp := f.authRequest(http.MethodPost, "/acp/runners/runner-1/probe", map[string]any{}, acpAuthHeader)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("standalone probe = %d: %s", resp.Code, resp.Body.String())
+	}
+	var body struct {
+		Disappeared []string `json:"disappeared"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode probe response: %v", err)
+	}
+	if len(body.Disappeared) != 1 || body.Disappeared[0] != "vendor/model-gone" {
+		t.Fatalf("standalone discovery disappeared = %v, want [vendor/model-gone]", body.Disappeared)
+	}
+}
+
+// TestACPOfferExplicitZeroPriceIsApplied: an explicit price of zero is a real
+// price (a free model), not "not supplied" - it must overwrite a saved price,
+// while omitted prices keep their saved values.
+func TestACPOfferExplicitZeroPriceIsApplied(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/offers", map[string]any{
+		"model_option": "vendor/model-a", "slug": "acp-fast", "input_price": 1.5, "output_price": 2.5,
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("enable offer = %d: %s", resp.Code, resp.Body.String())
+	}
+	if resp := f.authRequest(http.MethodPost, "/acp/providers/acp/offers", map[string]any{
+		"model_option": "vendor/model-a", "slug": "acp-fast", "input_price": 0,
+	}, acpAuthHeader); resp.Code != http.StatusOK {
+		t.Fatalf("re-enable offer with an explicit zero input price = %d: %s", resp.Code, resp.Body.String())
+	}
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	def := cfg.ProviderDefs["acp"]
+	if len(def.Offers) != 1 {
+		t.Fatalf("offers = %+v", def.Offers)
+	}
+	pricing := def.Offers[0].Pricing
+	if pricing.InputPrice != 0 {
+		t.Fatalf("explicit zero input price was not applied: %+v", pricing)
+	}
+	if pricing.OutputPrice != 2.5 {
+		t.Fatalf("omitted output price was wiped: %+v", pricing)
+	}
+}

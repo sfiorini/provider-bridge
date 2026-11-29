@@ -28,9 +28,13 @@ const (
 	SchemaVersionOrderedRouting = 2
 	// SchemaVersionACPProviderRefs adds the bridge-side ACP provider reference.
 	SchemaVersionACPProviderRefs = 3
+	// SchemaVersionOperationalMetadata adds structured metadata to operational
+	// state rows, used by the durable ACP pending-revocation records to carry
+	// the recoverable runner transport alongside the revocation intent.
+	SchemaVersionOperationalMetadata = 4
 	// CurrentSchemaVersion is the newest version this binary understands.
 	// A database recording a newer version is refused rather than downgraded.
-	CurrentSchemaVersion = SchemaVersionACPProviderRefs
+	CurrentSchemaVersion = SchemaVersionOperationalMetadata
 )
 
 // ErrSchemaTooNew reports a database written by a newer binary.
@@ -87,10 +91,13 @@ func Migrate(ctx context.Context, s db.Store, logger *slog.Logger) error {
 		if err := applyACPProviderRefs(ctx, tx); err != nil {
 			return fmt.Errorf("apply schema version %d: %w", SchemaVersionACPProviderRefs, err)
 		}
+		if err := applyOperationalMetadata(ctx, tx); err != nil {
+			return fmt.Errorf("apply schema version %d: %w", SchemaVersionOperationalMetadata, err)
+		}
 		if err := checkForeignKeys(ctx, tx); err != nil {
 			return err
 		}
-		return recordVersion(ctx, tx, table, SchemaVersionACPProviderRefs, logger)
+		return recordVersion(ctx, tx, table, SchemaVersionOperationalMetadata, logger)
 	})
 }
 
@@ -203,6 +210,28 @@ func applyACPProviderRefs(ctx context.Context, tx db.Tx) error {
 	if _, err := tx.ExecContext(ctx,
 		"ALTER TABLE "+providersTable+" ADD COLUMN acp TEXT"); err != nil {
 		return fmt.Errorf("add providers.acp: %w", err)
+	}
+	return nil
+}
+
+// applyOperationalMetadata adds the structured metadata column to
+// operational_state. It is guarded by schema inspection so a fresh create
+// and an interrupted upgrade converge.
+func applyOperationalMetadata(ctx context.Context, tx db.Tx) error {
+	table, err := tx.Table("operational_state")
+	if err != nil {
+		return err
+	}
+	present, err := hasColumn(ctx, tx, table, "metadata")
+	if err != nil {
+		return err
+	}
+	if present {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		"ALTER TABLE "+table+" ADD COLUMN metadata TEXT DEFAULT '"); err != nil {
+		return fmt.Errorf("add operational_state.metadata: %w", err)
 	}
 	return nil
 }

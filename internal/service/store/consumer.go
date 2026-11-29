@@ -143,6 +143,7 @@ func (c *ConfigStoreConsumer) Tables() []db.TableSpec {
     quarantined  INTEGER NOT NULL DEFAULT 0,
     reason       TEXT DEFAULT '',
     generation   TEXT DEFAULT '',
+    metadata     TEXT DEFAULT '',
     updated_at   TEXT
 )`,
 		},

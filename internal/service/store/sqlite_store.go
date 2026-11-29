@@ -25,6 +25,11 @@ type SQLiteConfigStore struct {
 	applyMu        sync.Mutex
 	extensionSpecs []config.ExtensionConfigSpec
 
+	// commitHook, when installed, runs inside every graph-write transaction
+	// and its rows persist atomically with the graph change it observes.
+	commitHookMu sync.Mutex
+	commitHook   GraphCommitHook
+
 	// mirrorPath, when set, is the YAML mirror written after every durable
 	// commit. mirrorMu guards the mirror state; a mirror failure never fails a
 	// committed save, it is recorded for diagnostics and retried on the next
@@ -103,6 +108,9 @@ func (s *SQLiteConfigStore) SaveConfig(ctx context.Context, cfg *config.Config) 
 		if err != nil {
 			return err
 		}
+		if err := s.applyGraphCommitHook(ctx, tx, fc, next); err != nil {
+			return err
+		}
 		if err := replaceConfigTx(ctx, tx, fc, next); err != nil {
 			return err
 		}
@@ -137,6 +145,9 @@ func (s *SQLiteConfigStore) SaveConfigIfRevision(ctx context.Context, cfg *confi
 		}
 		next, err := bumpRevisionTx(ctx, tx, settingsTable, expectedRevision)
 		if err != nil {
+			return err
+		}
+		if err := s.applyGraphCommitHook(ctx, tx, fc, next); err != nil {
 			return err
 		}
 		if err := replaceConfigTx(ctx, tx, fc, next); err != nil {
@@ -192,6 +203,9 @@ func (s *SQLiteConfigStore) SaveConfigAtRevision(ctx context.Context, cfg *confi
 		}
 		if pinned != 1 {
 			return ErrRevisionConflict
+		}
+		if err := s.applyGraphCommitHook(ctx, tx, fc, nextRevision); err != nil {
+			return err
 		}
 		return replaceConfigTx(ctx, tx, fc, nextRevision)
 	}); err != nil {
@@ -1116,6 +1130,9 @@ func (s *SQLiteConfigStore) ApplyPreparedChanges(ctx context.Context, prepare Re
 		var err error
 		revision, err = bumpRevisionTx(ctx, tx, s.table("settings"), expected)
 		if err != nil {
+			return err
+		}
+		if err := s.applyGraphCommitHook(ctx, tx, fc, revision); err != nil {
 			return err
 		}
 		for _, ch := range pending {

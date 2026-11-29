@@ -12,6 +12,9 @@ package store
 import (
 	"context"
 	"fmt"
+
+	"providerbridge/internal/config"
+	"providerbridge/internal/db"
 )
 
 // OperationalStateRow is one durable attempt-health record.
@@ -33,6 +36,10 @@ type OperationalStateRow struct {
 	Reason string
 	// Generation identifies the credential generation the record belongs to.
 	Generation string
+	// Metadata carries optional structured JSON a row kind needs beyond its
+	// diagnostic columns (for example the recoverable runner transport of a
+	// pending ACP revocation). It must never contain credential material.
+	Metadata string
 	// UpdatedAt is the RFC3339 write timestamp.
 	UpdatedAt string
 }
@@ -46,14 +53,35 @@ type OperationalStateStore interface {
 	DeleteOperationalState(ctx context.Context, scopeKey string) error
 }
 
-// Compile-time interface check.
-var _ OperationalStateStore = (*SQLiteConfigStore)(nil)
+// GraphCommitHook computes operational-state rows that must persist atomically
+// with one graph write: it runs inside the same SQLite transaction as the
+// config replacement, so the recorded intent can never be lost to a crash
+// between the graph commit and a follow-up step. The hook sees the graph
+// about to be replaced (old), the accepted candidate (new) and the revision
+// being written. It must be cheap, side-effect free and never block: a hook
+// error aborts the graph write.
+type GraphCommitHook interface {
+	GraphCommitRows(old, new config.FileConfig, revision string) ([]OperationalStateRow, error)
+}
+
+// Compile-time interface checks.
+var (
+	_ OperationalStateStore = (*SQLiteConfigStore)(nil)
+	_ GraphCommitHookSetter = (*SQLiteConfigStore)(nil)
+)
+
+// GraphCommitHookSetter is the optional store surface that installs the
+// atomic graph-commit hook. Only the SQLite-backed store implements it; a
+// store without it keeps the in-memory behavior.
+type GraphCommitHookSetter interface {
+	SetGraphCommitHook(hook GraphCommitHook)
+}
 
 // LoadOperationalStates reads every durable attempt-health row.
 func (s *SQLiteConfigStore) LoadOperationalStates(ctx context.Context) ([]OperationalStateRow, error) {
 	table := s.table("operational_state")
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT scope_key, kind, failure_count, cool_until, quarantined, reason, generation, updated_at FROM "+table)
+		"SELECT scope_key, kind, failure_count, cool_until, quarantined, reason, generation, COALESCE(metadata, ''), updated_at FROM "+table)
 	if err != nil {
 		return nil, fmt.Errorf("query operational_state: %w", err)
 	}
@@ -64,7 +92,7 @@ func (s *SQLiteConfigStore) LoadOperationalStates(ctx context.Context) ([]Operat
 		var row OperationalStateRow
 		var quarantined int
 		if err := rows.Scan(&row.ScopeKey, &row.Kind, &row.FailureCount, &row.CoolUntilMillis,
-			&quarantined, &row.Reason, &row.Generation, &row.UpdatedAt); err != nil {
+			&quarantined, &row.Reason, &row.Generation, &row.Metadata, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan operational_state: %w", err)
 		}
 		row.Quarantined = quarantined != 0
@@ -84,12 +112,22 @@ func (s *SQLiteConfigStore) UpsertOperationalState(ctx context.Context, row Oper
 	if updatedAt == "" {
 		updatedAt = nowStr()
 	}
+	// An empty Metadata field preserves the stored metadata: rows are upserted
+	// from several lifecycle points that do not carry the metadata they only
+	// wanted to update counters on, and losing it would break the kinds that
+	// depend on it (for example a pending ACP revocation would lose the runner
+	// transport it must be retried at).
 	if _, err := s.db.ExecContext(ctx,
-		"INSERT OR REPLACE INTO "+table+
-			" (scope_key, kind, failure_count, cool_until, quarantined, reason, generation, updated_at)"+
-			" VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		"INSERT INTO "+table+
+			" (scope_key, kind, failure_count, cool_until, quarantined, reason, generation, metadata, updated_at)"+
+			" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"+
+			" ON CONFLICT(scope_key) DO UPDATE SET"+
+			" kind=excluded.kind, failure_count=excluded.failure_count, cool_until=excluded.cool_until,"+
+			" quarantined=excluded.quarantined, reason=excluded.reason, generation=excluded.generation,"+
+			" metadata=CASE WHEN excluded.metadata='' THEN "+table+".metadata ELSE excluded.metadata END,"+
+			" updated_at=excluded.updated_at",
 		row.ScopeKey, row.Kind, row.FailureCount, row.CoolUntilMillis, quarantined,
-		row.Reason, row.Generation, updatedAt); err != nil {
+		row.Reason, row.Generation, row.Metadata, updatedAt); err != nil {
 		return fmt.Errorf("upsert operational_state %s: %w", row.ScopeKey, err)
 	}
 	return nil
@@ -101,6 +139,75 @@ func (s *SQLiteConfigStore) DeleteOperationalState(ctx context.Context, scopeKey
 	if _, err := s.db.ExecContext(ctx,
 		"DELETE FROM "+table+" WHERE scope_key = ?", scopeKey); err != nil {
 		return fmt.Errorf("delete operational_state %s: %w", scopeKey, err)
+	}
+	return nil
+}
+
+// SetGraphCommitHook installs (or with nil removes) the hook whose rows are
+// persisted inside every graph-write transaction. It is called once during
+// router construction, before serving; later installs replace the hook.
+func (s *SQLiteConfigStore) SetGraphCommitHook(hook GraphCommitHook) {
+	s.commitHookMu.Lock()
+	defer s.commitHookMu.Unlock()
+	s.commitHook = hook
+}
+
+// upsertOperationalStateTx writes one row inside an open transaction using the
+// same metadata-preserving upsert semantics as UpsertOperationalState.
+func (s *SQLiteConfigStore) upsertOperationalStateTx(ctx context.Context, tx db.Tx, row OperationalStateRow) error {
+	table, err := tx.Table("operational_state")
+	if err != nil {
+		return err
+	}
+	quarantined := 0
+	if row.Quarantined {
+		quarantined = 1
+	}
+	updatedAt := row.UpdatedAt
+	if updatedAt == "" {
+		updatedAt = nowStr()
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO "+table+
+			" (scope_key, kind, failure_count, cool_until, quarantined, reason, generation, metadata, updated_at)"+
+			" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"+
+			" ON CONFLICT(scope_key) DO UPDATE SET"+
+			" kind=excluded.kind, failure_count=excluded.failure_count, cool_until=excluded.cool_until,"+
+			" quarantined=excluded.quarantined, reason=excluded.reason, generation=excluded.generation,"+
+			" metadata=CASE WHEN excluded.metadata='' THEN "+table+".metadata ELSE excluded.metadata END,"+
+			" updated_at=excluded.updated_at",
+		row.ScopeKey, row.Kind, row.FailureCount, row.CoolUntilMillis, quarantined,
+		row.Reason, row.Generation, row.Metadata, updatedAt); err != nil {
+		return fmt.Errorf("upsert operational_state %s: %w", row.ScopeKey, err)
+	}
+	return nil
+}
+
+// applyGraphCommitHook runs the installed hook for one graph write, inside the
+// write transaction: it reads the graph about to be replaced, asks the hook for
+// rows that must be recorded atomically with this change, and writes them with
+// the same transaction. A hook or read error aborts the whole graph write, so
+// the graph and the recorded intent commit together or not at all. Without an
+// installed hook it is a no-op.
+func (s *SQLiteConfigStore) applyGraphCommitHook(ctx context.Context, tx db.Tx, new config.FileConfig, revision string) error {
+	s.commitHookMu.Lock()
+	hook := s.commitHook
+	s.commitHookMu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	old, err := s.readFileConfig(tx)
+	if err != nil {
+		return fmt.Errorf("read pre-commit config for the graph commit hook: %w", err)
+	}
+	rows, err := hook.GraphCommitRows(old, new, revision)
+	if err != nil {
+		return fmt.Errorf("graph commit hook: %w", err)
+	}
+	for _, row := range rows {
+		if err := s.upsertOperationalStateTx(ctx, tx, row); err != nil {
+			return fmt.Errorf("persist graph commit hook row %s: %w", row.ScopeKey, err)
+		}
 	}
 	return nil
 }
