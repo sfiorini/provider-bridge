@@ -312,3 +312,78 @@ the Messages rejection and the mixed-wrapper HTTP fallback.
   permission case.
 - One recording provider instance can only witness one agent build at a time; a
   cross-architecture comparison has to be run per artifact, not in one process.
+
+## 4C wire gate (`TestRealAgentWires`)
+
+`internal/e2e/acpqualification/wires_test.go` is the consumer-wire gate. It runs
+the documented fixture matrix against a **live bridge deployment** and a real ACP
+runner, and it correlates the consumer wire with the turns the bridge actually
+dispatched. It is opt-in and fails closed:
+
+    go test -tags=e2e ./internal/e2e/acpqualification -run '^TestRealAgentWires$' -count=1 -v
+
+Naming it explicitly without the coordinates below fails. A package sweep
+(`go test -tags=e2e ./...`) skips it.
+
+### Required coordinates
+
+| Variable | Meaning |
+|---|---|
+| `PB_ACP_QUALIFY_BASE_URL`, `PB_ACP_QUALIFY_TOKEN` | bridge base URL and bearer token |
+| `PB_ACP_QUALIFY_WRAPPER` | ACP-only ordered wrapper (the `qualified` wrapper) |
+| `PB_ACP_QUALIFY_SLUG` | directly addressed ACP offer slug |
+| `PB_ACP_QUALIFY_MIXED`, `PB_ACP_QUALIFY_HTTP_MODEL` | wrapper whose first member is ACP and a plain HTTP Messages model |
+| `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
+| `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to |
+| `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
+| `PB_ACP_QUALIFY_MCP_NONCE_URL` | fixture endpoint returning `{"nonce":"..."}`, fresh per call |
+| `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | fixture endpoint returning `{"invocations":[{"nonce":"..."}]}` |
+| `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt containing `{nonce}` |
+| `PB_ACP_QUALIFY_OUT` | optional evidence directory (default: a temp dir) |
+
+`PB_ACP_QUALIFY_CAP_PROVEN=1` alone does **not** enable ACP Messages. It also
+requires `PB_ACP_QUALIFY_ARTIFACT_DIGEST` and `PB_ACP_QUALIFY_CAP_EVIDENCE`, a
+JSON file recording the shipping artifact and at least one real truncation at the
+fixture cap of 8 tokens:
+
+```json
+{
+  "artifact": "opencode 2.4.2 linux/arm64 image <digest>",
+  "artifact_digest": "sha256:…",
+  "cases": [
+    {"model": "opencode-go/glm-5", "requested_max_tokens": 8,
+     "observed_output_tokens": 8, "stop_reason": "max_tokens", "truncated": true}
+  ]
+}
+```
+
+Without that evidence the gate runs the approved release branch: ACP Messages on
+the wrapper and the direct slug must fail with the native 400 naming
+`max_tokens`, and the mixed wrapper must serve the same request through its HTTP
+member.
+
+### What it proves
+
+- **Responses** collected and streaming: `response.created` then exactly one
+  `response.in_progress`, item lifecycle before the deltas, deltas that add up to
+  the terminal `output_text`, typed `output_text` content parts, exactly one
+  `response.completed`, and the requested public model on every frame.
+- **Chat Completions** collected and streaming: stable chunk identity, one role
+  chunk, one finish chunk, a usage-only final chunk with an empty `choices` array
+  after the finish (the fixture asks for `include_usage`), then `[DONE]`, and no
+  `tool_calls` leaking agent traffic.
+- **Turn correlation**: every dispatched turn logs
+  `msg="acp turn dispatch"` with `request_model`, `turn_id`, `runner_id`,
+  `profile_id`, `instance_id`, `credential_version`, `credential_generation`,
+  `model_option` and `mcp`. The gate asserts the exact number of turns (8 for the
+  wire matrix plus 1 for the nonce turn), the pinned runner/profile/instance/
+  credential version on every turn, the exact model option, a non-empty
+  credential generation, and that the mixed wrapper, the HTTP model and every
+  rejected Messages request started **zero** turns.
+- **MCP nonce**: one real read-only HTTP MCP tool run, correlated by a fresh
+  nonce between the fixture server, the model answer and the invocation log. The
+  nonce must appear exactly once in the invocation log and in the answer, and no
+  `tool_calls`/`tool_use` may reach the consumer.
+
+Every request, redacted body, dispatch record and digest is written to the
+evidence directory, including `summary.json`.

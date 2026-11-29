@@ -80,6 +80,11 @@ fails closed when named without it. Every launching test scans the captures it
 wrote for private values. See
 [ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md) and
 [`packaging/opencode/README.md`](../packaging/opencode/README.md).
+`TestRealAgentWires` is the deployment-gated consumer-wire matrix: it needs live
+bridge coordinates, the bridge's JSON log and an MCP nonce fixture, and it fails
+closed when named explicitly without them (a sweep skips it). The required
+variables and the cap-proof evidence format are documented in
+[ACP-OPENCODE-QUALIFICATION.md](ACP-OPENCODE-QUALIFICATION.md#4c-wire-gate-testrealagentwires).
 
 For a real-provider run, copy `.env.test.example` to `.env.test` and fill in
 keys. `TestMain` walks up from the working directory to find `.env.test`; OS

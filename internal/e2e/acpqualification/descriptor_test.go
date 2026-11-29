@@ -26,7 +26,6 @@ import (
 //   - a selector that names some but not all qualification tests is a
 //     deliberate request: those tests must fail when the artifact is absent.
 func TestQualificationSelection(t *testing.T) {
-	all := qualificationTests
 	cases := []struct {
 		name    string
 		pattern string
@@ -41,12 +40,14 @@ func TestQualificationSelection(t *testing.T) {
 		{name: "subtest selection is explicit", pattern: "TestOpenCodeBudget/natural-stop", test: "TestOpenCodeBudget", want: true},
 		{name: "exact stock gate is explicit", pattern: "^TestOpenCodeMessagesCapGateStock$", test: "TestOpenCodeMessagesCapGateStock", want: true},
 		{name: "anchored positive gate does not select the stock gate", pattern: "^TestOpenCodeMessagesCapGate$", test: "TestOpenCodeMessagesCapGateStock", want: false},
+		{name: "exact wire gate is explicit", pattern: "^TestRealAgentWires$", test: "TestRealAgentWires", want: true},
+		{name: "the wire gate is not swept by the OpenCode prefix", pattern: "^TestOpenCode", test: "TestRealAgentWires", want: false},
 		{name: "two named tests stay explicit", pattern: "^TestOpenCodeProfile$|^TestOpenCodeBudget$", test: "TestOpenCodeProfile", want: true},
 		{name: "unrelated selector does not select this test", pattern: "^TestSomethingElse$", test: "TestOpenCodeProfile", want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := qualificationSelection(tc.pattern, tc.test, all); got != tc.want {
+			if got := qualificationSelection(tc.pattern, tc.test, qualificationFamily(tc.test)); got != tc.want {
 				t.Fatalf("qualificationSelection(%q, %q) = %v, want %v", tc.pattern, tc.test, got, tc.want)
 			}
 		})
@@ -62,8 +63,13 @@ func TestQualificationTestList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan package source: %v", err)
 	}
+	wires, err := packageTestFunctions("TestRealAgentWires")
+	if err != nil {
+		t.Fatalf("scan package source: %v", err)
+	}
+	source = append(source, wires...)
 	sort.Strings(source)
-	listed := append([]string(nil), qualificationTests...)
+	listed := append(append([]string(nil), qualificationTests...), wireQualificationTests...)
 	sort.Strings(listed)
 
 	if strings.Join(source, ",") != strings.Join(listed, ",") {

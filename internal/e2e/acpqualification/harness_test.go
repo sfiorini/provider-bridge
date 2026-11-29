@@ -134,6 +134,25 @@ var qualificationTests = []string{
 	"TestOpenCodeMessagesCapGate",
 }
 
+// wireQualificationTests lists the deployment-gated tests of this package (the
+// live bridge/runner wire matrix). It is a separate family: a bare
+// `-run TestOpenCode` sweep of the agent-launching tests must still count as a
+// sweep, while naming one of these deployments explicitly must fail when the
+// deployment coordinates are absent.
+var wireQualificationTests = []string{
+	"TestRealAgentWires",
+}
+
+// qualificationFamily returns the gated-test family a test belongs to.
+func qualificationFamily(name string) []string {
+	for _, candidate := range wireQualificationTests {
+		if candidate == name {
+			return wireQualificationTests
+		}
+	}
+	return qualificationTests
+}
+
 // selectedTopLevelPattern returns the top-level element of the -test.run
 // selector, or "" when the flag was not passed.
 func selectedTopLevelPattern() string {
@@ -150,10 +169,10 @@ func selectedTopLevelPattern() string {
 
 // qualificationSelection reports whether pattern selects this test
 // specifically instead of sweeping the package. Sweeps (no -run, or a selector
-// matching every qualification test) stay skippable; an exact selection must
-// fail when the pinned infrastructure is absent. Only the top-level element of
-// the /-separated selector is considered, so selecting a subtest is still a
-// selection of its top-level test.
+// matching every qualification test in the test's family) stay skippable; an
+// exact selection must fail when the pinned infrastructure is absent. Only the
+// top-level element of the /-separated selector is considered, so selecting a
+// subtest is still a selection of its top-level test.
 func qualificationSelection(pattern, name string, all []string) bool {
 	if pattern == "" {
 		return false
@@ -170,13 +189,19 @@ func qualificationSelection(pattern, name string, all []string) bool {
 			selected = true
 		}
 	}
-	return selected && matched < len(all)
+	if !selected {
+		return false
+	}
+	// A single-test family is never swept by naming it; there is no broader
+	// selector inside the family to distinguish from.
+	return len(all) == 1 || matched < len(all)
 }
 
 // explicitlySelected reports whether the running test was named by -run.
 func explicitlySelected(t *testing.T) bool {
 	t.Helper()
-	return qualificationSelection(selectedTopLevelPattern(), strings.SplitN(t.Name(), "/", 2)[0], qualificationTests)
+	name := strings.SplitN(t.Name(), "/", 2)[0]
+	return qualificationSelection(selectedTopLevelPattern(), name, qualificationFamily(name))
 }
 
 func loadProfile(t *testing.T) profile {

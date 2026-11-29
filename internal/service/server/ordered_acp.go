@@ -876,6 +876,23 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 	// Only a determined rejection (a typed runner error frame, or a local
 	// pre-write refusal) reopens the window.
 	markAttemptSideEffects(ctx)
+	// The dispatch is logged with the pinned coordinates and the exact model
+	// option so an operator (and the live qualification gate) can correlate a
+	// consumer request with the runner turn it produced. No prompt content and no
+	// credential material is logged.
+	slog.Default().Info("acp turn dispatch",
+		"request_model", req.Model,
+		"turn_id", turnID,
+		"provider", member.Candidate.ProviderKey,
+		"offer", member.Candidate.ModelSlug,
+		"runner_id", acp.RunnerID,
+		"profile_id", acp.ProfileID,
+		"instance_id", acp.CredentialInstance,
+		"credential_version", acp.CredentialVersion,
+		"credential_generation", member.Runtime.Generation,
+		"model_option", turnReq.ModelOption,
+		"mcp", turnReq.MCP,
+		"stream", acpRequestStream(req))
 	stream, err := client.StartTurn(ctx, turnReq)
 	if err != nil {
 		_ = client.Close()
@@ -884,9 +901,11 @@ func (e *acpMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMe
 			// The runner owns the contract that an error return means no
 			// generation was dispatched; replaying is then safe.
 			clearAttemptSideEffects(ctx, failure.Message)
-		} else {
+		} else if failure.Kind != failureCanceled && failure.Kind != failureDeadline && ctx.Err() == nil {
 			// Delivery is undetermined: keep the window closed and report the
-			// attempt as ambiguous so the coordinator answers terminally.
+			// attempt as ambiguous so the coordinator answers terminally. A client
+			// cancellation or the request deadline keeps its own terminal
+			// mapping; the coordinator resolves it before the retry decision.
 			failure = ambiguousACPTurnStartFailure(failure, err)
 		}
 		return nil, failure
