@@ -12,13 +12,15 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -98,83 +100,77 @@ func decodeACPTransport(metadata string) (acpRunnerTransport, error) {
 	return t, nil
 }
 
-// acpFileRef is one runner-scoped credential reference in file-config shape.
-type acpFileRef struct {
-	RunnerID   string
-	InstanceID string
-	Version    uint64
-	Transport  acpRunnerTransport
+// acpCredentialLocation identifies the runner namespace of a credential.
+// TLS files and profile changes do not move a credential to a new endpoint.
+type acpCredentialLocation struct {
+	address  string
+	instance string
+	version  uint64
 }
 
-func acpFileConfigRefs(fc config.FileConfig) []acpFileRef {
-	refs := make([]acpFileRef, 0)
-	for _, def := range fc.Providers {
+func acpLocation(acp *config.ACPProviderFileConfig) acpCredentialLocation {
+	return acpCredentialLocation{acp.Address, acp.CredentialInstance, acp.CredentialVersion}
+}
+
+func acpRevocationRow(transport acpRunnerTransport, instance string, version uint64, revision string) store.OperationalStateRow {
+	id := base64.RawURLEncoding.EncodeToString
+	endpoint := sha256.Sum256([]byte(transport.Address))
+	return store.OperationalStateRow{
+		ScopeKey: fmt.Sprintf("%s:v2:%s:%s:%d:%x", acpPendingRevocationKind,
+			id([]byte(transport.RunnerID)), id([]byte(instance)), version, endpoint),
+		Kind:       acpPendingRevocationKind,
+		Reason:     acpPendingRevocationReason,
+		Generation: revision,
+		Metadata:   encodeACPTransport(transport),
+	}
+}
+
+// acpGraphCommitHook writes removed references in the graph transaction.
+type acpGraphCommitHook struct{}
+
+func (acpGraphCommitHook) GraphCommitRows(old, new config.FileConfig, revision string) ([]store.OperationalStateRow, error) {
+	live := make(map[acpCredentialLocation]bool)
+	for _, def := range new.Providers {
+		if def.Protocol == config.ProtocolACP && def.ACP != nil {
+			live[acpLocation(def.ACP)] = true
+		}
+	}
+	rows := make([]store.OperationalStateRow, 0)
+	seen := make(map[string]bool)
+	for _, key := range sortedProviderKeys(old.Providers) {
+		def := old.Providers[key]
 		if def.Protocol != config.ProtocolACP || def.ACP == nil {
 			continue
 		}
-		if def.ACP.CredentialInstance == "" || def.ACP.CredentialVersion == 0 {
+		loc := acpLocation(def.ACP)
+		if loc.instance == "" || loc.version == 0 || live[loc] {
 			continue
 		}
-		refs = append(refs, acpFileRef{
-			RunnerID:   def.ACP.RunnerID,
-			InstanceID: def.ACP.CredentialInstance,
-			Version:    def.ACP.CredentialVersion,
-			Transport: acpTransportOf(config.ACPProviderConfig{
-				RunnerID:   def.ACP.RunnerID,
-				Address:    def.ACP.Address,
-				ServerName: def.ACP.ServerName,
-				CAFile:     def.ACP.CAFile,
-				CertFile:   def.ACP.CertFile,
-				KeyFile:    def.ACP.KeyFile,
-				BridgeID:   def.ACP.BridgeID,
-				ProfileID:  def.ACP.ProfileID,
-			}),
-		})
-	}
-	return refs
-}
-
-// acpGraphCommitHook implements store.GraphCommitHook. It runs inside every
-// graph-write transaction (patch, resource create/delete, ACP lifecycle
-// commits and the staged-changes apply), so no ACP-changing path can remove
-// a credential reference without the revocation intent and the recoverable
-// runner transport being durably recorded in the same commit - even when the
-// process crashes immediately after the transaction.
-type acpGraphCommitHook struct{}
-
-// GraphCommitRows returns one durable pending-revocation row for every
-// credential reference the write removes, unless the same runner instance is
-// still referenced at another version (a rotation: the runner keeps the
-// retired version serving live leases and its own reconcile garbage-collects
-// it once unreferenced, so an eager revoke would cancel in-flight turns).
-func (acpGraphCommitHook) GraphCommitRows(old, new config.FileConfig, revision string) ([]store.OperationalStateRow, error) {
-	oldRefs := acpFileConfigRefs(old)
-	if len(oldRefs) == 0 {
-		return nil, nil
-	}
-	newVersionRefs := make(map[acpFileRef]bool)
-	newInstanceRefs := make(map[string]bool)
-	for _, ref := range acpFileConfigRefs(new) {
-		newVersionRefs[ref] = true
-		newInstanceRefs[ref.RunnerID+"\x00"+ref.InstanceID] = true
-	}
-	rows := make([]store.OperationalStateRow, 0)
-	for _, ref := range oldRefs {
-		if newVersionRefs[ref] {
-			continue
+		next := new.Providers[key]
+		if next.Protocol == config.ProtocolACP && next.ACP != nil {
+			replacement := acpLocation(next.ACP)
+			if replacement.address == loc.address && replacement.instance == loc.instance && replacement.version != 0 {
+				// A rotation retires the old version. Runner reconciliation
+				// collects it after its leases drain.
+				continue
+			}
 		}
-		if newInstanceRefs[ref.RunnerID+"\x00"+ref.InstanceID] {
-			continue
+		row := acpRevocationRow(acpTransportOf(config.ACPProviderConfig(*def.ACP)), loc.instance, loc.version, revision)
+		if !seen[row.ScopeKey] {
+			rows = append(rows, row)
+			seen[row.ScopeKey] = true
 		}
-		rows = append(rows, store.OperationalStateRow{
-			ScopeKey:   acpRevocationKey(ref.RunnerID, ref.InstanceID, ref.Version),
-			Kind:       acpPendingRevocationKind,
-			Reason:     acpPendingRevocationReason,
-			Generation: revision,
-			Metadata:   encodeACPTransport(ref.Transport),
-		})
 	}
 	return rows, nil
+}
+
+func sortedProviderKeys[V any](providers map[string]V) []string {
+	keys := make([]string, 0, len(providers))
+	for key := range providers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func isACPProviderDef(def config.ProviderDef) bool {
@@ -199,7 +195,7 @@ func (r *Router) requireACPManagementAuth(w http.ResponseWriter) bool {
 // target into its provider key, reporting false for shapes that cannot name
 // one.
 func offerTargetProvider(target string) (string, bool) {
-	idx := strings.LastIndex(target, "/")
+	idx := strings.Index(target, "/")
 	if idx <= 0 || idx == len(target)-1 {
 		return "", false
 	}
@@ -278,160 +274,109 @@ func importTouchesACP(cfg config.Config) bool {
 	return false
 }
 
-// stagedChangeTouchesACP reports whether one staged change row can change an
-// ACP provider: provider rows by target definition or after payload, offer
-// rows by their target provider.
-func stagedChangeTouchesACP(cfg *config.Config, ch store.ChangeRow) bool {
-	switch ch.Resource {
-	case "provider":
-		if def, ok := cfg.ProviderDefs[ch.TargetKey]; ok && isACPProviderDef(def) {
-			return true
+var (
+	errACPAuthRequired      = errors.New("this config edit touches an ACP provider and requires a configured server auth token")
+	errACPOfferVerification = errors.New("ACP offers must be verified through the ACP provider offers endpoint")
+)
+
+// guardACPGraphCandidate checks the exact graph being written, including
+// changes to offer availability through provider-level allowlist edits.
+func (r *Router) guardACPGraphCandidate(before, after *config.Config) error {
+	for key, old := range before.ProviderDefs {
+		if isACPProviderDef(old) && !sameProviderDefinition(old, after.ProviderDefs[key]) && r.server.CurrentConfig().AuthToken() == "" {
+			return errACPAuthRequired
 		}
-		if ch.After == "" {
-			return ch.Before != ""
+	}
+	for key, next := range after.ProviderDefs {
+		if !isACPProviderDef(next) {
+			continue
 		}
-		var after map[string]any
-		if err := json.Unmarshal([]byte(ch.After), &after); err != nil {
-			// The apply path will surface the malformed row; treat it as
-			// touching ACP so it commits under the lifecycle boundary.
-			return true
+		old := before.ProviderDefs[key]
+		if sameProviderDefinition(old, next) {
+			continue
 		}
-		if protocol, _ := after["protocol"].(string); protocol == config.ProtocolACP {
-			return true
+		if r.server.CurrentConfig().AuthToken() == "" {
+			return errACPAuthRequired
 		}
-		if acpValue, ok := after["acp"]; ok && acpValue != nil {
-			return true
-		}
-		return false
-	case "offer":
-		providerKey, ok := offerTargetProvider(ch.TargetKey)
-		if !ok {
-			return true
-		}
-		if def, exists := cfg.ProviderDefs[providerKey]; exists && isACPProviderDef(def) {
-			return true
-		}
-		if ch.After == "" {
-			return false
-		}
-		var after map[string]any
-		if err := json.Unmarshal([]byte(ch.After), &after); err != nil {
-			return true
-		}
-		if providerValue, _ := after["provider_key"].(string); providerValue != "" {
-			if def, exists := cfg.ProviderDefs[providerValue]; exists && isACPProviderDef(def) {
-				return true
+
+		for _, offer := range next.Offers {
+			previous, existed := old.Offer(offer.Model)
+			// Removal and deactivation are safe generic operations. Any
+			// creation, option edit or reactivation needs a fresh probe.
+			enabled := next.OfferAvailability(offer.Model) == config.OfferAvailable
+			activated := previous.Disabled && !offer.Disabled || enabled &&
+				(old.OfferAvailability(offer.Model) != config.OfferAvailable ||
+					(next.ACP.CredentialInstance != "" && !reflect.DeepEqual(old.ACP, next.ACP)))
+			previous.Disabled = offer.Disabled
+			if !isACPProviderDef(old) || !existed || !reflect.DeepEqual(previous, offer) || activated {
+				return fmt.Errorf("%w: %s/%s", errACPOfferVerification, key, offer.Model)
 			}
 		}
-		return false
+	}
+	return nil
+}
+
+func sameProviderDefinition(old, next config.ProviderDef) bool {
+	// Models is derived from the shared catalog rather than written as part
+	// of the provider definition.
+	old.Models, next.Models = nil, nil
+	return reflect.DeepEqual(old, next)
+}
+
+func stagedChangeTouchesACP(before, after *config.Config, ch store.ChangeRow) bool {
+	isACP := func(key string) bool {
+		return isACPProviderDef(before.ProviderDefs[key]) || isACPProviderDef(after.ProviderDefs[key])
+	}
+	switch ch.Resource {
+	case "provider":
+		if isACP(ch.TargetKey) {
+			return true
+		}
+		var fields struct {
+			Protocol string          `json:"protocol"`
+			ACP      json.RawMessage `json:"acp"`
+		}
+		return ch.After != "" && json.Unmarshal([]byte(ch.After), &fields) == nil &&
+			(fields.Protocol == config.ProtocolACP || (len(fields.ACP) != 0 && string(fields.ACP) != "null"))
+	case "offer":
+		if key, ok := offerTargetProvider(ch.TargetKey); ok && isACP(key) {
+			return true
+		}
+		// Upserts use the payload's provider_key rather than the target.
+		var fields struct {
+			Provider string `json:"provider_key"`
+		}
+		return ch.After != "" && json.Unmarshal([]byte(ch.After), &fields) == nil && isACP(fields.Provider)
 	default:
 		return false
 	}
 }
 
-// pendingChangesTouchACP reports whether staged (pending) changes can change
-// an ACP provider or its offers. Both the target's current definition and the
-// staged After payload are considered, so converting a provider to ACP,
-// editing an existing ACP provider, deleting one and mutating its offers are
-// all covered.
-func (r *Router) pendingChangesTouchACP() (bool, error) {
-	changes, err := r.store.ListPendingChanges()
-	if err != nil {
-		return false, err
-	}
-	if len(changes) == 0 {
-		return false, nil
-	}
-	cfg, err := r.store.LoadAll()
-	if err != nil {
-		return false, err
-	}
-	for _, ch := range changes {
-		if stagedChangeTouchesACP(cfg, ch) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// retryPendingACPRevocationsNow retries every durable pending revocation that
-// a graph write just recorded (or an earlier write left behind), dialing each
-// runner with the fresh graph transport when a provider still names it and
-// otherwise with the transport recorded in the row itself - which is the
-// only recoverable transport after the last provider of a runner was
-// deleted. The caller must hold the ACP lifecycle lock: the graph reload,
-// the obsolete-reference check and the runner revokes are serialized against
-// enrollment, rotation and reconcile, so a credential that was re-referenced
-// concurrently can never be revoked here.
+// retryPendingACPRevocationsNow runs under the graph/lifecycle lock.
 func (r *Router) retryPendingACPRevocationsNow(ctx context.Context) {
-	rows, err := r.listPendingACPRevocations(ctx)
-	if err != nil {
-		slog.Warn("acp graph edit follow-up could not list pending revocations", "error", err)
-		return
-	}
-	if len(rows) == 0 {
-		return
-	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	cfg, err := r.store.LoadAll()
 	if err != nil {
 		slog.Warn("acp graph edit follow-up skipped: config unavailable", "error", err)
 		return
 	}
-	byRunner := make(map[string][]store.OperationalStateRow)
+	rows, err := r.listPendingACPRevocations(ctx)
+	if err != nil {
+		slog.Warn("acp graph edit follow-up could not list pending revocations", "error", err)
+		return
+	}
 	for _, row := range rows {
 		target, ok := parseACPRevocationKey(row.ScopeKey)
-		if !ok {
+		if !ok || ctx.Err() != nil {
 			continue
 		}
-		byRunner[target.RunnerID] = append(byRunner[target.RunnerID], row)
-	}
-	runnerIDs := make([]string, 0, len(byRunner))
-	for id := range byRunner {
-		runnerIDs = append(runnerIDs, id)
-	}
-	sort.Strings(runnerIDs)
-
-	retryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	for _, runnerID := range runnerIDs {
 		outcome := &acpReconcileOutcome{}
-		acp, ok := acpConfigForRunner(cfg, runnerID)
-		if !ok {
-			transport, transportErr := acpPendingRowTransport(byRunner[runnerID])
-			if transportErr != nil {
-				slog.Warn("acp graph edit removed the last provider of a runner and its pending revocations carry no usable transport; they stay durable for reconcile",
-					"runner", runnerID, "error", transportErr)
-				continue
-			}
-			acp = transport.config()
-		}
-		runner, err := r.acpRunner(retryCtx, acp)
-		if err != nil {
-			slog.Warn("acp graph edit follow-up could not dial the runner; pending revocations remain durable",
-				"runner", runnerID, "error", err)
-			continue
-		}
-		r.reconcilePendingRevocations(retryCtx, cfg, runnerID, runner, outcome)
-		runner.Close()
-		for _, warn := range outcome.RevocationErrs {
-			slog.Warn("acp graph edit follow-up revocation pending", "runner", runnerID, "reason", warn)
+		r.reconcilePendingRevocation(ctx, cfg, row, target, false, outcome)
+		for _, warning := range outcome.RevocationErrs {
+			slog.Warn("acp graph edit follow-up revocation pending", "runner", target.RunnerID, "reason", warning)
 		}
 	}
-}
-
-// acpPendingRowTransport recovers one dialable transport from the metadata
-// of a runner's pending-revocation rows.
-func acpPendingRowTransport(rows []store.OperationalStateRow) (acpRunnerTransport, error) {
-	for _, row := range rows {
-		transport, err := decodeACPTransport(row.Metadata)
-		if err != nil {
-			continue
-		}
-		if transport.usable() {
-			return transport, nil
-		}
-	}
-	return acpRunnerTransport{}, errors.New("no pending revocation row carries a usable runner transport")
 }
 
 // acpPendingRevocationRunners lists every runner that has durable pending
@@ -470,12 +415,4 @@ func acpRevocationAlreadyGone(err error) bool {
 	default:
 		return false
 	}
-}
-
-func parseRevisionOrZero(revision string) uint64 {
-	out, err := strconv.ParseUint(revision, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return out
 }

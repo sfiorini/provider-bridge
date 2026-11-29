@@ -230,7 +230,7 @@ func applyOperationalMetadata(ctx context.Context, tx db.Tx) error {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx,
-		"ALTER TABLE "+table+" ADD COLUMN metadata TEXT DEFAULT '"); err != nil {
+		"ALTER TABLE "+table+" ADD COLUMN metadata TEXT DEFAULT ''"); err != nil {
 		return fmt.Errorf("add operational_state.metadata: %w", err)
 	}
 	return nil

@@ -222,15 +222,83 @@ func TestOperationalStateMetadataRoundTrip(t *testing.T) {
 // operational_state table predates the metadata column.
 func TestMigrateAddsOperationalMetadataColumn(t *testing.T) {
 	ctx := context.Background()
-	ts := newLegacyHarness(t)
-
+	// The v3 binary already had operational_state, but no metadata column.
+	specs := NewConfigStoreConsumer(nil).Tables()
+	for i := range specs {
+		if specs[i].Name == "operational_state" {
+			specs[i].Schema = `CREATE TABLE {{table}} (
+    scope_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    cool_until INTEGER NOT NULL DEFAULT 0,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    reason TEXT DEFAULT '',
+    generation TEXT DEFAULT '',
+    updated_at TEXT
+)`
+		}
+	}
+	ts := newStoreHarness(t, specs)
+	if _, err := ts.db.Exec("INSERT INTO config_store_schema_migrations (version) VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.db.Exec(`INSERT INTO config_store_operational_state
+		(scope_key, kind, failure_count, reason, generation, updated_at)
+		VALUES ('acp_revocation:r:i:1', 'acp_revocation', 2, 'runner offline', '17', '2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
 	if err := Migrate(ctx, ts, nil); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if !columnNames(t, ts, "config_store_operational_state")["metadata"] {
-		t.Fatal("operational_state.metadata missing after migration")
+	if got := schemaVersion(t, ts); got != CurrentSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", got, CurrentSchemaVersion)
 	}
-	if got, want := schemaVersion(t, ts), CurrentSchemaVersion; got != want {
-		t.Fatalf("schema version = %d, want %d", got, want)
+	var metadata, reason string
+	var attempts int
+	if err := ts.db.QueryRow("SELECT metadata, reason, failure_count FROM config_store_operational_state").Scan(&metadata, &reason, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if metadata != "" || reason != "runner offline" || attempts != 2 {
+		t.Fatalf("migrated row = (%q, %q, %d)", metadata, reason, attempts)
+	}
+}
+
+func TestGuardedStagedApplyCommitsOnlyAuthorizedRows(t *testing.T) {
+	_, cs := newHarnessForCurrentSchema(t)
+	ctx := context.Background()
+	cfg := orderedRoutingConfig()
+	if _, err := cs.SaveConfig(ctx, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	first, err := cs.StageChange(ChangeRow{
+		Action: "update", Resource: "provider", TargetKey: "agent-a",
+		After: `{"base_url":"https://authorized.test"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var later int64
+	err = cs.ApplyGuardedChanges(ctx, func(_, after *config.Config, rows []ChangeRow) error {
+		if len(rows) != 1 || rows[0].ID != first || after.ProviderDefs["agent-a"].BaseURL != "https://authorized.test" {
+			t.Fatalf("unexpected authorization snapshot: %+v", rows)
+		}
+		var err error
+		later, err = cs.StageChange(ChangeRow{
+			Action: "update", Resource: "provider", TargetKey: "agent-a",
+			After: `{"base_url":"https://late.test"}`,
+		})
+		return err
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cs.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := cs.ListPendingChanges()
+	if err != nil || len(pending) != 1 || pending[0].ID != later ||
+		loaded.ProviderDefs["agent-a"].BaseURL != "https://authorized.test" {
+		t.Fatalf("apply included an unauthorized row: pending %+v, err %v", pending, err)
 	}
 }

@@ -267,12 +267,15 @@ but failed at the runner is persisted as a durable pending revocation: the
 intent (and the recoverable runner transport, including after the last
 provider of a runner was deleted) is recorded **inside the same SQLite
 transaction as the graph change** by the store's graph-commit hook, so no
-crash window can lose it. Every reconcile (per-runner, global and the
-retryable startup sweep) retries it, a row whose generation is already gone
-at the runner is completed, automatic retries are bounded per row, and
-`GET /api/v1/acp/revocations` with `POST /api/v1/acp/revocations/cancel` list
-and abandon them. A revocation whose generation is already gone at the
-runner (`not_found`) is completed, not retried. A credentialed probe or turn on
+crash window can lose it. Reconcile retries each intent at its original
+transport. A `not_found` response completes the intent. Dial and RPC failures
+count toward the per-intent automatic retry budget. `GET /api/v1/acp/revocations`
+lists exhausted intents and identifies legacy intents that lack transport.
+Use `POST /api/v1/acp/revocations/retry` for a single manual attempt or
+`POST /api/v1/acp/revocations/cancel` to abandon an intent. Both accept the
+`intent_id` from the list. A legacy intent without original transport remains
+blocked and can be cancelled after resolving the credential at its runner.
+A credentialed probe or turn on
 a profile without
 `credentialEnv` is refused with `invalid_params`: such a profile can never
 inject the secret, so its "successful" generation would prove nothing.

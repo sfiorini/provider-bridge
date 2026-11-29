@@ -47,6 +47,7 @@ type Service struct {
 	runtime        Runtime
 	logger         *slog.Logger
 	extensionSpecs []config.ExtensionConfigSpec
+	candidateGuard storepkg.GraphCandidateGuard
 
 	// writeMu serializes "validate -> prepare -> commit -> publish" so two
 	// editors cannot interleave a stale snapshot with a newer revision. The
@@ -70,6 +71,12 @@ func NewService(store Store, rt Runtime, logger *slog.Logger) *Service {
 
 func (s *Service) WithExtensionSpecs(specs []config.ExtensionConfigSpec) *Service {
 	s.extensionSpecs = append([]config.ExtensionConfigSpec(nil), specs...)
+	return s
+}
+
+// WithCandidateGuard installs the management policy for generic graph writes.
+func (s *Service) WithCandidateGuard(guard storepkg.GraphCandidateGuard) *Service {
+	s.candidateGuard = guard
 	return s
 }
 
@@ -166,11 +173,11 @@ func (s *Service) CommitACP(ctx context.Context, expectedRevision string, nextRe
 	return result, nil
 }
 
-func (s *Service) ApplyPending(ctx context.Context) error {
+func (s *Service) ApplyPending(ctx context.Context, guard storepkg.StagedChangesGuard) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	st, ok := s.store.(interface {
-		ApplyPreparedChanges(context.Context, storepkg.ReloadFunc, func()) error
+		ApplyGuardedChanges(context.Context, storepkg.StagedChangesGuard, storepkg.ReloadFunc, func()) error
 	})
 	rt, prepared := s.runtime.(PreparedRuntime)
 	if !ok || !prepared {
@@ -182,7 +189,7 @@ func (s *Service) ApplyPending(ctx context.Context) error {
 		snapshot, err = rt.Prepare(*cfg)
 		return err
 	}
-	return st.ApplyPreparedChanges(ctx, prepare, func() {
+	return st.ApplyGuardedChanges(ctx, guard, prepare, func() {
 		if !s.restartPending {
 			rt.Publish(snapshot)
 		}
@@ -229,7 +236,7 @@ func (s *Service) Patch(ctx context.Context, req PatchRequest) (PatchResponse, e
 			Errors:   errs,
 		}, nil
 	}
-	return s.acceptCandidate(ctx, patched, revision, req.Changes, true)
+	return s.acceptCandidate(ctx, *cfg, patched, revision, req.Changes, true)
 }
 
 func (s *Service) Validate(ctx context.Context, req PatchRequest) (PatchResponse, error) {
@@ -258,7 +265,7 @@ func (s *Service) Validate(ctx context.Context, req PatchRequest) (PatchResponse
 	if len(errs) > 0 {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: errs}, nil
 	}
-	return s.acceptCandidate(ctx, patched, revision, req.Changes, false)
+	return s.acceptCandidate(ctx, *cfg, patched, revision, req.Changes, false)
 }
 
 func (s *Service) CreateResource(ctx context.Context, kind ResourceKind, id string, value map[string]any) (PatchResponse, error) {
@@ -277,7 +284,7 @@ func (s *Service) CreateResource(ctx context.Context, kind ResourceKind, id stri
 	if err := createResource(&fc, kind, id, value); err != nil {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: []FieldError{*err}}, nil
 	}
-	return s.acceptCandidate(ctx, fc, revision, []PatchOp{{Kind: kind, ID: id}}, true)
+	return s.acceptCandidate(ctx, *cfg, fc, revision, []PatchOp{{Kind: kind, ID: id}}, true)
 }
 
 func (s *Service) DeleteResource(ctx context.Context, kind ResourceKind, id string, baseRevision string) (PatchResponse, error) {
@@ -310,13 +317,21 @@ func (s *Service) DeleteResource(ctx context.Context, kind ResourceKind, id stri
 	if err := deleteResource(&fc, kind, id); err != nil {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: []FieldError{*err}}, nil
 	}
-	return s.acceptCandidate(ctx, fc, revision, []PatchOp{{Kind: kind, ID: id}}, true)
+	return s.acceptCandidate(ctx, *cfg, fc, revision, []PatchOp{{Kind: kind, ID: id}}, true)
 }
 
-func (s *Service) acceptCandidate(ctx context.Context, fc config.FileConfig, revision string, ops []PatchOp, commit bool) (PatchResponse, error) {
+func (s *Service) acceptCandidate(ctx context.Context, before config.Config, fc config.FileConfig, revision string, ops []PatchOp, commit bool) (PatchResponse, error) {
 	candidate, errs := s.runtimeConfigFromFileConfig(fc, ops)
 	if len(errs) > 0 {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: errs}, nil
+	}
+
+	if s.candidateGuard != nil {
+		if err := s.candidateGuard(&before, &candidate); err != nil {
+			return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: []FieldError{
+				runtimeFieldError(ops, "model_selection_not_verified", err),
+			}}, nil
+		}
 	}
 
 	// Prepare the whole immutable runtime snapshot before the write

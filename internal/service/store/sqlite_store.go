@@ -1077,6 +1077,18 @@ func (s *SQLiteConfigStore) ApplyPendingChanges(ctx context.Context, validate Re
 // ApplyPreparedChanges prepares a runtime candidate before the durable CAS,
 // then publishes only after the staged batch and graph have committed together.
 func (s *SQLiteConfigStore) ApplyPreparedChanges(ctx context.Context, prepare ReloadFunc, publish func()) error {
+	return s.ApplyGuardedChanges(ctx, nil, prepare, publish)
+}
+
+// GraphCandidateGuard authorizes the materialized graph transition before
+// the staged changes are committed at the revision used for the preview.
+type GraphCandidateGuard func(before, after *config.Config) error
+
+// StagedChangesGuard checks the exact pending rows and the candidate produced
+// by applying them. The same rows and candidate are used in the commit.
+type StagedChangesGuard func(before, after *config.Config, pending []ChangeRow) error
+
+func (s *SQLiteConfigStore) ApplyGuardedChanges(ctx context.Context, guard StagedChangesGuard, prepare ReloadFunc, publish func()) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	pending, err := s.ListPendingChanges()
@@ -1098,9 +1110,16 @@ func (s *SQLiteConfigStore) ApplyPreparedChanges(ctx context.Context, prepare Re
 	}
 	// Materialize the exact legacy SQL edits in an isolated transaction. Roll it
 	// back before preparing the runtime so other writers can advance concurrently.
-	var fc config.FileConfig
+	var before, fc config.FileConfig
 	previewComplete := errors.New("staged configuration materialized")
 	err = s.db.WithTx(ctx, func(tx db.Tx) error {
+		if guard != nil {
+			var err error
+			before, err = s.readFileConfig(tx)
+			if err != nil {
+				return err
+			}
+		}
 		for _, ch := range pending {
 			if err := s.applyChangeTx(ctx, tx, ch); err != nil {
 				return fmt.Errorf("change #%d (%s/%s): %w", ch.ID, ch.Resource, ch.TargetKey, err)
@@ -1120,6 +1139,16 @@ func (s *SQLiteConfigStore) ApplyPreparedChanges(ctx context.Context, prepare Re
 	if err != nil {
 		return err
 	}
+	if guard != nil {
+		old, err := config.FromFileConfigWithOptions(before, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
+		if err != nil {
+			return err
+		}
+		if err := guard(&old, &cfg, pending); err != nil {
+			return err
+		}
+	}
+
 	if prepare != nil {
 		if err := prepare(&cfg); err != nil {
 			return err

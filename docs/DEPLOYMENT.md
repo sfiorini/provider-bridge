@@ -212,7 +212,8 @@ credential. It selects a public model ID; the gateway picks the runner.
 > implemented**: `POST /api/v1/acp/providers/{key}/enroll`, `bind`, `rotate`,
 > `revoke`, `POST /api/v1/acp/providers/{key}/offers`, `GET /api/v1/acp/runners/{runner}/health|profiles|probe`,
 > `POST /api/v1/acp/reconcile` and `GET /api/v1/acp/revocations` with
-> `POST /api/v1/acp/revocations/cancel`. Every ACP-changing surface (including
+> `POST /api/v1/acp/revocations/retry` and `POST /api/v1/acp/revocations/cancel`.
+> Every ACP-changing surface (including
 > graph edits, imports, staged-change applies and offer mutations) fails
 > closed without a configured management token and commits serialized under
 > the ACP lifecycle lock. Everything below that concerns Compose, PKI,
@@ -409,12 +410,15 @@ order from the RPC contract. With the management token configured
    whose selection disappeared upstream.
 4. Enable offers: `POST /api/v1/acp/providers/{key}/offers` with the exact
    `model_option` (the runner must confirm the applied selection), an optional
-   slug and optional explicit prices - an explicit zero is a real price.
+   slug and optional explicit prices. An explicit zero is a real price.
+   Use this endpoint to change or re-enable an existing ACP offer.
 5. Rotate with `POST .../rotate` (runner coordinates are immutable on an
    existing provider), revoke with `POST .../revoke`. A revoke that commits in
    the graph but fails at the runner stays as a durable pending revocation
-   listed by `GET /api/v1/acp/revocations`, retried by every reconcile, and
-   can be abandoned with `POST /api/v1/acp/revocations/cancel`.
+   listed by `GET /api/v1/acp/revocations`. Automatic retries use the original
+   runner transport and stop when the budget is exhausted. Send the listed
+   `intent_id` to `POST /api/v1/acp/revocations/retry` for a manual attempt
+   or to `POST /api/v1/acp/revocations/cancel` to abandon the intent.
 
 Device/browser login flows are rejected explicitly (`browser_login_not_implemented`):
 enroll a write-only secret instead. Do **not** hand-edit an ACP instance into

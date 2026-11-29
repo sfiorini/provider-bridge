@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -266,7 +267,7 @@ func TestACPPendingRevocationAutoRetryBudgetIsBounded(t *testing.T) {
 	}
 	// The row stays durable and listed so an administrator can act on it.
 	pending := listPendingRevocations(t, f)
-	if len(pending) != 1 || pending[0].Attempts != acpRevocationAutoAttemptLimit {
+	if len(pending) != 1 || pending[0].Attempts != acpRevocationAutoAttemptLimit || !pending[0].Exhausted {
 		t.Fatalf("budget-exhausted row = %+v, want it listed with its attempt count", pending)
 	}
 	// The metadata must have survived the counter upserts: the row is still
@@ -356,8 +357,8 @@ func TestACPOfferStagingOnACPProviderRequiresManagementToken(t *testing.T) {
 		}
 	}
 
-	// The authenticated fixture stages and applies the same change; the
-	// model must exist for the offer to apply, so it is staged first.
+	// Even an authenticated batch must go through exact option verification
+	// before its ACP offer can commit.
 	authed := newACPFakeFixture(t, fake)
 	if resp := authed.authRequest(http.MethodPut, "/models/some-model", map[string]any{
 		"display_name": "Some Model",
@@ -373,25 +374,16 @@ func TestACPOfferStagingOnACPProviderRequiresManagementToken(t *testing.T) {
 	if resp.Code != http.StatusAccepted {
 		t.Fatalf("stage offer on ACP provider = %d: %s", resp.Code, resp.Body.String())
 	}
-	if resp := authed.authRequest(http.MethodPost, "/changes/apply", nil, acpAuthHeader); resp.Code != http.StatusOK {
-		t.Fatalf("apply offer change on ACP provider = %d: %s", resp.Code, resp.Body.String())
+	resp = authed.authRequest(http.MethodPost, "/changes/apply", nil, acpAuthHeader)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "model_selection_not_verified") {
+		t.Fatalf("apply unverified ACP offer = %d: %s", resp.Code, resp.Body.String())
 	}
 	cfg, err := authed.store.LoadAll()
 	if err != nil {
-		t.Fatalf("LoadAll: %v", err)
+		t.Fatal(err)
 	}
-	if _, exists := cfg.Models["some-model"]; !exists {
-		t.Fatal("the applied offer change did not materialize the model")
-	}
-	def := cfg.ProviderDefs["acp"]
-	found := false
-	for _, offer := range def.Offers {
-		if offer.Model == "some-model" && offer.UpstreamName == "vendor/model-a" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("the applied offer change did not materialize the offer: %+v", def.Offers)
+	if _, exists := cfg.ProviderDefs["acp"].Offer("some-model"); exists {
+		t.Fatal("unverified ACP offer was installed")
 	}
 }
 
@@ -411,7 +403,7 @@ func TestACPGenericOfferResourceChangesOnACPProviderAreGuarded(t *testing.T) {
 	// management token. (The id rides in the request body on this route.)
 	resp := f.authRequest(http.MethodPost, "/config/resources/provider_offer", map[string]any{
 		"baseRevision": revision,
-		"id":           "acp/guarded-model",
+		"id":           "acp/vendor/guarded-model",
 		"value":        map[string]any{"upstream_name": "vendor/model-a"},
 	}, "")
 	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "acp_auth_not_configured") {
@@ -421,7 +413,7 @@ func TestACPGenericOfferResourceChangesOnACPProviderAreGuarded(t *testing.T) {
 	// is classified as touching ACP as well.
 	resp = f.authRequest(http.MethodPatch, "/config/graph", map[string]any{
 		"baseRevision": revision,
-		"changes":      []map[string]any{{"kind": "provider_offer", "id": "acp/guarded-model", "value": map[string]any{"upstream_name": "vendor/model-a"}}},
+		"changes":      []map[string]any{{"kind": "provider_offer", "id": "acp/vendor/guarded-model", "value": map[string]any{"upstream_name": "vendor/model-a"}}},
 	}, "")
 	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "acp_auth_not_configured") {
 		t.Fatalf("graph patch with a provider_offer op on an ACP provider without token = %d: %s", resp.Code, resp.Body.String())
@@ -698,5 +690,209 @@ func TestACPOfferExplicitZeroPriceIsApplied(t *testing.T) {
 	}
 	if pricing.OutputPrice != 2.5 {
 		t.Fatalf("omitted output price was wiped: %+v", pricing)
+	}
+}
+
+func TestACPExplicitRevokeRefusesSharedReferenceBeforeDial(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ProviderDefs["shared"] = cfg.ProviderDefs["acp"]
+	if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	dials := 0
+	rt := runtime.NewRuntime(*cfg, nil, nil)
+	f.handler = NewRouter(f.store, rt, nil, nil, &testServer{rt: rt},
+		WithACPRunnerFactory(func(context.Context, config.ACPProviderConfig) (ACPRunner, error) {
+			dials++
+			return fake, nil
+		}))
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader)
+	if resp.Code != http.StatusConflict || dials != 0 {
+		t.Fatalf("shared revoke = %d with %d dials: %s", resp.Code, dials, resp.Body.String())
+	}
+	if pending := pendingRevocationRows(t, f); len(pending) != 0 {
+		t.Fatalf("shared revoke created intents: %+v", pending)
+	}
+}
+
+func TestACPMovedRunnerRevocationsUseEachOriginalEndpoint(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+	ctx := context.Background()
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := cfg.ProviderDefs["acp"]
+	for _, address := range []string{"127.0.0.1:10", "127.0.0.1:11"} {
+		def.ACP.Address = address
+		cfg.ProviderDefs["acp"] = def
+		if _, err := f.store.SaveConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 2 {
+		t.Fatalf("moving the same identity twice created %d intents, want 2", len(rows))
+	}
+	runners := map[string]*fakeACPRunner{
+		"127.0.0.1:9": newFakeACPRunner(), "127.0.0.1:10": newFakeACPRunner(), "127.0.0.1:11": newFakeACPRunner(),
+	}
+	rt := runtime.NewRuntime(*cfg, nil, nil)
+	f.handler = NewRouter(f.store, rt, nil, nil, &testServer{rt: rt},
+		WithACPRunnerFactory(func(_ context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+			return runners[acp.Address], nil
+		}))
+	resp := f.authRequest(http.MethodPost, "/acp/runners/runner-1/reconcile", nil, acpAuthHeader)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+	}
+	for address, runner := range runners {
+		want := 1
+		if address == "127.0.0.1:11" {
+			want = 0
+		}
+		if calls := runner.revokeRequests(); len(calls) != want {
+			t.Fatalf("%s received %d revokes, want %d", address, len(calls), want)
+		}
+	}
+}
+
+func TestACPPendingOnlyRunnerDialFailureExhaustsBudget(t *testing.T) {
+	f := enrollACPFixture(t, newFakeACPRunner())
+	cfg, err := f.store.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg.ProviderDefs, "acp")
+	if _, err := f.store.SaveConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeACPRunner()
+	online := false
+	dials := 0
+	rt := runtime.NewRuntime(*cfg, nil, nil)
+	f.handler = NewRouter(f.store, rt, nil, nil, &testServer{rt: rt},
+		WithACPRunnerFactory(func(_ context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+			dials++
+			if acp.Address != "127.0.0.1:9" {
+				t.Fatalf("dialed unexpected transport: %+v", acp)
+			}
+			if !online {
+				return nil, &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "dial failed"}
+			}
+			return fake, nil
+		}))
+	for range acpRevocationAutoAttemptLimit + 2 {
+		resp := f.authRequest(http.MethodPost, "/acp/runners/runner-1/reconcile", nil, acpAuthHeader)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("pending-only reconcile = %d: %s", resp.Code, resp.Body.String())
+		}
+	}
+	pending := listPendingRevocations(t, f)
+	if dials != acpRevocationAutoAttemptLimit || len(pending) != 1 || !pending[0].Exhausted ||
+		pending[0].Attempts != dials || !strings.Contains(pending[0].Reason, "dial failed") {
+		t.Fatalf("after failed dial attempts: %d dials, pending %+v", dials, pending)
+	}
+
+	online = true
+	resp := f.authRequest(http.MethodPost, "/acp/revocations/retry", map[string]any{"intent_id": pending[0].IntentID}, acpAuthHeader)
+	if resp.Code != http.StatusOK || dials != acpRevocationAutoAttemptLimit+1 || len(fake.revokeRequests()) != 1 {
+		t.Fatalf("manual retry = %d with %d dials and %+v revokes: %s", resp.Code, dials, fake.revokeRequests(), resp.Body.String())
+	}
+	if pending := listPendingRevocations(t, f); len(pending) != 0 {
+		t.Fatalf("successful manual retry left intents: %+v", pending)
+	}
+}
+
+func TestACPLegacyRevocationWithoutTransportStaysBlocked(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := newACPFakeFixture(t, fake)
+	// v3 had durable intents without endpoint information. The current
+	// provider's runner ID alone can't prove the target's original endpoint.
+	row := store.OperationalStateRow{
+		ScopeKey: "acp_revocation:runner-1:retired:1", Kind: acpPendingRevocationKind,
+		FailureCount: 2, Reason: "runner offline",
+	}
+	if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	resp := f.authRequest(http.MethodPost, "/acp/runners/runner-1/reconcile", nil, acpAuthHeader)
+	if resp.Code != http.StatusOK || len(fake.revokeRequests()) != 0 {
+		t.Fatalf("legacy reconcile = %d, revokes %+v: %s", resp.Code, fake.revokeRequests(), resp.Body.String())
+	}
+	pending := listPendingRevocations(t, f)
+	if len(pending) != 1 || !pending[0].TransportMissing || pending[0].Attempts != 2 {
+		t.Fatalf("legacy intent should remain blocked: %+v", pending)
+	}
+	resp = f.authRequest(http.MethodPost, "/acp/revocations/retry", map[string]any{"intent_id": row.ScopeKey}, acpAuthHeader)
+	if resp.Code != http.StatusConflict || len(fake.revokeRequests()) != 0 {
+		t.Fatalf("legacy manual retry = %d, revokes %+v: %s", resp.Code, fake.revokeRequests(), resp.Body.String())
+	}
+}
+
+func TestACPReconcileRPCFailureDoesNotSkipPendingRevocation(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+	fake.revokeErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "revoke failed"}
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{}, acpAuthHeader)
+	if resp.Code != http.StatusBadGateway {
+		t.Fatalf("initial revoke = %d: %s", resp.Code, resp.Body.String())
+	}
+	fake.revokeErr = nil
+	fake.reconcileErr = &acprunner.Error{Code: acprunner.CodeUnavailable, Message: "reconcile failed"}
+	resp = f.authRequest(http.MethodPost, "/acp/runners/runner-1/reconcile", nil, acpAuthHeader)
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "reconcile failed") {
+		t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+	}
+	if len(fake.revokeRequests()) != 1 || len(listPendingRevocations(t, f)) != 0 {
+		t.Fatalf("reconcile RPC failure blocked the independent revocation: %+v", fake.revokeRequests())
+	}
+}
+
+func TestACPGenericGraphRejectsUnverifiedOfferCreationAndReactivation(t *testing.T) {
+	f := enrollACPFixture(t, newFakeACPRunner())
+	revision := func() string {
+		rev, err := f.store.CurrentRevision()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	resp := f.authRequest(http.MethodPost, "/config/resources/provider_offer", map[string]any{
+		"baseRevision": revision(), "id": "acp/gpt-4o",
+		"value": map[string]any{"upstream_name": "vendor/unverified"},
+	}, acpAuthHeader)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "model_selection_not_verified") {
+		t.Fatalf("unverified offer create = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	resp = f.authRequest(http.MethodPost, "/acp/providers/acp/offers", map[string]any{
+		"slug": "verified", "model_option": "vendor/verified",
+	}, acpAuthHeader)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("verified offer create = %d: %s", resp.Code, resp.Body.String())
+	}
+	patch := func(field string, value any) *httptest.ResponseRecorder {
+		return f.authRequest(http.MethodPatch, "/config/graph", map[string]any{
+			"baseRevision": revision(),
+			"changes":      []map[string]any{{"kind": "provider_offer", "id": "acp/verified", "field": field, "value": value}},
+		}, acpAuthHeader)
+	}
+	resp = patch("upstream_name", "vendor/unverified")
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "model_selection_not_verified") {
+		t.Fatalf("unverified option edit = %d: %s", resp.Code, resp.Body.String())
+	}
+	resp = patch("enabled", false)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("offer deactivation = %d: %s", resp.Code, resp.Body.String())
+	}
+	resp = patch("enabled", true)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "model_selection_not_verified") {
+		t.Fatalf("unverified offer reactivation = %d: %s", resp.Code, resp.Body.String())
 	}
 }

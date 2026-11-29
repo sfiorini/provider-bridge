@@ -103,14 +103,23 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.handler.ServeHTTP(w, req)
 }
 
+// withACPStagingLock serializes staging and discard with guarded apply.
+func (r *Router) withACPStagingLock(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		r.acpMu.Lock()
+		defer r.acpMu.Unlock()
+		handler(w, req)
+	}
+}
+
 // registerRoutes registers all API endpoints with the mux.
 func registerRoutes(mux *http.ServeMux, r *Router) {
 	// Provider endpoints
 	mux.HandleFunc("GET /providers", r.handleListProviders)
 	mux.HandleFunc("GET /providers/{key}", r.handleGetProvider)
-	mux.HandleFunc("PUT /providers/{key}", r.handleUpsertProvider)
-	mux.HandleFunc("PATCH /providers/{key}", r.handleUpsertProvider)
-	mux.HandleFunc("DELETE /providers/{key}", r.handleDeleteProvider)
+	mux.HandleFunc("PUT /providers/{key}", r.withACPStagingLock(r.handleUpsertProvider))
+	mux.HandleFunc("PATCH /providers/{key}", r.withACPStagingLock(r.handleUpsertProvider))
+	mux.HandleFunc("DELETE /providers/{key}", r.withACPStagingLock(r.handleDeleteProvider))
 	mux.HandleFunc("POST /providers/{key}/test", r.handleTestProvider)
 
 	// ACP runner management endpoints. Guarded separately: they fail closed
@@ -131,32 +140,33 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	mux.HandleFunc("POST /acp/reconcile", acp(r.handleACPReconcile))
 	mux.HandleFunc("GET /acp/revocations", acp(r.handleACPListRevocations))
 	mux.HandleFunc("POST /acp/revocations/cancel", acp(r.handleACPCancelRevocation))
+	mux.HandleFunc("POST /acp/revocations/retry", acp(r.handleACPRetryRevocation))
 
 	// Offer endpoints
-	mux.HandleFunc("POST /providers/{key}/offers", r.handleCreateOffer)
-	mux.HandleFunc("PATCH /providers/{key}/offers/{model}", r.handleUpdateOffer)
-	mux.HandleFunc("DELETE /providers/{key}/offers/{model}", r.handleDeleteOffer)
+	mux.HandleFunc("POST /providers/{key}/offers", r.withACPStagingLock(r.handleCreateOffer))
+	mux.HandleFunc("PATCH /providers/{key}/offers/{model}", r.withACPStagingLock(r.handleUpdateOffer))
+	mux.HandleFunc("DELETE /providers/{key}/offers/{model}", r.withACPStagingLock(r.handleDeleteOffer))
 
 	// Model endpoints
 	mux.HandleFunc("GET /models", r.handleListModels)
 	mux.HandleFunc("GET /models/{slug}", r.handleGetModel)
-	mux.HandleFunc("PUT /models/{slug}", r.handlePutModel)
-	mux.HandleFunc("DELETE /models/{slug}", r.handleDeleteModel)
+	mux.HandleFunc("PUT /models/{slug}", r.withACPStagingLock(r.handlePutModel))
+	mux.HandleFunc("DELETE /models/{slug}", r.withACPStagingLock(r.handleDeleteModel))
 
 	// Route endpoints
 	mux.HandleFunc("GET /routes", r.handleListRoutes)
 	mux.HandleFunc("GET /routes/{alias}", r.handleGetRoute)
-	mux.HandleFunc("PUT /routes/{alias}", r.handlePutRoute)
-	mux.HandleFunc("DELETE /routes/{alias}", r.handleDeleteRoute)
+	mux.HandleFunc("PUT /routes/{alias}", r.withACPStagingLock(r.handlePutRoute))
+	mux.HandleFunc("DELETE /routes/{alias}", r.withACPStagingLock(r.handleDeleteRoute))
 
 	// Settings endpoints
 	mux.HandleFunc("GET /defaults", r.handleGetDefaults)
-	mux.HandleFunc("PUT /defaults", r.handlePutDefaults)
+	mux.HandleFunc("PUT /defaults", r.withACPStagingLock(r.handlePutDefaults))
 	mux.HandleFunc("GET /web-search", r.handleGetWebSearch)
-	mux.HandleFunc("PUT /web-search", r.handlePutWebSearch)
+	mux.HandleFunc("PUT /web-search", r.withACPStagingLock(r.handlePutWebSearch))
 	mux.HandleFunc("GET /extensions", r.handleListExtensions)
 	mux.HandleFunc("GET /extensions/{name}", r.handleGetExtension)
-	mux.HandleFunc("PUT /extensions/{name}", r.handlePutExtension)
+	mux.HandleFunc("PUT /extensions/{name}", r.withACPStagingLock(r.handlePutExtension))
 
 	// Config endpoints
 	mux.HandleFunc("GET /config/graph", r.handleGetConfigGraph)
@@ -166,13 +176,13 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	mux.HandleFunc("DELETE /config/resources/{kind}/{id}", r.handleDeleteConfigResource)
 	mux.HandleFunc("GET /config/effective", r.handleGetConfigEffective)
 	mux.HandleFunc("GET /config/export", r.handleGetConfigExport)
-	mux.HandleFunc("POST /config/import", r.handlePostConfigImport)
+	mux.HandleFunc("POST /config/import", r.withACPStagingLock(r.handlePostConfigImport))
 	mux.HandleFunc("POST /config/validate", r.handlePostConfigValidate)
 
 	// Changes endpoints
 	mux.HandleFunc("GET /changes", r.handleListChanges)
 	mux.HandleFunc("POST /changes/apply", r.handlePostChangesApply)
-	mux.HandleFunc("POST /changes/discard", r.handlePostChangesDiscard)
+	mux.HandleFunc("POST /changes/discard", r.withACPStagingLock(r.handlePostChangesDiscard))
 
 	// Status / Stats / Logs / Version
 	mux.HandleFunc("GET /status", r.handleGetStatus)

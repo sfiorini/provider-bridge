@@ -23,7 +23,7 @@ type deleteConfigResourceRequest struct {
 
 func (r *Router) configGraphService() *configgraph.Service {
 	r.graphOnce.Do(func() {
-		svc := configgraph.NewService(r.store, r.runtime, slog.Default())
+		svc := configgraph.NewService(r.store, r.runtime, slog.Default()).WithCandidateGuard(r.guardACPGraphCandidate)
 		if r.registry != nil {
 			svc.WithExtensionSpecs(r.registry.ConfigSpecs())
 		}
