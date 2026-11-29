@@ -57,7 +57,7 @@ func (s *Server) handleWithAdapters(
 ) {
 	ctx := r.Context()
 	log := slog.Default().With("model", openAIReq.Model, "path", "adapter")
-	pm := s.activeProviderManager()
+	pm := s.providerManagerFor(ctx)
 
 	// Defense-in-depth: ensure model is non-empty.
 	if openAIReq.Model == "" {
@@ -201,7 +201,7 @@ func (s *Server) handleWithAdapters(
 		// replay could repeat a fetch whose outcome is unknown.
 		markAttemptSideEffects(ctx)
 	}
-	searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, openAIReq.Model)
+	searchCfg := s.resolvedSearchConfig(ctx, preferred.ProviderKey, openAIReq.Model)
 
 	// Tell the adapter which provider it is converting for: the chat adapter
 	// gates the reasoning_content echo on this (DeepSeek requires it, others 422).
@@ -250,7 +250,7 @@ func (s *Server) handleWithAdapters(
 		// Image-capability gate: only requests whose images the upstream
 		// cannot consume natively get visual assist (or the strip fallback).
 		hasImage := coreRequestHasImage(coreReq)
-		supportsImg := s.candidateSupportsImage(preferred)
+		supportsImg := s.candidateSupportsImageFor(ctx, preferred)
 		needsAssist := hasImage && !supportsImg
 		visRan := false
 
@@ -422,7 +422,7 @@ func (s *Server) handleWithAdapters(
 			return
 		}
 
-		chatCaller := s.activeChatCaller(preferred.ProviderKey)
+		chatCaller := s.activeChatCallerFor(ctx, preferred.ProviderKey)
 		if chatCaller == nil {
 			log.Error("adapter path: no chat client for provider", "provider", preferred.ProviderKey)
 			payload := openai.ErrorResponse{
@@ -444,7 +444,7 @@ func (s *Server) handleWithAdapters(
 		// Image-capability gate: only requests whose images the upstream
 		// cannot consume natively get visual assist (or the strip fallback).
 		hasImage := coreRequestHasImage(coreReq)
-		supportsImg := s.candidateSupportsImage(preferred)
+		supportsImg := s.candidateSupportsImageFor(ctx, preferred)
 		needsAssist := hasImage && !supportsImg
 		visRan := false
 
@@ -489,7 +489,7 @@ func (s *Server) handleWithAdapters(
 					return
 				}
 				if wsInjected {
-					searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, openAIReq.Model)
+					searchCfg := s.resolvedSearchConfig(ctx, preferred.ProviderKey, openAIReq.Model)
 					coreResp, err = executeCoreSearchLoop(ctx, visProv, coreReq, coreResp, searchCfg.tavilyKey, searchCfg.firecrawlKey, searchCfg.maxRounds)
 					if err != nil {
 						log.Error("adapter path: core search loop failed", "error", err)
@@ -599,7 +599,7 @@ func (s *Server) handleWithAdapters(
 			return
 		}
 
-		googleClientRaw := s.activeGoogleClient(preferred.ProviderKey)
+		googleClientRaw := s.activeGoogleClientFor(ctx, preferred.ProviderKey)
 		if googleClientRaw == nil {
 			log.Error("adapter path: no google client for provider", "provider", preferred.ProviderKey)
 			payload := openai.ErrorResponse{
@@ -990,7 +990,7 @@ func (s *Server) handleAdapterStream(
 	wsInjected bool,
 ) {
 	log := slog.Default().With("model", openAIReq.Model, "path", "adapter_stream")
-	pm := s.activeProviderManager()
+	pm := s.providerManagerFor(ctx)
 
 	// Track when the request started for latency measurement.
 	requestStart := time.Now()
@@ -1015,7 +1015,7 @@ func (s *Server) handleAdapterStream(
 	// assist (or the strip fallback). The OpenAIChat case below deliberately
 	// shadows these with its own case-clause declarations — do not hoist.
 	hasImage := coreRequestHasImage(coreReq)
-	supportsImg := s.candidateSupportsImage(candidate)
+	supportsImg := s.candidateSupportsImageFor(ctx, candidate)
 	needsAssist := hasImage && !supportsImg
 
 	if candidate.Protocol == config.ProtocolAnthropic && needsAssist {
@@ -1239,7 +1239,7 @@ func (s *Server) handleAdapterStream(
 		// shadow the function-scope hasImage/supportsImg/needsAssist above
 		// (each case is its own implicit block; values are identical).
 		hasImage := coreRequestHasImage(coreReq)
-		supportsImg := s.candidateSupportsImage(candidate)
+		supportsImg := s.candidateSupportsImageFor(ctx, candidate)
 		needsAssist := hasImage && !supportsImg
 		visRan := false
 
@@ -1248,7 +1248,7 @@ func (s *Server) handleAdapterStream(
 			prependCachedReasoningForChat(chatReq, sess, candidate.ProviderKey)
 		}
 
-		chatCaller := s.activeChatCaller(candidate.ProviderKey)
+		chatCaller := s.activeChatCallerFor(ctx, candidate.ProviderKey)
 		if chatCaller == nil {
 			log.Error("adapter stream: no chat client", "provider", candidate.ProviderKey)
 			payload := openai.ErrorResponse{
@@ -1276,7 +1276,10 @@ func (s *Server) handleAdapterStream(
 		// Visual orchestrator for streaming path: non-streaming orchestration
 		// → synthetic stream events, matching the anthropic streaming pattern.
 		if needsAssist && s.pluginRegistry != nil && s.runtime != nil && openAIReq.Model != "" && ok && providerAdapter != nil {
-			cfgV := s.runtime.Current().Config
+			var cfgV config.Config
+			if pinnedCfg := s.snapshotConfigFor(ctx); pinnedCfg != nil {
+				cfgV = *pinnedCfg
+			}
 			visCfg, visOk := visualpkg.ConfigForModelFromResolvedConfig(cfgV, openAIReq.Model)
 			if visOk && visCfg.Provider != "" && visCfg.Model != "" {
 				finalizeUpstream := func(_ context.Context, upstream any) (any, error) {
@@ -1309,7 +1312,7 @@ func (s *Server) handleAdapterStream(
 						return
 					}
 					if wsInjected {
-						searchCfg := s.resolvedSearchConfig(candidate.ProviderKey, openAIReq.Model)
+						searchCfg := s.resolvedSearchConfig(ctx, candidate.ProviderKey, openAIReq.Model)
 						coreResp, visErr = executeCoreSearchLoop(ctx, visProv, coreReq, coreResp, searchCfg.tavilyKey, searchCfg.firecrawlKey, searchCfg.maxRounds)
 						if visErr != nil {
 							log.Error("adapter stream: core search loop failed", "error", visErr)
@@ -1342,7 +1345,7 @@ func (s *Server) handleAdapterStream(
 		}
 
 		if wsInjected {
-			searchCfg := s.resolvedSearchConfig(candidate.ProviderKey, openAIReq.Model)
+			searchCfg := s.resolvedSearchConfig(ctx, candidate.ProviderKey, openAIReq.Model)
 			chatStream, err = s.chatSearchBufferedStream(ctx, candidate.ProviderKey, chatCaller, chatReq, searchCfg.tavilyKey, searchCfg.firecrawlKey, searchCfg.maxRounds)
 		} else {
 			chatStream, err = chatCaller.StreamChat(ctx, chatReq)
@@ -1414,7 +1417,7 @@ func (s *Server) handleAdapterStream(
 			return
 		}
 
-		googleClientRaw := s.activeGoogleClient(candidate.ProviderKey)
+		googleClientRaw := s.activeGoogleClientFor(ctx, candidate.ProviderKey)
 		if googleClientRaw == nil {
 			log.Error("adapter stream: no google client", "provider", candidate.ProviderKey)
 			payload := openai.ErrorResponse{
@@ -1451,7 +1454,10 @@ func (s *Server) handleAdapterStream(
 		// → synthetic stream events, matching the anthropic/chat streaming pattern.
 		providerAdapter, ok := s.adapterRegistry.GetProvider(config.ProtocolGoogleGenAI)
 		if ok && providerAdapter != nil && s.runtime != nil && openAIReq.Model != "" {
-			cfgV := s.runtime.Current().Config
+			var cfgV config.Config
+			if pinnedCfg := s.snapshotConfigFor(ctx); pinnedCfg != nil {
+				cfgV = *pinnedCfg
+			}
 			visCfg, visOk := visualpkg.ConfigForModelFromResolvedConfig(cfgV, openAIReq.Model)
 			if visOk && visCfg.Provider != "" && visCfg.Model != "" {
 				visCandidate := candidate
@@ -1479,7 +1485,7 @@ func (s *Server) handleAdapterStream(
 		}
 
 		if wsInjected {
-			searchCfg := s.resolvedSearchConfig(candidate.ProviderKey, openAIReq.Model)
+			searchCfg := s.resolvedSearchConfig(ctx, candidate.ProviderKey, openAIReq.Model)
 			googleResp, err := s.executeGoogleSearchLoop(ctx, googleClient, candidate.UpstreamModel, googleReq, searchCfg.tavilyKey, searchCfg.firecrawlKey, searchCfg.maxRounds)
 			if err != nil {
 				log.Error("adapter stream: injected google search loop failed", "error", err)
@@ -1989,7 +1995,7 @@ func (s *Server) writeCoreResponseAsOpenAIStream(
 	if s.stats != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
 		s.stats.Record(openAIReq.Model, candidate.UpstreamModel, statsUsageFromAnthropic(usage, true))
 	}
-	reqCost := computeCostWithProviderPricing(s.providerMgr, s.stats, openAIReq.Model, candidate.UpstreamModel, candidate.ProviderKey, billingUsage)
+	reqCost := computeCostWithProviderPricing(s.providerManagerFor(ctx), s.stats, openAIReq.Model, candidate.UpstreamModel, candidate.ProviderKey, billingUsage)
 	log.Info("streaming visual request completed",
 		"actual_model", candidate.UpstreamModel,
 		"provider", candidate.ProviderKey,
@@ -2403,13 +2409,16 @@ func (s *Server) wrapWithVisual(
 	providerAdapter format.ProviderAdapter,
 	finalizeUpstream func(ctx context.Context, upstream any) (any, error),
 ) visualpkg.CoreProvider {
-	pm := s.activeProviderManager()
+	pm := s.providerManagerFor(ctx)
 	if s.pluginRegistry == nil || s.runtime == nil || modelAlias == "" || pm == nil {
 		return nil
 	}
 
-	cfg := s.runtime.Current().Config
-	visCfg, ok := visualpkg.ConfigForModelFromResolvedConfig(cfg, modelAlias)
+	snap := s.snapshotFor(ctx)
+	if snap == nil {
+		return nil
+	}
+	visCfg, ok := visualpkg.ConfigForModelFromResolvedConfig(snap.Config, modelAlias)
 	if !ok || visCfg.Provider == "" || visCfg.Model == "" {
 		return nil
 	}
@@ -2441,14 +2450,14 @@ func (s *Server) wrapWithVisual(
 	var visClient provider.ProviderClient
 	switch visProtocol {
 	case config.ProtocolOpenAIChat:
-		chatClient, ok := s.chatClients[visCfg.Provider].(*chat.Client)
+		chatClient, ok := s.activeChatClientFor(ctx, visCfg.Provider).(*chat.Client)
 		if !ok || chatClient == nil {
 			slog.Default().Warn("visual: no chat client for visual provider", "visual_provider", visCfg.Provider, "model", modelAlias)
 			return nil
 		}
 		visClient = &chatProviderClient{c: chatClient}
 	case config.ProtocolGoogleGenAI:
-		gcRaw := s.activeGoogleClient(visCfg.Provider)
+		gcRaw := s.activeGoogleClientFor(ctx, visCfg.Provider)
 		if gcRaw == nil {
 			slog.Default().Warn("visual: no google client for visual provider", "visual_provider", visCfg.Provider, "model", modelAlias)
 			return nil
@@ -2570,7 +2579,7 @@ func (s *Server) injectCoreWebSearch(ctx context.Context, coreReq *format.CoreRe
 	if s.runtime == nil {
 		return false
 	}
-	searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, openAIReq.Model)
+	searchCfg := s.resolvedSearchConfig(ctx, preferred.ProviderKey, openAIReq.Model)
 	if searchCfg.tavilyKey == "" && searchCfg.firecrawlKey == "" {
 		return false
 	}
@@ -2678,17 +2687,17 @@ type searchConfig struct {
 	maxRounds    int
 }
 
-func (s *Server) resolvedSearchConfig(providerKey, modelAlias string) searchConfig {
+func (s *Server) resolvedSearchConfig(ctx context.Context, providerKey, modelAlias string) searchConfig {
 	// Keep a conservative fallback to existing global/runtime behavior.
 	cfg := searchConfig{
 		tavilyKey:    "",
 		firecrawlKey: "",
-		maxRounds:    s.maxSearchRounds(),
+		maxRounds:    s.maxSearchRoundsFor(ctx),
 	}
-	if s.runtime == nil {
+	fullCfg := s.snapshotConfigFor(ctx)
+	if fullCfg == nil {
 		return cfg
 	}
-	fullCfg := s.runtime.Current().Config
 	cfg.tavilyKey = fullCfg.TavilyAPIKey
 	cfg.firecrawlKey = fullCfg.FirecrawlAPIKey
 

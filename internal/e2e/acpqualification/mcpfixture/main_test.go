@@ -41,12 +41,40 @@ func rpc(t *testing.T, server *httptest.Server, method string, params any, id in
 	return decoded
 }
 
+// evidenceToken is the fixture's evidence bearer token in tests.
+const evidenceToken = "test-evidence-token-0123456789"
+
+// newServer starts the single-listener fixture (MCP + authenticated evidence).
 func newServer(t *testing.T) (*httptest.Server, *invocationLog) {
 	t.Helper()
 	logged := &invocationLog{}
-	server := httptest.NewServer(newHandler(logged, "nonce-tool", "2025-06-18"))
+	server := httptest.NewServer(newHandler(logged, "nonce-tool", "2025-06-18", evidenceToken))
 	t.Cleanup(server.Close)
 	return server, logged
+}
+
+// getEvidence reads the invocation log with the evidence bearer token.
+func getEvidence(t *testing.T, url, token string) (*http.Response, map[string]any) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("build evidence request: %v", err)
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	if response.StatusCode != http.StatusOK {
+		return response, nil
+	}
+	var decoded map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&decoded); err != nil {
+		t.Fatalf("decode evidence: %v", err)
+	}
+	return response, decoded
 }
 
 func TestFixtureAdvertisesOnlyTheReadOnlyNonceTool(t *testing.T) {
@@ -135,23 +163,82 @@ func TestFixtureRefusesUnapprovedTools(t *testing.T) {
 	}
 }
 
-func TestFixtureInvocationLogIsReadable(t *testing.T) {
+func TestFixtureInvocationLogRequiresTheEvidenceToken(t *testing.T) {
 	server, _ := newServer(t)
 	rpc(t, server, "tools/call", map[string]any{"name": nonceToolName}, 30)
 
-	response, err := http.Get(server.URL + "/invocations")
-	if err != nil {
-		t.Fatalf("GET /invocations: %v", err)
+	// Without the token the evidence endpoint refuses: an agent on the same
+	// network position must not be able to read or enumerate nonces.
+	response, decoded := getEvidence(t, server.URL+"/invocations", "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /invocations status = %d, want 401", response.StatusCode)
 	}
+	if decoded != nil {
+		t.Fatalf("unauthenticated /invocations returned a body: %v", decoded)
+	}
+
+	// A wrong token is refused too.
+	response, _ = getEvidence(t, server.URL+"/invocations", "not-the-token-0123456789")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong-token /invocations status = %d, want 401", response.StatusCode)
+	}
+
+	// The right token reads the log.
+	response, decoded = getEvidence(t, server.URL+"/invocations", evidenceToken)
 	defer response.Body.Close()
-	var decoded struct {
-		Invocations []invocation `json:"invocations"`
+	encoded, err := json.Marshal(decoded["invocations"])
+	if err != nil {
+		t.Fatalf("re-encode invocations: %v", err)
 	}
-	if err := json.NewDecoder(response.Body).Decode(&decoded); err != nil {
+	var invocations []invocation
+	if err := json.Unmarshal(encoded, &invocations); err != nil {
 		t.Fatalf("decode invocations: %v", err)
 	}
-	if len(decoded.Invocations) != 1 || decoded.Invocations[0].Nonce == "" {
-		t.Fatalf("invocations = %+v, want one recorded nonce", decoded.Invocations)
+	if len(invocations) != 1 || invocations[0].Nonce == "" {
+		t.Fatalf("invocations = %+v, want one recorded nonce", invocations)
+	}
+}
+
+func TestFixtureMCPListenerDoesNotExposeTheEvidenceRoute(t *testing.T) {
+	logged := &invocationLog{}
+	mcpServer := httptest.NewServer(newMCPHandler(logged, "nonce-tool", "2025-06-18"))
+	t.Cleanup(mcpServer.Close)
+
+	// The agent-facing listener has no evidence route at all: isolation does not
+	// depend on the agent respecting the token.
+	response, err := http.Get(mcpServer.URL + "/invocations")
+	if err != nil {
+		t.Fatalf("GET /invocations on the MCP listener: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("MCP listener /invocations status = %d, want 404 (the evidence route must be isolated)", response.StatusCode)
+	}
+
+	// The dedicated evidence listener requires the token as well.
+	evidenceServer := httptest.NewServer(newEvidenceHandler(logged, evidenceToken))
+	t.Cleanup(evidenceServer.Close)
+	response, _ = getEvidence(t, evidenceServer.URL, "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("dedicated evidence listener without token status = %d, want 401", response.StatusCode)
+	}
+}
+
+func TestFixtureRefusesToStartWithoutAnEvidenceToken(t *testing.T) {
+	t.Setenv(evidenceTokenEnv, "")
+	if _, err := resolveEvidenceToken(evidenceTokenEnv); err == nil {
+		t.Fatal("the fixture started without an evidence token: the evidence endpoint must be authenticated")
+	}
+	t.Setenv(evidenceTokenEnv, "short")
+	if _, err := resolveEvidenceToken(evidenceTokenEnv); err == nil {
+		t.Fatal("the fixture accepted a trivially short evidence token")
+	}
+	t.Setenv(evidenceTokenEnv, evidenceToken)
+	if token, err := resolveEvidenceToken(evidenceTokenEnv); err != nil || token != evidenceToken {
+		t.Fatalf("resolveEvidenceToken() = %q, %v", token, err)
 	}
 }
 

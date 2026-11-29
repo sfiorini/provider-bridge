@@ -122,6 +122,25 @@ type Usage struct {
 	CacheCreationInputTokens int            `json:"cache_creation_input_tokens,omitempty"`
 	CacheReadInputTokens     int            `json:"cache_read_input_tokens,omitempty"`
 	CacheCreation            *CacheCreation `json:"cache_creation,omitempty"`
+
+	// Reported records that the upstream actually carried a usage object.
+	// Without it an omitted usage is indistinguishable from a measured
+	// all-zero report, and the bridge would bill an absent report as zero
+	// tokens. It is never serialized: it is not part of the Anthropic wire.
+	Reported bool `json:"-"`
+}
+
+// UnmarshalJSON decodes a usage object and marks it as reported. A missing
+// usage field never reaches this method, so absence stays absence.
+func (u *Usage) UnmarshalJSON(data []byte) error {
+	type usageAlias Usage
+	var decoded usageAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*u = Usage(decoded)
+	u.Reported = true
+	return nil
 }
 
 type CacheCreation struct {

@@ -61,3 +61,28 @@ func TestCoreUsageProvenanceIsNotOnTheWire(t *testing.T) {
 		t.Fatalf("counts changed shape: %s", encoded)
 	}
 }
+
+// TestCoreUsageBillable proves billing trusts only a measured report from a
+// trusted provenance: absent usage and the agent's context-window occupancy are
+// never billable, while a measured all-zero report from a trusted source is.
+func TestCoreUsageBillable(t *testing.T) {
+	cases := []struct {
+		name  string
+		usage format.CoreUsage
+		want  bool
+	}{
+		{name: "absent", usage: format.CoreUsage{}, want: false},
+		{name: "upstream measured", usage: format.CoreUsage{InputTokens: 3, OutputTokens: 2, Reported: true, Source: format.UsageProvenanceUpstream}, want: true},
+		{name: "agent prompt measured", usage: format.CoreUsage{InputTokens: 3, Reported: true, Source: format.UsageProvenanceAgentPrompt}, want: true},
+		{name: "measured all-zero", usage: format.CoreUsage{Reported: true, Source: format.UsageProvenanceUpstream}, want: true},
+		{name: "agent context window", usage: format.CoreUsage{InputTokens: 500000, Reported: true, Source: format.UsageProvenanceAgentContext}, want: false},
+	}
+	for _, testCase := range cases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := testCase.usage.Billable(); got != testCase.want {
+				t.Fatalf("Billable() = %v, want %v (usage=%+v)", got, testCase.want, testCase.usage)
+			}
+		})
+	}
+}

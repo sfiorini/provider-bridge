@@ -25,6 +25,7 @@ import (
 	"providerbridge/internal/protocol/chat"
 	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
+	"providerbridge/internal/service/runtime"
 	"providerbridge/internal/service/store"
 )
 
@@ -42,6 +43,9 @@ type orderedFakeUpstream struct {
 	mu       sync.Mutex
 	calls    int
 	lastBody string
+	lastAuth string
+	lastKey  string
+	lastPath string
 }
 
 // Calls returns the number of upstream requests received.
@@ -56,6 +60,29 @@ func (u *orderedFakeUpstream) LastBody() string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.lastBody
+}
+
+// LastAuthorization returns the Authorization header of the most recent request:
+// the credential the attempt actually presented to this upstream.
+func (u *orderedFakeUpstream) LastAuthorization() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.lastAuth
+}
+
+// LastAPIKey returns the x-api-key header of the most recent request (the
+// anthropic wire carries the credential there, not in Authorization).
+func (u *orderedFakeUpstream) LastAPIKey() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.lastKey
+}
+
+// LastPath returns the path of the most recent request.
+func (u *orderedFakeUpstream) LastPath() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.lastPath
 }
 
 // orderedProviderSpec declares one provider for the harness.
@@ -81,6 +108,7 @@ type orderedEnv struct {
 	srv       *Server
 	pm        *provider.ProviderManager
 	upstreams map[string]*orderedFakeUpstream
+	cfg       orderedEnvConfig
 }
 
 // orderedEnvConfig configures the harness.
@@ -96,7 +124,7 @@ type orderedEnvConfig struct {
 // registry and server.
 func newOrderedEnv(t *testing.T, cfg orderedEnvConfig) *orderedEnv {
 	t.Helper()
-	env := &orderedEnv{t: t, upstreams: map[string]*orderedFakeUpstream{}}
+	env := &orderedEnv{t: t, upstreams: map[string]*orderedFakeUpstream{}, cfg: cfg}
 
 	providerCfgs := make(map[string]provider.ProviderConfig, len(cfg.Providers))
 	chatClients := map[string]any{}
@@ -144,6 +172,33 @@ func newOrderedEnv(t *testing.T, cfg orderedEnvConfig) *orderedEnv {
 	return env
 }
 
+// runtimeConfig builds the runtime configuration matching the harness providers:
+// every provider def points at its own fake upstream with the harness API key.
+func (env *orderedEnv) runtimeConfig() config.Config {
+	defs := make(map[string]config.ProviderDef, len(env.cfg.Providers))
+	for _, spec := range env.cfg.Providers {
+		apiKey := spec.APIKey
+		if apiKey == "" {
+			apiKey = "k-" + spec.Key
+		}
+		defs[spec.Key] = config.ProviderDef{
+			Protocol: spec.Protocol,
+			BaseURL:  env.upstreams[spec.Key].server.URL,
+			APIKey:   apiKey,
+		}
+	}
+	return config.Config{ProviderDefs: defs}
+}
+
+// attachSnapshotRuntime installs a runtime whose snapshot carries both the
+// provider manager and the matching provider defs, so a pinned request can build
+// its HTTP transport from the snapshot alone.
+func (env *orderedEnv) attachSnapshotRuntime() *runtime.Runtime {
+	rt := runtime.NewRuntime(env.runtimeConfig(), env.pm, nil)
+	env.srv.runtime = rt
+	return rt
+}
+
 // newOrderedFakeUpstream starts one fake upstream.
 func newOrderedFakeUpstream(t *testing.T, spec orderedProviderSpec) *orderedFakeUpstream {
 	t.Helper()
@@ -157,6 +212,9 @@ func newOrderedFakeUpstream(t *testing.T, spec orderedProviderSpec) *orderedFake
 		upstream.mu.Lock()
 		upstream.calls++
 		upstream.lastBody = string(body)
+		upstream.lastAuth = r.Header.Get("Authorization")
+		upstream.lastKey = r.Header.Get("x-api-key")
+		upstream.lastPath = r.URL.Path
 		upstream.mu.Unlock()
 		// Restore the body: the handler still decides stream vs non-stream.
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -497,10 +555,37 @@ func (env *orderedEnv) healthEntry(scopeKey string) *healthEntry {
 	return &copied
 }
 
-// scopeKeys exposes the scope keys the coordinator uses for a provider/model.
+// healthEntriesWithPrefix returns every health entry whose scope key starts with
+// prefix, so a test can assert on a generation-scoped key without hardcoding the
+// generation.
+func (env *orderedEnv) healthEntriesWithPrefix(prefix string) []*healthEntry {
+	rt := env.srv.orderedRuntimeFor()
+	rt.health.mu.Lock()
+	defer rt.health.mu.Unlock()
+	var out []*healthEntry
+	for key, entry := range rt.health.entries {
+		if strings.HasPrefix(key, prefix) {
+			copied := *entry
+			copied.Reason = key
+			out = append(out, &copied)
+		}
+	}
+	return out
+}
+
+// scopeKeys exposes the generation-scoped scope keys the coordinator uses for a
+// provider/model under the manager currently installed on the server.
 func (env *orderedEnv) scopeKeys(providerKey, modelSlug string) (offer, providerScopeKey, quota string) {
 	candidate := provider.ProviderCandidate{ProviderKey: providerKey, ModelSlug: modelSlug}
-	return offerScope(candidate).Key, providerScope(candidate).Key, quotaScopeFor(env.pm, candidate).Key
+	scopes := scopesForCandidate(env.pm, candidate)
+	return scopes[0].Key, scopes[1].Key, scopes[2].Key
+}
+
+// scopeKeysFor exposes the same keys for an explicit credential generation.
+func (env *orderedEnv) scopeKeysFor(providerKey, modelSlug, generation string) (offer, providerScopeKey, quota string) {
+	candidate := provider.ProviderCandidate{ProviderKey: providerKey, ModelSlug: modelSlug}
+	scopes := scopesForGeneration(candidate, generation)
+	return scopes[0].Key, scopes[1].Key, scopes[2].Key
 }
 
 // ============================================================================

@@ -235,6 +235,22 @@ const UsageProvenanceAgentPrompt = "agent-prompt"
 // reported on its wire response.
 const UsageProvenanceUpstream = "upstream"
 
+// UsageProvenanceAgentContext is the agent's context-window occupancy. It says
+// how full the window is, not how many tokens the turn consumed, so it is
+// diagnostic: it is logged and never billed.
+const UsageProvenanceAgentContext = "agent-context"
+
+// Billable reports whether these counts may be billed: absent usage, and usage
+// whose known provenance is diagnostic (the agent's context-window occupancy),
+// are never billable. A reported all-zero measurement from a trusted source
+// stays billable as the zero it was measured to be.
+func (u *CoreUsage) Billable() bool {
+	if !u.Present() {
+		return false
+	}
+	return u.Source != UsageProvenanceAgentContext
+}
+
 // ============================================================================
 // Error
 // ============================================================================

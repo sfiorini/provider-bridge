@@ -474,6 +474,13 @@ Agent egress to a provider is a deliberate, separate decision:
    there.
 3. Re-check the destination list whenever you change an offer or an MCP server.
 
+That proxy is also the natural place for the **independent upstream capture** the
+qualification gate requires (`PB_ACP_QUALIFY_UPSTREAM_CAPTURE`): one JSONL line
+per generated request pairing the request id, the turn id and the provider/model
+the agent actually reached. It is independent evidence precisely because the
+bridge does not write it — the gate refuses a capture file that is the bridge
+log.
+
 Do not attach the runner to the default Compose network and do not use
 `network_mode: host`; either turns the container boundary into the only
 boundary.

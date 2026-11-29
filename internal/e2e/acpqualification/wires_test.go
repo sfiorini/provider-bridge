@@ -61,25 +61,27 @@ import (
 // Opt-in environment. The names are stable: docs/DEPLOYMENT.md,
 // docs/TESTING.md and docs/ACP-OPENCODE-QUALIFICATION.md refer to them.
 const (
-	envBaseURL        = "PB_ACP_QUALIFY_BASE_URL"
-	envToken          = "PB_ACP_QUALIFY_TOKEN"
-	envWrapper        = "PB_ACP_QUALIFY_WRAPPER"
-	envSlug           = "PB_ACP_QUALIFY_SLUG"
-	envMixed          = "PB_ACP_QUALIFY_MIXED"
-	envHTTPModel      = "PB_ACP_QUALIFY_HTTP_MODEL"
-	envModelOption    = "PB_ACP_QUALIFY_MODEL_OPTION"
-	envRunnerID       = "PB_ACP_QUALIFY_RUNNER_ID"
-	envProfile        = "PB_ACP_QUALIFY_PROFILE"
-	envInstance       = "PB_ACP_QUALIFY_INSTANCE"
-	envCredential     = "PB_ACP_QUALIFY_CREDENTIAL_VERSION"
-	envWireOut        = "PB_ACP_QUALIFY_OUT"
-	envBridgeLog      = "PB_ACP_QUALIFY_BRIDGE_LOG"
-	envMCPInvocation  = "PB_ACP_QUALIFY_MCP_INVOCATION_URL"
-	envMCPServer      = "PB_ACP_QUALIFY_MCP_SERVER"
-	envMCPPrompt      = "PB_ACP_QUALIFY_MCP_PROMPT"
-	envCapProven      = "PB_ACP_QUALIFY_CAP_PROVEN"
-	envCapEvidence    = "PB_ACP_QUALIFY_CAP_EVIDENCE"
-	envArtifactDigest = "PB_ACP_QUALIFY_ARTIFACT_DIGEST"
+	envBaseURL         = "PB_ACP_QUALIFY_BASE_URL"
+	envToken           = "PB_ACP_QUALIFY_TOKEN"
+	envWrapper         = "PB_ACP_QUALIFY_WRAPPER"
+	envSlug            = "PB_ACP_QUALIFY_SLUG"
+	envMixed           = "PB_ACP_QUALIFY_MIXED"
+	envHTTPModel       = "PB_ACP_QUALIFY_HTTP_MODEL"
+	envModelOption     = "PB_ACP_QUALIFY_MODEL_OPTION"
+	envRunnerID        = "PB_ACP_QUALIFY_RUNNER_ID"
+	envProfile         = "PB_ACP_QUALIFY_PROFILE"
+	envInstance        = "PB_ACP_QUALIFY_INSTANCE"
+	envCredential      = "PB_ACP_QUALIFY_CREDENTIAL_VERSION"
+	envWireOut         = "PB_ACP_QUALIFY_OUT"
+	envBridgeLog       = "PB_ACP_QUALIFY_BRIDGE_LOG"
+	envUpstreamCapture = "PB_ACP_QUALIFY_UPSTREAM_CAPTURE"
+	envMCPInvocation   = "PB_ACP_QUALIFY_MCP_INVOCATION_URL"
+	envMCPEvidenceTok  = "PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN"
+	envMCPServer       = "PB_ACP_QUALIFY_MCP_SERVER"
+	envMCPPrompt       = "PB_ACP_QUALIFY_MCP_PROMPT"
+	envCapProven       = "PB_ACP_QUALIFY_CAP_PROVEN"
+	envCapEvidence     = "PB_ACP_QUALIFY_CAP_EVIDENCE"
+	envArtifactDigest  = "PB_ACP_QUALIFY_ARTIFACT_DIGEST"
 )
 
 // qualificationCapTokens is the Messages max_tokens of the documented fixture.
@@ -87,25 +89,27 @@ const qualificationCapTokens = 8
 
 // wiresEnv is the validated deployment and correlation configuration.
 type wiresEnv struct {
-	BaseURL        string
-	Token          string
-	Wrapper        string
-	Slug           string
-	Mixed          string
-	HTTPModel      string
-	ModelOption    string
-	RunnerID       string
-	Profile        string
-	Instance       string
-	Credential     uint64
-	OutDir         string
-	BridgeLog      string
-	MCPInvocation  string
-	MCPServer      string
-	MCPPrompt      string
-	CapProven      bool
-	CapEvidence    string
-	ArtifactDigest string
+	BaseURL          string
+	Token            string
+	Wrapper          string
+	Slug             string
+	Mixed            string
+	HTTPModel        string
+	ModelOption      string
+	RunnerID         string
+	Profile          string
+	Instance         string
+	Credential       uint64
+	OutDir           string
+	BridgeLog        string
+	UpstreamCapture  string
+	MCPInvocation    string
+	MCPEvidenceToken string
+	MCPServer        string
+	MCPPrompt        string
+	CapProven        bool
+	CapEvidence      string
+	ArtifactDigest   string
 }
 
 // TestRealAgentWires runs the 4C wire matrix against the configured deployment.
@@ -222,6 +226,26 @@ func TestRealAgentWires(t *testing.T) {
 		}
 	}
 
+	// --- LIVE REJECTIONS: refused before any agent turn or upstream work ------
+	// A Responses request that omits `store` (API default true) needs storage
+	// semantics an ACP turn cannot provide: the wrapper must refuse it natively
+	// instead of silently running an agent turn.
+	for _, target := range publicTargets {
+		body, _ := json.Marshal(map[string]any{"model": target.model, "input": "Reply OK"})
+		record := harness.post("/v1/responses", target.label, target.model, false, body)
+		record.ExpectNoTurn = true
+		record.Note = "live rejection: store=true (omitted) has no ACP storage semantics"
+		records = append(records, record)
+		if record.Status != http.StatusBadRequest {
+			t.Fatalf("responses model=%s (%s) without store status = %d, want a native 400 (body=%s)",
+				target.model, target.label, record.Status, record.Body)
+		}
+		if !strings.Contains(strings.ToLower(record.Body), "storage") {
+			t.Fatalf("responses model=%s (%s) rejection must name the unsupported storage semantics (body=%s)",
+				target.model, target.label, record.Body)
+		}
+	}
+
 	// --- count_tokens never starts an agent turn ------------------------------
 	{
 		body := []byte(fmt.Sprintf(`{"model":%q,"max_tokens":%d,"messages":[{"role":"user","content":"hello"}]}`,
@@ -246,46 +270,76 @@ func TestRealAgentWires(t *testing.T) {
 	harness.writeSummary(records, turns, nonce)
 }
 
+// qualifiedUpstreamPair splits the qualified model option into the upstream
+// provider and model the gate expects the agent to have used. The option must be
+// in "provider/model" form: a bare name cannot be checked against independent
+// upstream evidence.
+func qualifiedUpstreamPair(modelOption string) (provider, model string, ok bool) {
+	trimmed := strings.TrimSpace(modelOption)
+	index := strings.Index(trimmed, "/")
+	if index <= 0 || index == len(trimmed)-1 {
+		return "", "", false
+	}
+	return trimmed[:index], trimmed[index+1:], true
+}
+
+// samePath reports whether two configured paths resolve to the same file.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && absA == absB
+}
+
 // requireWiresEnv validates the opt-in environment. A missing coordinate fails
 // when the test was explicitly selected and skips only during a package sweep.
 func requireWiresEnv(t *testing.T) wiresEnv {
 	t.Helper()
 	cfg := wiresEnv{
-		BaseURL:        strings.TrimRight(strings.TrimSpace(os.Getenv(envBaseURL)), "/"),
-		Token:          strings.TrimSpace(os.Getenv(envToken)),
-		Wrapper:        strings.TrimSpace(os.Getenv(envWrapper)),
-		Slug:           strings.TrimSpace(os.Getenv(envSlug)),
-		Mixed:          strings.TrimSpace(os.Getenv(envMixed)),
-		HTTPModel:      strings.TrimSpace(os.Getenv(envHTTPModel)),
-		ModelOption:    strings.TrimSpace(os.Getenv(envModelOption)),
-		RunnerID:       strings.TrimSpace(os.Getenv(envRunnerID)),
-		Profile:        strings.TrimSpace(os.Getenv(envProfile)),
-		Instance:       strings.TrimSpace(os.Getenv(envInstance)),
-		BridgeLog:      strings.TrimSpace(os.Getenv(envBridgeLog)),
-		MCPInvocation:  strings.TrimSpace(os.Getenv(envMCPInvocation)),
-		MCPServer:      strings.TrimSpace(os.Getenv(envMCPServer)),
-		MCPPrompt:      os.Getenv(envMCPPrompt),
-		CapProven:      os.Getenv(envCapProven) == "1",
-		CapEvidence:    strings.TrimSpace(os.Getenv(envCapEvidence)),
-		ArtifactDigest: strings.TrimSpace(os.Getenv(envArtifactDigest)),
+		BaseURL:          strings.TrimRight(strings.TrimSpace(os.Getenv(envBaseURL)), "/"),
+		Token:            strings.TrimSpace(os.Getenv(envToken)),
+		Wrapper:          strings.TrimSpace(os.Getenv(envWrapper)),
+		Slug:             strings.TrimSpace(os.Getenv(envSlug)),
+		Mixed:            strings.TrimSpace(os.Getenv(envMixed)),
+		HTTPModel:        strings.TrimSpace(os.Getenv(envHTTPModel)),
+		ModelOption:      strings.TrimSpace(os.Getenv(envModelOption)),
+		RunnerID:         strings.TrimSpace(os.Getenv(envRunnerID)),
+		Profile:          strings.TrimSpace(os.Getenv(envProfile)),
+		Instance:         strings.TrimSpace(os.Getenv(envInstance)),
+		BridgeLog:        strings.TrimSpace(os.Getenv(envBridgeLog)),
+		UpstreamCapture:  strings.TrimSpace(os.Getenv(envUpstreamCapture)),
+		MCPInvocation:    strings.TrimSpace(os.Getenv(envMCPInvocation)),
+		MCPEvidenceToken: strings.TrimSpace(os.Getenv(envMCPEvidenceTok)),
+		MCPServer:        strings.TrimSpace(os.Getenv(envMCPServer)),
+		MCPPrompt:        os.Getenv(envMCPPrompt),
+		CapProven:        os.Getenv(envCapProven) == "1",
+		CapEvidence:      strings.TrimSpace(os.Getenv(envCapEvidence)),
+		ArtifactDigest:   strings.TrimSpace(os.Getenv(envArtifactDigest)),
 	}
 
 	required := map[string]string{
-		envBaseURL:       cfg.BaseURL,
-		envToken:         cfg.Token,
-		envWrapper:       cfg.Wrapper,
-		envSlug:          cfg.Slug,
-		envMixed:         cfg.Mixed,
-		envHTTPModel:     cfg.HTTPModel,
-		envModelOption:   cfg.ModelOption,
-		envRunnerID:      cfg.RunnerID,
-		envProfile:       cfg.Profile,
-		envInstance:      cfg.Instance,
-		envCredential:    strings.TrimSpace(os.Getenv(envCredential)),
-		envBridgeLog:     cfg.BridgeLog,
-		envMCPInvocation: cfg.MCPInvocation,
-		envMCPServer:     cfg.MCPServer,
-		envMCPPrompt:     cfg.MCPPrompt,
+		envBaseURL:         cfg.BaseURL,
+		envToken:           cfg.Token,
+		envWrapper:         cfg.Wrapper,
+		envSlug:            cfg.Slug,
+		envMixed:           cfg.Mixed,
+		envHTTPModel:       cfg.HTTPModel,
+		envModelOption:     cfg.ModelOption,
+		envRunnerID:        cfg.RunnerID,
+		envProfile:         cfg.Profile,
+		envInstance:        cfg.Instance,
+		envCredential:      strings.TrimSpace(os.Getenv(envCredential)),
+		envBridgeLog:       cfg.BridgeLog,
+		envUpstreamCapture: cfg.UpstreamCapture,
+		envMCPInvocation:   cfg.MCPInvocation,
+		envMCPEvidenceTok:  cfg.MCPEvidenceToken,
+		envMCPServer:       cfg.MCPServer,
+		envMCPPrompt:       cfg.MCPPrompt,
 	}
 	var missing []string
 	for name, value := range required {
@@ -301,6 +355,18 @@ func requireWiresEnv(t *testing.T) wiresEnv {
 			t.Fatalf("%s was explicitly selected. %s", t.Name(), message)
 		}
 		t.Skipf("qualification deployment absent (package sweep): %s", message)
+	}
+	if samePath(cfg.UpstreamCapture, cfg.BridgeLog) {
+		t.Fatalf("%s must NOT be the bridge log: the upstream capture is INDEPENDENT evidence of "+
+			"which provider/model served each request, so it cannot be written by the bridge", envUpstreamCapture)
+	}
+	if _, _, ok := qualifiedUpstreamPair(cfg.ModelOption); !ok {
+		t.Fatalf("%s must name the qualified upstream as provider/model so the independent capture can be "+
+			"checked against it (got %q)", envModelOption, cfg.ModelOption)
+	}
+	if len(cfg.MCPEvidenceToken) < 16 {
+		t.Fatalf("%s must be the evidence bearer token (at least 16 characters): the invocation log is the "+
+			"gate's independent proof and must not be readable from the agent's network position", envMCPEvidenceTok)
 	}
 	if strings.Contains(cfg.MCPPrompt, "{nonce}") {
 		t.Fatalf("%s must NOT contain a nonce placeholder: the tool result must be a secret the "+
@@ -396,6 +462,9 @@ type acpWireCase struct {
 	Body string `json:"body"`
 	// Note records what this case is supposed to prove.
 	Note string `json:"note"`
+	// ExpectNoTurn marks a LIVE REJECTION fixture: the bridge must refuse the
+	// request before any agent turn and before any upstream generation request.
+	ExpectNoTurn bool `json:"expect_no_turn,omitempty"`
 }
 
 // gateT is the part of *testing.T the assertions use. It is an interface so a
@@ -607,6 +676,12 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	var partAdded, partDone *contentPartFrame
 	var textDone string
 	var itemDone *outputItemFrame
+	var itemAddedID, itemDoneID string
+	var eventItemID string
+	var eventOutputIndex = -1
+	var eventContentIndex = -1
+	sequences := make([]int, 0, len(frames))
+	sequenceMissing := false
 	for index, frame := range frames {
 		payload := decodeFrame(h.t, frame)
 		event := frame.Event
@@ -624,7 +699,54 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 		}
 		counts[event]++
 		order = append(order, event)
+		// Concrete item coordinates: every event that names an item must name
+		// the SAME item the lifecycle opened, at the same output/content index.
+		if payload != nil {
+			if itemID, ok := payload["item_id"].(string); ok && itemID != "" {
+				if eventItemID == "" {
+					eventItemID = itemID
+				} else if eventItemID != itemID {
+					h.t.Fatalf("%s events name different items (%q then %q): one output item per turn (%v)",
+						record.Name, eventItemID, itemID, order)
+				}
+			}
+			if outputIndex, ok := payload["output_index"].(float64); ok {
+				if eventOutputIndex == -1 {
+					eventOutputIndex = int(outputIndex)
+				} else if eventOutputIndex != int(outputIndex) {
+					h.t.Fatalf("%s changed output_index from %d to %d (%v)",
+						record.Name, eventOutputIndex, int(outputIndex), order)
+				}
+			}
+			if contentIndex, ok := payload["content_index"].(float64); ok {
+				if eventContentIndex == -1 {
+					eventContentIndex = int(contentIndex)
+				} else if eventContentIndex != int(contentIndex) {
+					h.t.Fatalf("%s changed content_index from %d to %d (%v)",
+						record.Name, eventContentIndex, int(contentIndex), order)
+				}
+			}
+			if rawSequence, ok := payload["sequence_number"]; ok {
+				sequence, isNumber := rawSequence.(float64)
+				if !isNumber {
+					h.t.Fatalf("%s sequence_number = %v, want a number", record.Name, rawSequence)
+				}
+				sequences = append(sequences, int(sequence))
+			} else {
+				sequenceMissing = true
+			}
+		}
 		switch event {
+		case "response.output_item.added":
+			item := &outputItemFrame{}
+			if raw, ok := payload["item"].(map[string]any); ok {
+				item.Type, _ = raw["type"].(string)
+				item.ID, _ = raw["id"].(string)
+			}
+			itemAddedID = item.ID
+			if itemAddedID == "" {
+				h.t.Fatalf("%s output_item.added carries no item id (%v)", record.Name, order)
+			}
 		case "response.output_text.delta":
 			delta, _ := payload["delta"].(string)
 			deltas.WriteString(delta)
@@ -646,6 +768,7 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 			if raw, ok := payload["item"].(map[string]any); ok {
 				item.Type, _ = raw["type"].(string)
 				item.Status, _ = raw["status"].(string)
+				item.ID, _ = raw["id"].(string)
 				if content, ok := raw["content"].([]any); ok {
 					for _, entry := range content {
 						part, _ := entry.(map[string]any)
@@ -707,6 +830,28 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 			h.t.Fatalf("%s emitted %q out of order (%v)", record.Name, event, order)
 		}
 		previous = positions[event]
+	}
+	if counts["response.output_item.added"] != 1 {
+		h.t.Fatalf("%s output_item.added frames = %d, want 1 (%v)",
+			record.Name, counts["response.output_item.added"], order)
+	}
+	itemDoneID = ""
+	if itemDone != nil {
+		itemDoneID = itemDone.ID
+	}
+	if itemDoneID == "" || itemDoneID != itemAddedID {
+		h.t.Fatalf("%s output_item.done id = %q, want the added item %q", record.Name, itemDoneID, itemAddedID)
+	}
+	if eventItemID != "" && eventItemID != itemAddedID {
+		h.t.Fatalf("%s events name item %q, want the added item %q", record.Name, eventItemID, itemAddedID)
+	}
+	if !sequenceMissing {
+		for position := 1; position < len(sequences); position++ {
+			if sequences[position] <= sequences[position-1] {
+				h.t.Fatalf("%s sequence_number is not strictly increasing at frame %d (%v)",
+					record.Name, position, sequences)
+			}
+		}
 	}
 	if counts["response.content_part.added"] != 1 || counts["response.content_part.done"] != 1 {
 		h.t.Fatalf("%s content_part added/done = %d/%d, want 1/1 (%v)",
@@ -773,6 +918,7 @@ type outputItemFrame struct {
 	Type   string
 	Status string
 	Text   string
+	ID     string
 }
 
 // requireChatCompletion asserts a collected Chat completion with the public model.
@@ -996,15 +1142,53 @@ type mcpInvocation struct {
 	Tool  string `json:"tool,omitempty"`
 }
 
-// mcpInvocations lists the invocations the fixture has recorded, in order.
-func (h *acpWireHarness) mcpInvocations() []mcpInvocation {
+// getEvidence fetches the evidence endpoint with the evidence bearer token.
+func (h *acpWireHarness) getEvidence(url string) (*http.Response, []byte) {
 	h.t.Helper()
-	response, err := h.client.Get(h.cfg.MCPInvocation)
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		h.t.Fatalf("build evidence request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+h.cfg.MCPEvidenceToken)
+	response, err := h.client.Do(request)
 	if err != nil {
 		h.t.Fatalf("fetch MCP invocation log: %v", err)
 	}
 	defer response.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	return response, readLimited(h.t, response.Body)
+}
+
+// readLimited reads at most 1 MiB of a body.
+func readLimited(t gateT, body io.Reader) []byte {
+	t.Helper()
+	payload, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return payload
+}
+
+// requireEvidenceEndpointIsAuthenticated proves the evidence endpoint refuses an
+// unauthenticated read: the agent (or anything on its network position) must not
+// be able to enumerate the nonces the gate trusts.
+func (h *acpWireHarness) requireEvidenceEndpointIsAuthenticated() {
+	h.t.Helper()
+	response, err := h.client.Get(h.cfg.MCPInvocation)
+	if err != nil {
+		h.t.Fatalf("fetch unauthenticated MCP invocation log: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
+		h.t.Fatalf("the MCP evidence endpoint answered an UNAUTHENTICATED request with HTTP %d: it is the "+
+			"gate's independent proof and must require its bearer token", response.StatusCode)
+	}
+}
+
+// mcpInvocations lists the invocations the fixture has recorded, in order.
+func (h *acpWireHarness) mcpInvocations() []mcpInvocation {
+	h.t.Helper()
+	h.requireEvidenceEndpointIsAuthenticated()
+	response, payload := h.getEvidence(h.cfg.MCPInvocation)
 	if response.StatusCode != http.StatusOK {
 		h.t.Fatalf("MCP invocation endpoint status = %d (body=%s)", response.StatusCode, payload)
 	}
@@ -1065,11 +1249,41 @@ func (h *acpWireHarness) requireMCPNonce(cfg wiresEnv) (acpWireCase, string) {
 	if strings.Contains(prompt, nonce) {
 		h.t.Fatalf("the fixture nonce %q was already in the prompt: echoing it cannot prove a tool call", nonce)
 	}
-	if !strings.Contains(record.Body, nonce) {
-		h.t.Fatalf("the model answer does not report the tool's secret nonce %q: the MCP tool result never reached it (body=%s)",
-			nonce, record.Body)
+	// The nonce must be part of the DECODED assistant message content. A raw
+	// substring match would also accept an echo in an unrelated field (an id, a
+	// trace header, a tool-call argument), which proves nothing about the model
+	// having read the tool result.
+	content := h.decodedAssistantContent(record)
+	if !strings.Contains(content, nonce) {
+		h.t.Fatalf("the assistant message content does not report the tool's secret nonce %q: the MCP tool "+
+			"result never reached the model (decoded content=%q body=%s)", nonce, content, record.Body)
 	}
 	return record, nonce
+}
+
+// decodedAssistantContent returns the assistant message content of a collected
+// Chat Completions response.
+func (h *acpWireHarness) decodedAssistantContent(record acpWireCase) string {
+	h.t.Helper()
+	var response struct {
+		Choices []struct {
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(record.Body), &response); err != nil {
+		h.t.Fatalf("%s is not JSON: %v (body=%s)", record.Name, err, record.Body)
+	}
+	if len(response.Choices) != 1 {
+		h.t.Fatalf("%s choices = %d, want exactly one assistant choice (body=%s)",
+			record.Name, len(response.Choices), record.Body)
+	}
+	if response.Choices[0].Message.Role != "assistant" {
+		h.t.Fatalf("%s message role = %q, want assistant", record.Name, response.Choices[0].Message.Role)
+	}
+	return response.Choices[0].Message.Content
 }
 
 // ============================================================================
@@ -1195,6 +1409,86 @@ func joinTurnEvidence(t gateT, lines []bridgeTurnLine) map[string]*turnEvidence 
 	return turns
 }
 
+// upstreamCapture is one line of the INDEPENDENT upstream-side capture: the
+// provider and model the agent's egress actually reached for one request. It is
+// written by the upstream side (an egress proxy or the runner), never by the
+// bridge, so it can confirm or refute the bridge's own log.
+type upstreamCapture struct {
+	RequestID string `json:"request_id"`
+	TurnID    string `json:"turn_id"`
+	Provider  string `json:"provider"`
+	Model     string `json:"model"`
+}
+
+// loadUpstreamCaptures reads the independent capture file.
+func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open upstream capture %s: %v", path, err)
+	}
+	defer file.Close()
+	var out []upstreamCapture
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var entry upstreamCapture
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatalf("decode upstream capture line %q: %v", line, err)
+		}
+		if entry.RequestID == "" || entry.Provider == "" || entry.Model == "" {
+			t.Fatalf("upstream capture line %q has no request_id/provider/model: it cannot evidence a served request", line)
+		}
+		out = append(out, entry)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan upstream capture %s: %v", path, err)
+	}
+	return out
+}
+
+// requireUpstreamCapture asserts the INDEPENDENT upstream evidence for one
+// request: a served request must have exactly one capture line naming the
+// qualified provider and model, and a request that produced no turn (rejected,
+// count_tokens, HTTP-served) must have none.
+func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase, entry *turnEvidence, captures []upstreamCapture) {
+	h.t.Helper()
+	var mine []upstreamCapture
+	for _, capture := range captures {
+		if capture.RequestID == record.RequestID {
+			mine = append(mine, capture)
+		}
+	}
+	if entry == nil {
+		if len(mine) != 0 {
+			h.t.Fatalf("%s (model=%q) reached the upstream %d time(s), but the bridge reported no ACP turn: "+
+				"upstream work happened without a correlated dispatch", record.Name, record.Model, len(mine))
+		}
+		return
+	}
+	if len(mine) != 1 {
+		h.t.Fatalf("%s (model=%q) has %d independent upstream capture(s), want exactly 1: the provider/model that "+
+			"generated the answer must be evidenced from the upstream side", record.Name, record.Model, len(mine))
+	}
+	wantProvider, wantModel, ok := qualifiedUpstreamPair(cfg.ModelOption)
+	if !ok {
+		h.t.Fatalf("%s must name the qualified upstream as provider/model", envModelOption)
+	}
+	capture := mine[0]
+	if capture.Provider != wantProvider || capture.Model != wantModel {
+		h.t.Fatalf("%s was served by upstream %s/%s, want the qualified %s/%s (capture=%+v)",
+			record.Name, capture.Provider, capture.Model, wantProvider, wantModel, capture)
+	}
+	if capture.TurnID != "" && capture.TurnID != entry.Dispatch.TurnID {
+		h.t.Fatalf("%s upstream capture turn %q disagrees with the dispatched turn %q",
+			record.Name, capture.TurnID, entry.Dispatch.TurnID)
+	}
+}
+
 // requireDispatches asserts the exact turn per request: one correlated
 // dispatch/acknowledgement/terminal chain for every request an ACP member served,
 // and ZERO turns for every request the bridge rejected, answered over HTTP or
@@ -1203,6 +1497,7 @@ func joinTurnEvidence(t gateT, lines []bridgeTurnLine) map[string]*turnEvidence 
 func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) []turnEvidence {
 	h.t.Helper()
 	turns := joinTurnEvidence(h.t, loadTurnLines(h.t, cfg.BridgeLog))
+	captures := loadUpstreamCaptures(h.t, cfg.UpstreamCapture)
 
 	byRequest := map[string][]*turnEvidence{}
 	for _, entry := range turns {
@@ -1220,6 +1515,9 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 				turnAttributionHint(record, got))
 		}
 		if expected == 0 {
+			// A rejected, counted or HTTP-served request must leave NO trace on
+			// the upstream either: the independent capture proves it.
+			h.requireUpstreamCapture(cfg, record, nil, captures)
 			continue
 		}
 		if expected > 1 {
@@ -1234,6 +1532,7 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 			h.t.Fatalf("%s turn ran with stream=%v, want %v", record.Name, entry.Dispatch.Stream, stream)
 		}
 		h.requireTurnCoordinates(cfg, entry)
+		h.requireUpstreamCapture(cfg, record, entry, captures)
 	}
 
 	if len(turns) != expectedTurns {
@@ -1246,7 +1545,7 @@ func (h *acpWireHarness) requireDispatches(cfg wiresEnv, records []acpWireCase) 
 
 // expectedTurns derives the turn count one recorded request must produce.
 func (h *acpWireHarness) expectedTurns(cfg wiresEnv, record acpWireCase) (int, bool) {
-	if record.Endpoint == "/v1/messages/count_tokens" {
+	if record.ExpectNoTurn || record.Endpoint == "/v1/messages/count_tokens" {
 		return 0, false
 	}
 	acpModel := record.Model == cfg.Wrapper || record.Model == cfg.Slug
@@ -1309,13 +1608,53 @@ func (h *acpWireHarness) requireTurnCoordinates(cfg wiresEnv, entry *turnEvidenc
 	if started.RunnerGeneration == 0 {
 		h.t.Fatalf("turn %s acknowledgement reports no runner generation", dispatch.TurnID)
 	}
-	if started.AppliedModelOption != "" && started.AppliedModelOption != cfg.ModelOption {
+	if started.ModelOption != cfg.ModelOption {
+		h.t.Fatalf("turn %s acknowledgement requested model option %q, want the qualified %q",
+			dispatch.TurnID, started.ModelOption, cfg.ModelOption)
+	}
+	// An EMPTY applied option is not evidence: the profile must report the exact
+	// option the agent selected, and it must be the qualified one.
+	if started.AppliedModelOption == "" {
+		h.t.Fatalf("turn %s acknowledgement reports NO applied model option: the gate cannot prove the agent "+
+			"selected the qualified model", dispatch.TurnID)
+	}
+	if started.AppliedModelOption != cfg.ModelOption {
 		h.t.Fatalf("turn %s had model option %q applied by the agent, want %q",
 			dispatch.TurnID, started.AppliedModelOption, cfg.ModelOption)
 	}
 	if started.ProfileID != dispatch.ProfileID || started.InstanceID != dispatch.InstanceID ||
 		started.CredentialVersion != dispatch.CredentialVersion || started.RunnerID != dispatch.RunnerID {
 		h.t.Fatalf("turn %s acknowledgement coordinates %+v disagree with the dispatch", dispatch.TurnID, started)
+	}
+
+	// The TERMINAL outcome repeats the identical coordinates: a terminal from a
+	// different profile/instance/credential/model is not attributable to this
+	// dispatch, so it cannot prove the turn the consumer saw.
+	if result.RunnerGeneration == 0 {
+		h.t.Fatalf("turn %s terminal reports no runner generation", dispatch.TurnID)
+	}
+	if result.RunnerID != dispatch.RunnerID {
+		h.t.Fatalf("turn %s terminal ran on runner %q, want %q", dispatch.TurnID, result.RunnerID, dispatch.RunnerID)
+	}
+	if result.ProfileID != dispatch.ProfileID {
+		h.t.Fatalf("turn %s terminal profile %q disagrees with the dispatch %q",
+			dispatch.TurnID, result.ProfileID, dispatch.ProfileID)
+	}
+	if result.InstanceID != dispatch.InstanceID {
+		h.t.Fatalf("turn %s terminal instance %q disagrees with the dispatch %q",
+			dispatch.TurnID, result.InstanceID, dispatch.InstanceID)
+	}
+	if result.CredentialVersion != dispatch.CredentialVersion {
+		h.t.Fatalf("turn %s terminal credential version %d disagrees with the dispatch %d",
+			dispatch.TurnID, result.CredentialVersion, dispatch.CredentialVersion)
+	}
+	if result.ModelOption == "" {
+		h.t.Fatalf("turn %s terminal reports NO model option: the gate cannot prove which model generated the answer",
+			dispatch.TurnID)
+	}
+	if result.ModelOption != cfg.ModelOption {
+		h.t.Fatalf("turn %s terminal model option %q, want the qualified %q",
+			dispatch.TurnID, result.ModelOption, cfg.ModelOption)
 	}
 
 	// The terminal outcome must be a real success, and the usage provenance must
@@ -1525,6 +1864,24 @@ func TestWireGateAssertions(t *testing.T) {
 		n.requireResponsesStream(acpWireCase{Name: "responses/mistyped", Body: missTyped}, "qualified")
 	})
 
+	// A terminal frame must stay last: content after it is a protocol bug.
+	lateFrame := responsesBody + "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	h.expectFailure("content after the terminal frame", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/late-frame", Body: lateFrame}, "qualified")
+	})
+
+	// The item identity is load-bearing too: a done event for a DIFFERENT item is
+	// not the item the stream opened.
+	wrongItem := strings.Replace(responsesBody,
+		`"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1"`,
+		`"type":"response.output_item.done","output_index":0,"item":{"id":"msg_2"`, 1)
+	if wrongItem == responsesBody {
+		t.Fatal("self-test fixture no longer contains the output_item.done id to mutate")
+	}
+	h.expectFailure("output_item.done for another item", func(n *acpWireHarness) {
+		n.requireResponsesStream(acpWireCase{Name: "responses/wrong-item", Body: wrongItem}, "qualified")
+	})
+
 	collected := `{"object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`
 	h.requireCompletedResponse(acpWireCase{Name: "responses/collected", Body: collected}, "qualified")
 
@@ -1558,21 +1915,44 @@ func TestWireGateAssertions(t *testing.T) {
 	}
 }
 
+// TestWireGateMCPNonceAssertion self-tests the nonce assertion: only a nonce in
+// the DECODED assistant content proves the tool result reached the model.
+func TestWireGateMCPNonceAssertion(t *testing.T) {
+	h := &acpWireHarness{t: t}
+	const nonce = "nonce-0123456789abcdef"
+
+	inContent := `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"qualified","choices":[{"index":0,"message":{"role":"assistant","content":"the secret is ` + nonce + `"},"finish_reason":"stop"}]}`
+	if got := h.decodedAssistantContent(acpWireCase{Name: "chat/nonce", Body: inContent}); !strings.Contains(got, nonce) {
+		t.Fatalf("decoded content = %q, want the nonce", got)
+	}
+
+	// The same nonce in an unrelated field must NOT count as a tool result: a
+	// raw substring check would accept this.
+	outsideContent := `{"id":"` + nonce + `","object":"chat.completion","created":1,"model":"qualified","choices":[{"index":0,"message":{"role":"assistant","content":"I could not call the tool"},"finish_reason":"stop"}]}`
+	if got := h.decodedAssistantContent(acpWireCase{Name: "chat/nonce-outside", Body: outsideContent}); strings.Contains(got, nonce) {
+		t.Fatalf("decoded content = %q, want no nonce outside the assistant content", got)
+	}
+	// A response with no choices has no assistant content at all.
+	h.expectFailure("chat response without a choice", func(n *acpWireHarness) {
+		n.decodedAssistantContent(acpWireCase{Name: "chat/no-choice", Body: `{"object":"chat.completion","choices":[]}`})
+	})
+}
+
 // TestWireGateTurnCorrelation self-tests the per-request turn assertions: a
 // rejection must prove zero turns, a served request must prove exactly one
 // correlated dispatch → acknowledgement → terminal chain, and a context-window
 // usage report must fail the gate.
 func TestWireGateTurnCorrelation(t *testing.T) {
 	cfg := wiresEnv{
-		Wrapper:  "qualified",
-		Slug:     "acp/acp-direct",
-		Mixed:    "mixed",
+		Wrapper:     "qualified",
+		Slug:        "acp/acp-direct",
+		Mixed:       "mixed",
 		ModelOption: "opencode-go/glm-5",
-		RunnerID: "runner-1",
-		Profile:  "opencode",
-		Instance: "inst-1",
-		Credential: 3,
-		MCPServer: "nonce-tool",
+		RunnerID:    "runner-1",
+		Profile:     "opencode",
+		Instance:    "inst-1",
+		Credential:  3,
+		MCPServer:   "nonce-tool",
 	}
 	dispatch := func() bridgeTurnLine {
 		return bridgeTurnLine{
@@ -1592,6 +1972,7 @@ func TestWireGateTurnCorrelation(t *testing.T) {
 	result := func() bridgeTurnLine {
 		line := dispatch()
 		line.Msg = "acp turn result"
+		line.RunnerGeneration = 7
 		line.Outcome = "success"
 		line.UsageReported = true
 		line.UsageSource = "agent-reported"
@@ -1636,6 +2017,78 @@ func TestWireGateTurnCorrelation(t *testing.T) {
 	h.expectFailure("acknowledgement with other coordinates", func(n *acpWireHarness) {
 		n.requireTurnCoordinates(cfg, joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), wrong, result()})["turn-1"])
 	})
+
+	// An EMPTY applied model option is not evidence of model selection.
+	noApplied := started()
+	noApplied.AppliedModelOption = ""
+	h.expectFailure("acknowledgement without an applied model", func(n *acpWireHarness) {
+		n.requireTurnCoordinates(cfg, joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), noApplied, result()})["turn-1"])
+	})
+
+	// A different applied model option is a different model than the qualified
+	// one, even when it is non-empty.
+	otherApplied := started()
+	otherApplied.AppliedModelOption = "opencode-go/other-model"
+	h.expectFailure("acknowledgement with another applied model", func(n *acpWireHarness) {
+		n.requireTurnCoordinates(cfg, joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), otherApplied, result()})["turn-1"])
+	})
+
+	// The terminal must repeat the dispatch's coordinates: a terminal from a
+	// different profile cannot prove the turn the consumer saw.
+	for _, mutate := range []struct {
+		name  string
+		apply func(*bridgeTurnLine)
+	}{
+		{"terminal from another profile", func(line *bridgeTurnLine) { line.ProfileID = "other-profile" }},
+		{"terminal from another instance", func(line *bridgeTurnLine) { line.InstanceID = "inst-2" }},
+		{"terminal for another credential version", func(line *bridgeTurnLine) { line.CredentialVersion = 9 }},
+		{"terminal without a model option", func(line *bridgeTurnLine) { line.ModelOption = "" }},
+		{"terminal without a runner generation", func(line *bridgeTurnLine) { line.RunnerGeneration = 0 }},
+	} {
+		mutate := mutate
+		h.expectFailure(mutate.name, func(n *acpWireHarness) {
+			bad := result()
+			mutate.apply(&bad)
+			n.requireTurnCoordinates(cfg, joinTurnEvidence(n.t, []bridgeTurnLine{dispatch(), started(), bad})["turn-1"])
+		})
+	}
+
+	// Independent upstream evidence: the capture must name the qualified pair for
+	// the served request, must not exist for a request with no turn, and must be
+	// correlated to the dispatched turn.
+	entry := turns["turn-1"]
+	served := acpWireCase{Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified", RequestID: "qual-1"}
+	good := []upstreamCapture{{RequestID: "qual-1", TurnID: "turn-1", Provider: "opencode-go", Model: "glm-5"}}
+	h.requireUpstreamCapture(cfg, served, entry, good)
+
+	for _, bad := range []struct {
+		name     string
+		captures []upstreamCapture
+	}{
+		{"no upstream capture", nil},
+		{"two upstream captures", []upstreamCapture{good[0], good[0]}},
+		{"capture for another provider", []upstreamCapture{{RequestID: "qual-1", TurnID: "turn-1", Provider: "other", Model: "glm-5"}}},
+		{"capture for another model", []upstreamCapture{{RequestID: "qual-1", TurnID: "turn-1", Provider: "opencode-go", Model: "other-model"}}},
+		{"capture for another turn", []upstreamCapture{{RequestID: "qual-1", TurnID: "turn-9", Provider: "opencode-go", Model: "glm-5"}}},
+	} {
+		bad := bad
+		h.expectFailure(bad.name, func(n *acpWireHarness) {
+			n.requireUpstreamCapture(cfg, served, entry, bad.captures)
+		})
+	}
+	h.expectFailure("upstream work without a dispatch", func(n *acpWireHarness) {
+		rejected := acpWireCase{Name: "messages/wrapper", Endpoint: "/v1/messages", Model: "qualified", RequestID: "qual-rejected"}
+		n.requireUpstreamCapture(cfg, rejected, nil, []upstreamCapture{{
+			RequestID: "qual-rejected", Provider: "opencode-go", Model: "glm-5",
+		}})
+	})
+
+	// A model option that is not provider/model cannot be checked, so it fails.
+	badOption := cfg
+	badOption.ModelOption = "glm-5"
+	if _, _, ok := qualifiedUpstreamPair(badOption.ModelOption); ok {
+		t.Fatal("a bare model option was accepted as a qualified pair")
+	}
 }
 
 // expectFailure asserts the given assertion fails. It exists so the self-tests
@@ -1683,5 +2136,3 @@ func (r *failureRecorder) Logf(string, ...any) {}
 
 // fatalfSentinel unwinds an assertion the self-test expects to fail.
 type fatalfSentinel struct{}
-
-

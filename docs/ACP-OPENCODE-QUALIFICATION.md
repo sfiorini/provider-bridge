@@ -325,6 +325,34 @@ dispatched. It is opt-in and fails closed:
 Naming it explicitly without the coordinates below fails. A package sweep
 (`go test -tags=e2e ./...`) skips it.
 
+### What the gate proves per request
+
+Every request carries its own `X-Provider-Bridge-Request-Id`. For a request an
+ACP member served, the gate requires:
+
+- exactly one joined `acp turn dispatch` → `acp turn started` → `acp turn result`
+  chain bearing that request id, with the pinned runner/profile/instance and
+  credential version and generation;
+- a NON-EMPTY `applied_model_option` in the acknowledgement that is exactly the
+  qualified `PB_ACP_QUALIFY_MODEL_OPTION` (an empty or different option is not
+  evidence of model selection);
+- terminal coordinates — runner id, profile, instance, credential version, model
+  option, runner generation — that repeat the dispatch exactly;
+- exactly one line in `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` for the request, naming
+  the qualified `provider/model` and, when present, the same `turn_id`.
+
+For a request that must not reach an agent (native rejections, `count_tokens`,
+HTTP-served members of a mixed wrapper), it requires ZERO turns, ZERO upstream
+capture lines, and — where the live rejection is specified — the native error
+shape naming the unsupported field. The matrix therefore includes live rejection
+fixtures: ACP Messages without a verified output cap, and an ACP Responses
+request that omits `store` (the API default `true`) and must be refused before
+any turn.
+
+The MCP nonce must appear in the DECODED assistant message content of the served
+answer (a raw substring match would accept an echo in an unrelated field), the
+prompt must not contain it, and exactly one new fixture invocation must exist.
+
 ### Required coordinates
 
 | Variable | Meaning |
@@ -334,9 +362,11 @@ Naming it explicitly without the coordinates below fails. A package sweep
 | `PB_ACP_QUALIFY_SLUG` | directly addressed ACP offer slug |
 | `PB_ACP_QUALIFY_MIXED`, `PB_ACP_QUALIFY_HTTP_MODEL` | wrapper whose first member is ACP and a plain HTTP Messages model |
 | `PB_ACP_QUALIFY_RUNNER_ID`, `PB_ACP_QUALIFY_PROFILE`, `PB_ACP_QUALIFY_INSTANCE`, `PB_ACP_QUALIFY_CREDENTIAL_VERSION` | the pinned runtime the deployment holds |
-| `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to |
+| `PB_ACP_QUALIFY_MODEL_OPTION` | the exact model option the enabled offer was bound to, in `provider/model` form (the gate splits it to check independent upstream evidence) |
 | `PB_ACP_QUALIFY_BRIDGE_LOG` | the bridge's **JSON** log (`log.format: json`) covering exactly this run |
-| `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | fixture endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}` |
+| `PB_ACP_QUALIFY_UPSTREAM_CAPTURE` | JSONL written by the **upstream** side of the agent's egress (the runner's egress proxy or the runner itself), one line per generated request: `{"request_id","turn_id","provider","model"}`. It must not be the bridge log: it is the independent record of which provider/model generated each answer |
+| `PB_ACP_QUALIFY_MCP_INVOCATION_URL` | the fixture's **evidence** endpoint returning `{"invocations":[{"id":"…","nonce":"…","tool":"…","at":"…"}]}`. It requires the bearer token below and should be a private address the agent cannot reach |
+| `PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN` | the evidence bearer token (`PB_MCP_FIXTURE_EVIDENCE_TOKEN` on the fixture). The gate first proves an unauthenticated read is refused |
 | `PB_ACP_QUALIFY_MCP_SERVER`, `PB_ACP_QUALIFY_MCP_PROMPT` | the approved read-only MCP server name and a prompt that asks for the tool's output and contains **no** nonce |
 | `PB_ACP_QUALIFY_OUT` | optional evidence directory (default: a temp dir) |
 
@@ -403,8 +433,10 @@ member.
   is **called** and records it against a fresh invocation id; the prompt never
   contains it, so only a real invocation can make it appear in the model answer.
   The gate requires exactly one NEW invocation, the nonce absent from the prompt,
-  the nonce present in the answer, and no `tool_calls`/`tool_use` on the consumer
-  wire.
+  the nonce present in the DECODED assistant message content, and no
+  `tool_calls`/`tool_use` on the consumer wire. The invocation log is fetched
+  with its own bearer token, and the gate first proves an unauthenticated read is
+  refused, so the evidence cannot be read from the agent's network position.
 
 Every request, redacted body, dispatch record and digest is written to the
 evidence directory, including `summary.json`.
@@ -412,12 +444,20 @@ evidence directory, including `summary.json`.
 ### Runnable MCP fixture
 
 The nonce gate needs the fixture, reachable from the **runner** (the agent calls
-it) and from the machine running the gate (it reads the invocation log):
+the MCP endpoint) and from the machine running the gate (it reads the invocation
+log). The evidence endpoint has its own listener and its own bearer token, so the
+agent's network position cannot read it — and the MCP listener does not serve the
+route at all:
 
     go build -o /tmp/pb-mcp ./internal/e2e/acpqualification/mcpfixture
-    /tmp/pb-mcp -addr 0.0.0.0:8931
+    PB_MCP_FIXTURE_EVIDENCE_TOKEN=<secret, >=16 chars> \
+      /tmp/pb-mcp -addr 0.0.0.0:8931 -evidence-addr 127.0.0.1:8932
 
-Register it with the runner as an HTTP MCP server named `nonce-tool` pointed at
-`http://<fixture-host>:8931/mcp`, and enable that name in the provider's approved
-MCP list. `GET /invocations` returns the recorded calls; the fixture logs only
-invocation counts, never the secrets.
+The fixture refuses to start without `PB_MCP_FIXTURE_EVIDENCE_TOKEN`. Register
+`http://<fixture-host>:8931/mcp` with the runner as an HTTP MCP server named
+`nonce-tool` and enable that name in the provider's approved MCP list. Point
+`PB_ACP_QUALIFY_MCP_INVOCATION_URL` at
+`http://<evidence-host>:8932/invocations` and
+`PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN` at the same secret. `GET /invocations`
+returns the recorded calls only with `Authorization: Bearer <secret>`; the
+fixture logs only invocation counts, never the secrets.

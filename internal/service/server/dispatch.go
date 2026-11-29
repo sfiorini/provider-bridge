@@ -334,7 +334,10 @@ func (server *Server) handleOpenAIResponse(writer http.ResponseWriter, request *
 	var lastErr error
 	var lastProviderKey string
 	actualModel := "" // updated with the successfully used upstream model
-	pm := server.activeProviderManager()
+	// Managed attempts carry the revision they were resolved against; a plain
+	// (legacy) request reads the live one. Endpoint URL, credential, key pool,
+	// web-search policy and pricing therefore all come from ONE revision.
+	pm := server.providerManagerFor(request.Context())
 	defer func() {
 		if hookErr != "" {
 			server.onRequestCompletedFor(request.Context(),

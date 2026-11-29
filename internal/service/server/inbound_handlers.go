@@ -71,7 +71,10 @@ func (s *Server) recordInboundCompletion(
 	requestStart time.Time,
 	stream bool,
 ) {
-	reported = reported && !outcome.OmitUsage
+	// Only a measured report from a trusted provenance is billable: an absent
+	// report and a diagnostic one (the agent's context-window occupancy) never
+	// become consumer usage, accounting or cost.
+	reported = reported && !outcome.OmitUsage && usage.Billable()
 	pm := s.pricingManager(outcome)
 	if s.pluginRegistry != nil {
 		freshInput := usage.InputTokens - usage.CachedInputTokens
@@ -253,9 +256,19 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		usage := s.writeAnthropicSSE(w, r, streamResult, record, outcome, publicModel)
-		// The Anthropic wire always carries usage; an ACP turn that reported
-		// none is flagged on the outcome and never becomes a measured zero.
-		s.recordInboundCompletion(modelAlias, outcome, usage, !outcome.OmitUsage, requestStart, true)
+		// The Anthropic wire always carries a usage object, so the rendered
+		// counts cannot say whether the upstream measured anything. The Core
+		// stream is the evidence: an upstream that omitted usage (or an ACP turn
+		// that reported none) is ABSENT usage and must never be billed as a
+		// measured zero, while a reported all-zero usage object stays measured.
+		streamUsage, reported := outcome.StreamUsage()
+		if reported {
+			usage = streamUsage
+		} else {
+			usage = format.CoreUsage{}
+		}
+		reported = reported && !outcome.OmitUsage
+		s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, true)
 		return
 	}
 
@@ -281,14 +294,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
 	record.UpstreamRequest = msgResp
 	writeJSON(w, http.StatusOK, msgResp)
-	s.recordInboundCompletion(modelAlias, outcome, format.CoreUsage{
-		InputTokens:       msgResp.Usage.InputTokens,
-		OutputTokens:      msgResp.Usage.OutputTokens,
-		TotalTokens:       msgResp.Usage.InputTokens + msgResp.Usage.OutputTokens,
-		CachedInputTokens: msgResp.Usage.CacheReadInputTokens,
-		Reported:          true,
-		Source:            format.UsageProvenanceUpstream,
-	}, !outcome.OmitUsage, requestStart, false)
+	// Usage presence comes from the Core response the adapter produced from the
+	// upstream wire: an upstream that omitted usage reported nothing, and that
+	// absence is never recorded as a measured zero.
+	usage := format.CoreUsage{}
+	reported := false
+	if outcome.CoreResp != nil {
+		usage = outcome.CoreResp.Usage
+		reported = usage.Present()
+	}
+	s.recordInboundCompletion(modelAlias, outcome, usage, reported && !outcome.OmitUsage, requestStart, false)
 }
 
 // handleAnthropicCountTokens serves POST /v1/messages/count_tokens with a
@@ -587,27 +602,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	record.ChatResponse = chatResp
 	writeJSON(w, http.StatusOK, chatResp)
 
+	// Presence, not magnitude: an included usage object is a measurement even
+	// when every count is zero, and an omitted one is absent.
 	usage := format.CoreUsage{}
 	if chatResp.Usage != nil {
-		usage = format.CoreUsage{
-			InputTokens:       chatResp.Usage.PromptTokens,
-			OutputTokens:      chatResp.Usage.CompletionTokens,
-			TotalTokens:       chatResp.Usage.TotalTokens,
-			CachedInputTokens: 0,
-		}
-		if chatResp.Usage.PromptTokensDetails != nil {
-			usage.CachedInputTokens = chatResp.Usage.PromptTokensDetails.CachedTokens
-		}
+		usage = chatUsageToCore(chatResp.Usage)
 	}
 	s.recordInboundCompletion(modelAlias, outcome, usage, chatResp.Usage != nil, requestStart, false)
 }
 
-// chatUsageToCore maps the Chat wire usage shape onto Core usage.
+// chatUsageToCore maps the Chat wire usage shape onto Core usage. The counts are
+// a MEASUREMENT of a usage object that was actually present (the callers only
+// call it for a non-nil usage), so an all-zero report stays a measured zero
+// instead of collapsing into absence.
 func chatUsageToCore(usage *chat.Usage) format.CoreUsage {
 	out := format.CoreUsage{
 		InputTokens:  usage.PromptTokens,
 		OutputTokens: usage.CompletionTokens,
 		TotalTokens:  usage.TotalTokens,
+		Reported:     true,
+		Source:       format.UsageProvenanceUpstream,
 	}
 	if usage.PromptTokensDetails != nil {
 		out.CachedInputTokens = usage.PromptTokensDetails.CachedTokens

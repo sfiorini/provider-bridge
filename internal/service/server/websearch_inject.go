@@ -195,11 +195,17 @@ func executeCoreSearchCall(
 	}
 }
 
-// maxSearchRounds returns the configured max search rounds from the server config.
+// maxSearchRounds returns the configured max search rounds from the live config.
 func (s *Server) maxSearchRounds() int {
+	return s.maxSearchRoundsFor(context.Background())
+}
+
+// maxSearchRoundsFor reads the bound from the snapshot this request pinned, so a
+// reload mid-request cannot change a served attempt's search budget.
+func (s *Server) maxSearchRoundsFor(ctx context.Context) int {
 	rounds := 5
-	if s.runtime != nil {
-		rounds = s.runtime.Current().Config.SearchMaxRounds
+	if snap := s.snapshotFor(ctx); snap != nil {
+		rounds = snap.Config.SearchMaxRounds
 	}
 	if rounds <= 0 {
 		rounds = 5

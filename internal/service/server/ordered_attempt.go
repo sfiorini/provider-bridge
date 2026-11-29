@@ -122,14 +122,51 @@ func scopeForKind(scopes []healthScope, kind scopeKind) (healthScope, bool) {
 	return healthScope{}, false
 }
 
-// offerScope returns the pair scope for a candidate.
-func offerScope(c provider.ProviderCandidate) healthScope {
-	return healthScope{Kind: scopeOffer, Key: "offer:" + c.ProviderKey + "/" + c.ModelSlug}
+// generationScopedKey appends a credential generation to a scope key prefix.
+//
+// EVERY availability key is generation-qualified — offer, provider and quota —
+// so rotation starts from a clean state (a quarantined profile or a cooled
+// endpoint is scoped to the credential that produced it) and a late report from
+// the retired generation cannot reach the current generation's entry or lease.
+// Keying only the quota domain by generation left offer/provider state shared
+// across rotations, which both delayed recovery and let a stale attempt cool or
+// clear its successor.
+//
+// Upgrade note: durable rows written by an earlier version under the
+// unqualified keys ("offer:p/m", "provider:p") are no longer consulted, so a
+// quarantine recorded before the upgrade does not carry over. That is the safe
+// direction — the first attempt after an upgrade re-quarantines a broken
+// credential — and those rows are never rewritten.
+func generationScopedKey(prefix, generation string) string {
+	if generation == "" {
+		return prefix
+	}
+	return prefix + "@" + generation
 }
 
-// providerScope returns the provider-wide scope for a candidate.
-func providerScope(c provider.ProviderCandidate) healthScope {
-	return healthScope{Kind: scopeProvider, Key: "provider:" + c.ProviderKey}
+// offerScope returns the generation-scoped pair scope for a candidate.
+func offerScope(c provider.ProviderCandidate, generation string) healthScope {
+	return healthScope{
+		Kind:       scopeOffer,
+		Key:        generationScopedKey("offer:"+c.ProviderKey+"/"+c.ModelSlug, generation),
+		Generation: generation,
+	}
+}
+
+// providerScope returns the generation-scoped provider-wide scope for a candidate.
+func providerScope(c provider.ProviderCandidate, generation string) healthScope {
+	return healthScope{
+		Kind:       scopeProvider,
+		Key:        generationScopedKey("provider:"+c.ProviderKey, generation),
+		Generation: generation,
+	}
+}
+
+// quotaScope returns the generation-scoped quota domain for a candidate. HTTP
+// providers do not publish per-model quota domains, so the conservative and
+// verifiable scope is the credential itself.
+func quotaScope(c provider.ProviderCandidate, generation string) healthScope {
+	return healthScope{Kind: scopeQuota, Key: "quota:" + c.ProviderKey + ":" + generation, Generation: generation}
 }
 
 // credentialGeneration derives a short, non-reversible identifier for the
@@ -147,18 +184,19 @@ func credentialGeneration(pm *provider.ProviderManager, providerKey string) stri
 	return hex.EncodeToString(sum[:6])
 }
 
-// quotaScopeFor returns the credential-scoped quota domain for a candidate.
-// HTTP providers do not publish per-model quota domains, so the conservative
-// and verifiable scope is the credential itself.
-func quotaScopeFor(pm *provider.ProviderManager, c provider.ProviderCandidate) healthScope {
-	generation := credentialGeneration(pm, c.ProviderKey)
-	return healthScope{Kind: scopeQuota, Key: "quota:" + c.ProviderKey + ":" + generation, Generation: generation}
+// scopesForGeneration returns every scope that must be admitted before one
+// attempt and reported after it, all qualified by the SAME credential
+// generation. Admission and failure reporting therefore read and write exactly
+// the same keys.
+func scopesForGeneration(c provider.ProviderCandidate, generation string) []healthScope {
+	return []healthScope{offerScope(c, generation), providerScope(c, generation), quotaScope(c, generation)}
 }
 
-// scopesForCandidate returns every scope that must be admitted before the
-// attempt and reported after it.
+// scopesForCandidate returns the scopes of one HTTP candidate at the credential
+// generation of the manager it was resolved from (the pinned snapshot manager
+// for a managed request).
 func scopesForCandidate(pm *provider.ProviderManager, c provider.ProviderCandidate) []healthScope {
-	return []healthScope{offerScope(c), providerScope(c), quotaScopeFor(pm, c)}
+	return scopesForGeneration(c, credentialGeneration(pm, c.ProviderKey))
 }
 
 // acpCredentialGeneration derives the health generation of one pinned ACP
@@ -187,16 +225,7 @@ func scopesForMember(pm *provider.ProviderManager, member attemptMember) []healt
 	if generation == "" {
 		generation = acpCredentialGeneration(member.Runtime.ACP)
 	}
-	offer := offerScope(member.Candidate)
-	offer.Generation = generation
-	providerWide := providerScope(member.Candidate)
-	providerWide.Generation = generation
-	quota := healthScope{
-		Kind:       scopeQuota,
-		Key:        "quota:" + member.Candidate.ProviderKey + ":" + generation,
-		Generation: generation,
-	}
-	return []healthScope{offer, providerWide, quota}
+	return scopesForGeneration(member.Candidate, generation)
 }
 
 // ============================================================================
@@ -363,31 +392,58 @@ func (h *orderedHealth) admit(scope healthScope, owner string) admission {
 	return admission{Allowed: true}
 }
 
+// generationMatches reports whether a report, entry or lease carrying `other`
+// belongs to the same credential generation as `scope`. An empty value on either
+// side is treated as "unqualified" (tests and deployments without credentials),
+// so the guard can never reject a legitimate report.
+func generationMatches(scope healthScope, other string) bool {
+	return scope.Generation == "" || other == "" || scope.Generation == other
+}
+
 // release drops the probe lease held by owner for one scope. Only the current
-// owner clears it, so a stale attempt cannot disturb a newer probe.
+// owner of the CURRENT credential generation clears it, so a stale attempt
+// cannot disturb a newer probe — or another generation's lease.
 func (h *orderedHealth) release(scope healthScope, owner string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if lease, ok := h.leases[scope.Key]; ok && lease.Owner == owner {
-		delete(h.leases, scope.Key)
-	}
-}
-
-// reportSuccess clears a scope's failure state. Only a success clears it: a
-// stale attempt (different owner) leaves a newer probe lease alone.
-func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
-	h.mu.Lock()
-	entry := h.entries[scope.Key]
-	if entry == nil {
-		h.mu.Unlock()
+	lease, ok := h.leases[scope.Key]
+	if !ok || lease.Owner != owner {
 		return
 	}
-	if lease, ok := h.leases[scope.Key]; ok && lease.Owner != owner {
-		// Someone else holds the current probe: clear the counters but keep
-		// its lease.
-		delete(h.entries, scope.Key)
+	if !generationMatches(scope, lease.Generation) {
+		// A retired generation must never clear the lease a rotated credential
+		// is currently probing with.
+		return
+	}
+	delete(h.leases, scope.Key)
+}
+
+// reportSuccess clears a scope's failure state. Only a success clears it, and
+// only for the generation that reported it: a stale attempt can neither delete a
+// newer generation's cooldown nor release its half-open lease.
+func (h *orderedHealth) reportSuccess(scope healthScope, owner string) {
+	h.mu.Lock()
+	if lease, ok := h.leases[scope.Key]; ok {
+		if !generationMatches(scope, lease.Generation) {
+			// Late success from a retired credential generation: leave the
+			// current generation's entry and probe lease untouched.
+			h.mu.Unlock()
+			return
+		}
+		if lease.Owner != owner {
+			// Someone else holds the current probe: clear the counters but keep
+			// its lease.
+			delete(h.entries, scope.Key)
+			h.mu.Unlock()
+			h.persistDelete(scope.Key)
+			return
+		}
+	}
+	if entry, ok := h.entries[scope.Key]; ok && !generationMatches(scope, entry.Generation) {
+		// The entry belongs to another generation (a rotated credential's
+		// cooldown written under the same key): a retired attempt's success must
+		// not clear it.
 		h.mu.Unlock()
-		h.persistDelete(scope.Key)
 		return
 	}
 	delete(h.entries, scope.Key)
@@ -419,6 +475,19 @@ func (h *orderedHealth) reportBlock(scope healthScope, hint time.Duration, reaso
 	now := h.now()
 	h.mu.Lock()
 	entry := h.entries[scope.Key]
+	if entry != nil && !generationMatches(scope, entry.Generation) {
+		// The block on record belongs to a DIFFERENT credential generation.
+		// A late failure from the retired generation must not overwrite, extend
+		// or shorten the current generation's cooldown or quarantine.
+		remaining := time.Duration(0)
+		if entry.CoolUntil.After(now) {
+			remaining = entry.CoolUntil.Sub(now)
+		}
+		h.mu.Unlock()
+		h.log.Warn("ordered attempt health: ignoring a report from a retired credential generation",
+			"scope", scope.Key, "scope_generation", scope.Generation, "entry_generation", entry.Generation)
+		return remaining
+	}
 	if entry == nil {
 		entry = &healthEntry{}
 		h.entries[scope.Key] = entry
@@ -1234,6 +1303,11 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		state := &attemptState{owner: owner, member: member, cancel: cancel}
 		attemptCtx = context.WithValue(attemptCtx, attemptStateKey{}, state)
+		// The attempt's transport, credential selection, feature policy and
+		// pricing all read the ONE snapshot this request was resolved against.
+		// A reload (or credential rotation) landing mid-request can therefore
+		// not swap the upstream endpoint, key or price under a served attempt.
+		attemptCtx = withPinnedRuntime(attemptCtx, plan.Snapshot, pm)
 		// A member attempt never performs a nested retry of its own.
 		attemptCtx = provider.WithSingleAttempt(attemptCtx)
 
@@ -1286,15 +1360,17 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		}
 
 		// Record health for the scopes this failure implicates. The scopes are
-		// the SAME ones admission read (pinned generation included), so a
-		// failure reported by an attempt that started on the old credential
-		// generation can never cool, quarantine or clear the new generation's
-		// entry.
+		// the SAME generation-scoped ones admission read (pinned generation
+		// included), so a failure reported by an attempt that started on the old
+		// credential generation can never cool, quarantine or clear the new
+		// generation's entry.
 		switch failure.Kind {
 		case failureQuota:
 			scope, ok := scopeForKind(scopes, scopeQuota)
 			if !ok {
-				scope = quotaScopeFor(pm, candidate)
+				slog.Default().Error("ordered attempt: member has no quota scope; failure not recorded",
+					"provider", candidate.ProviderKey, "model_slug", candidate.ModelSlug)
+				break
 			}
 			cool := rt.health.reportQuota(scope, failure.RetryAfter, failure.Message)
 			quotaWaits = append(quotaWaits, cool)
@@ -1306,7 +1382,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		case failureCredential:
 			scope, ok := scopeForKind(scopes, scopeProvider)
 			if !ok {
-				scope = providerScope(candidate)
+				slog.Default().Error("ordered attempt: member has no provider scope; failure not recorded",
+					"provider", candidate.ProviderKey)
+				break
 			}
 			rt.health.reportQuarantine(scope, failure.Message)
 			skippedOther++
@@ -1317,7 +1395,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		case failureModelMissing:
 			scope, ok := scopeForKind(scopes, scopeOffer)
 			if !ok {
-				scope = offerScope(candidate)
+				slog.Default().Error("ordered attempt: member has no offer scope; failure not recorded",
+					"provider", candidate.ProviderKey, "model_slug", candidate.ModelSlug)
+				break
 			}
 			rt.health.reportQuarantine(scope, failure.Message)
 			skippedOther++
@@ -1329,7 +1409,9 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 		case failureTransient:
 			scope, ok := scopeForKind(scopes, scopeOffer)
 			if !ok {
-				scope = offerScope(candidate)
+				slog.Default().Error("ordered attempt: member has no offer scope; failure not recorded",
+					"provider", candidate.ProviderKey, "model_slug", candidate.ModelSlug)
+				break
 			}
 			cool := rt.health.reportTransient(scope, failure.RetryAfter, failure.Message)
 			otherWaits = append(otherWaits, cool)

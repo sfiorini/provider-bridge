@@ -9,8 +9,17 @@
 //	POST /mcp          Streamable-HTTP MCP endpoint (initialize, tools/list,
 //	                   tools/call, ping; notifications get 202)
 //	GET  /mcp          server-to-client SSE stream (keep-alive)
-//	GET  /invocations  {"invocations":[{"id","nonce","tool","at"}]}
 //	GET  /healthz      200 ok
+//	GET  /invocations  {"invocations":[{"id","nonce","tool","at"}]} — EVIDENCE
+//	                   endpoint, bearer-token authenticated, and served on a
+//	                   separate listener when -evidence-addr is set so the agent
+//	                   container can never reach it.
+//
+// The evidence endpoint is the gate's independent view of what the tool returned.
+// It therefore requires its own bearer token (the gate sends it) and is NOT
+// registered on the MCP listener when a dedicated evidence listener is
+// configured: an agent that can reach /mcp must not be able to read or enumerate
+// nonces.
 //
 // The qualification prompt never contains the nonce: it asks the agent to call
 // the tool and report exactly what the tool returned. A nonce in the model answer
@@ -22,24 +31,29 @@
 // Build/run:
 //
 //	go build -o /tmp/pb-mcp ./internal/e2e/acpqualification/mcpfixture
-//	/tmp/pb-mcp -addr 0.0.0.0:8931
+//	PB_MCP_FIXTURE_EVIDENCE_TOKEN=<secret> \
+//	  /tmp/pb-mcp -addr 0.0.0.0:8931 -evidence-addr 127.0.0.1:8932
 //
 // Register it with the runner as an HTTP MCP server (name `nonce-tool`) reachable
 // from the runner container, and point the gate at it:
 //
 //	PB_ACP_QUALIFY_MCP_SERVER=nonce-tool
-//	PB_ACP_QUALIFY_MCP_INVOCATION_URL=http://<fixture-host>:8931/invocations
+//	PB_ACP_QUALIFY_MCP_INVOCATION_URL=http://<evidence-host>:8932/invocations
+//	PB_ACP_QUALIFY_MCP_EVIDENCE_TOKEN=<secret>
 //	PB_ACP_QUALIFY_MCP_PROMPT='Call the nonce-tool tool named issue_nonce and reply with exactly the string it returned.'
 package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -117,17 +131,41 @@ func newNonce() (string, error) {
 	return "nonce-" + hex.EncodeToString(buf[:]), nil
 }
 
+// evidenceTokenEnv names the environment variable holding the evidence bearer
+// token, so the secret never appears in the process arguments.
+const evidenceTokenEnv = "PB_MCP_FIXTURE_EVIDENCE_TOKEN"
+
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8931", "listen address")
+	addr := flag.String("addr", "127.0.0.1:8931", "listen address for the MCP endpoint")
+	evidenceAddr := flag.String("evidence-addr", "", "optional separate listen address for the evidence endpoint (recommended: a private address the agent cannot reach)")
+	evidenceToken := flag.String("evidence-token-env", evidenceTokenEnv, "environment variable holding the evidence bearer token")
 	serverName := flag.String("server-name", "nonce-tool", "advertised MCP server name")
 	protocolVersion := flag.String("protocol-version", "2025-06-18", "advertised MCP protocol version")
 	flag.Parse()
 
+	token, err := resolveEvidenceToken(*evidenceToken)
+	if err != nil {
+		log.Fatalf("mcp fixture: %v", err)
+	}
+
 	logged := &invocationLog{}
-	server := &http.Server{
-		Addr:              *addr,
-		Handler:           newHandler(logged, *serverName, *protocolVersion),
-		ReadHeaderTimeout: 10 * time.Second,
+	mcpHandler := newMCPHandler(logged, *serverName, *protocolVersion)
+	if *evidenceAddr == "" {
+		// Single listener: the evidence route is registered but still requires
+		// the token.
+		mcpHandler = newHandler(logged, *serverName, *protocolVersion, token)
+	}
+	evidenceHandler := newEvidenceHandler(logged, token)
+
+	server := &http.Server{Addr: *addr, Handler: mcpHandler, ReadHeaderTimeout: 10 * time.Second}
+	if *evidenceAddr != "" {
+		evidenceServer := &http.Server{Addr: *evidenceAddr, Handler: evidenceHandler, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			log.Printf("mcp fixture: evidence endpoint on %s (bearer token required, not reachable from the MCP listener)", *evidenceAddr)
+			if err := evidenceServer.ListenAndServe(); err != nil {
+				log.Fatalf("mcp fixture: evidence listener: %v", err)
+			}
+		}()
 	}
 	log.Printf("mcp fixture: %s MCP over HTTP on %s (tool %q, no SSE transport)", *serverName, *addr, nonceToolName)
 	if err := server.ListenAndServe(); err != nil {
@@ -135,18 +173,68 @@ func main() {
 	}
 }
 
-// newHandler builds the fixture's HTTP handler. It is separate from main so the
-// fixture's own tests exercise exactly the routes the qualification run uses.
-func newHandler(logged *invocationLog, serverName, protocolVersion string) http.Handler {
+// resolveEvidenceToken reads the evidence bearer token from the environment. The
+// fixture refuses to start without one: an unauthenticated evidence endpoint
+// would let the agent (or anything on its network position) read the nonces the
+// gate trusts as independent proof.
+func resolveEvidenceToken(envName string) (string, error) {
+	token := strings.TrimSpace(os.Getenv(envName))
+	if token == "" {
+		return "", fmt.Errorf("%s is required: the evidence endpoint must be authenticated", envName)
+	}
+	if len(token) < 16 {
+		return "", fmt.Errorf("%s must be at least 16 characters", envName)
+	}
+	return token, nil
+}
+
+// newHandler builds the single-listener fixture (MCP plus the authenticated
+// evidence route). It is separate from main so the fixture's own tests exercise
+// exactly the routes the qualification run uses.
+func newHandler(logged *invocationLog, serverName, protocolVersion, evidenceToken string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.Handle("/invocations", newEvidenceHandler(logged, evidenceToken))
+	mux.Handle("/healthz", newHealthHandler())
+	mux.Handle("/mcp", newMCPHandler(logged, serverName, protocolVersion))
+	return mux
+}
+
+// newHealthHandler serves the readiness probe.
+func newHealthHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/invocations", func(w http.ResponseWriter, _ *http.Request) {
+}
+
+// newEvidenceHandler serves the authenticated invocation log. It exists on the
+// dedicated evidence listener and (with the same auth) on the single-listener
+// variant.
+func newEvidenceHandler(logged *invocationLog, evidenceToken string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		presented := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if evidenceToken == "" || subtle.ConstantTimeCompare([]byte(presented), []byte(evidenceToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("{\"error\":\"evidence endpoint requires the bearer token\"}\n"))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"invocations": logged.snapshot()})
 	})
+}
+
+// newMCPHandler builds the agent-facing MCP listener: /healthz and /mcp only.
+// The evidence route is deliberately absent, so an agent that can reach the MCP
+// endpoint cannot enumerate the nonce log even with the MCP transport.
+func newMCPHandler(logged *invocationLog, serverName, protocolVersion string) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", newHealthHandler())
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:

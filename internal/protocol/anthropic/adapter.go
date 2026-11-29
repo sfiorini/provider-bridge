@@ -1046,8 +1046,11 @@ func (a *AnthropicProviderAdapter) toCoreUsage(u Usage) format.CoreUsage {
 		OutputTokens:      u.OutputTokens,
 		TotalTokens:       totalInput + u.OutputTokens,
 		CachedInputTokens: cached,
-		Reported:          true,
-		Source:            format.UsageProvenanceUpstream,
+		// An upstream that omitted the usage object reported nothing: the zero
+		// counts are absence, not a measured zero. Only a usage object that was
+		// actually present is a billable measurement.
+		Reported: u.Reported,
+		Source:   format.UsageProvenanceUpstream,
 	}
 }
 

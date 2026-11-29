@@ -160,6 +160,71 @@ func (s *Server) activeProviderManager() *provider.ProviderManager {
 	return s.providerMgr
 }
 
+// pinnedRuntimeKey carries the immutable runtime an ordered attempt pinned.
+type pinnedRuntimeKey struct{}
+
+// pinnedRuntime is the published revision ONE managed request is served from:
+// the snapshot a route was resolved against plus its provider manager.
+type pinnedRuntime struct {
+	Snapshot *runtime.ConfigSnapshot
+	Manager  *provider.ProviderManager
+}
+
+// withPinnedRuntime binds the snapshot/manager pair to a request's context. Every
+// attempt-scoped read of transport (endpoint URL, API key, key pool, HTTP
+// client), feature policy (web-search mode, visual config) and pricing goes
+// through that one pair, so a reload or credential rotation landing mid-request
+// cannot swap them under a served attempt.
+func withPinnedRuntime(ctx context.Context, snap *runtime.ConfigSnapshot, pm *provider.ProviderManager) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	if snap == nil && pm == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pinnedRuntimeKey{}, &pinnedRuntime{Snapshot: snap, Manager: pm})
+}
+
+// pinnedRuntimeFrom returns the runtime pinned on this context, if any.
+func pinnedRuntimeFrom(ctx context.Context) *pinnedRuntime {
+	if ctx == nil {
+		return nil
+	}
+	pinned, _ := ctx.Value(pinnedRuntimeKey{}).(*pinnedRuntime)
+	return pinned
+}
+
+// snapshotFor returns the published revision this request must read: the one a
+// managed attempt pinned, otherwise the live one.
+func (s *Server) snapshotFor(ctx context.Context) *runtime.ConfigSnapshot {
+	if pinned := pinnedRuntimeFrom(ctx); pinned != nil && pinned.Snapshot != nil {
+		return pinned.Snapshot
+	}
+	return s.runtimeSnapshot()
+}
+
+// snapshotConfigFor returns the configuration of the revision this request must
+// read (the pinned snapshot, else the live one).
+func (s *Server) snapshotConfigFor(ctx context.Context) *config.Config {
+	snap := s.snapshotFor(ctx)
+	if snap == nil {
+		return nil
+	}
+	return &snap.Config
+}
+
+// providerManagerFor returns the provider manager this request must read: the
+// pinned snapshot's manager for a managed attempt, otherwise the live one. It is
+// the single entry point for per-request provider metadata (endpoint, keys, key
+// pool, web-search policy, pricing), so no request path can silently mix the
+// revision it was resolved against with a newer one.
+func (s *Server) providerManagerFor(ctx context.Context) *provider.ProviderManager {
+	if pinned := pinnedRuntimeFrom(ctx); pinned != nil && pinned.Manager != nil {
+		return pinned.Manager
+	}
+	return s.activeProviderManager()
+}
+
 func (s *Server) activeProviderDefs() map[string]config.ProviderDef {
 	if snap := s.runtimeSnapshot(); snap != nil {
 		return snap.Config.ProviderDefs
@@ -168,6 +233,18 @@ func (s *Server) activeProviderDefs() map[string]config.ProviderDef {
 }
 
 func (s *Server) activeChatClient(providerKey string) any {
+	return s.chatClientFromSnapshot(s.runtimeSnapshot(), providerKey)
+}
+
+// activeChatClientFor is the pinned-snapshot variant: a managed attempt builds its
+// chat upstream client from the revision it was resolved against.
+func (s *Server) activeChatClientFor(ctx context.Context, providerKey string) any {
+	return s.chatClientFromSnapshot(s.snapshotFor(ctx), providerKey)
+}
+
+// chatClientFromSnapshot builds (or returns) the chat upstream client for
+// providerKey from ONE snapshot.
+func (s *Server) chatClientFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string) any {
 	s.invalidateClientCacheOnManagerChange()
 	// Check runtime-driven cache first.
 	s.clientCacheMu.RLock()
@@ -177,7 +254,6 @@ func (s *Server) activeChatClient(providerKey string) any {
 	}
 	s.clientCacheMu.RUnlock()
 
-	snap := s.runtimeSnapshot()
 	if snap == nil {
 		return s.chatClients[providerKey]
 	}
@@ -271,6 +347,17 @@ func (s *Server) cacheGoogleClient(mgr *provider.ProviderManager, providerKey st
 // rotation index idx, building and caching it on first use. Cache entries
 // are keyed "<provider>\x00<idx>" in s.clientCache.
 func (s *Server) chatClientIndex(providerKey string, idx int) *chat.Client {
+	return s.chatClientIndexFromSnapshot(s.runtimeSnapshot(), providerKey, idx)
+}
+
+// chatClientIndexFor is the pinned-snapshot variant of chatClientIndex.
+func (s *Server) chatClientIndexFor(ctx context.Context, providerKey string, idx int) *chat.Client {
+	return s.chatClientIndexFromSnapshot(s.snapshotFor(ctx), providerKey, idx)
+}
+
+// chatClientIndexFromSnapshot builds (or returns) one rotation-indexed chat
+// client from ONE snapshot.
+func (s *Server) chatClientIndexFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string, idx int) *chat.Client {
 	s.invalidateClientCacheOnManagerChange()
 	cacheKey := providerKey + "\x00" + strconv.Itoa(idx)
 	s.clientCacheMu.RLock()
@@ -283,7 +370,6 @@ func (s *Server) chatClientIndex(providerKey string, idx int) *chat.Client {
 	// second live defs read after the key could pair a pre-reload key
 	// with a post-reload BaseURL. See activeChatClient for the full
 	// mismatch rationale.
-	snap := s.runtimeSnapshot()
 	if snap == nil {
 		return nil
 	}
@@ -318,13 +404,41 @@ func (s *Server) chatClientIndex(providerKey string, idx int) *chat.Client {
 // caller when the provider has multiple API keys, otherwise the active
 // plain *chat.Client.
 func (s *Server) activeChatCaller(providerKey string) provider.ChatCaller {
-	pm := s.activeProviderManager()
+	return s.chatCallerFrom(
+		s.activeProviderManager(),
+		s.activeChatClient,
+		s.chatClientIndex,
+		providerKey,
+	)
+}
+
+// activeChatCallerFor is the pinned-snapshot variant of activeChatCaller: the
+// manager and the clients behind the caller (endpoint, key, key pool) all come
+// from the revision the managed request was resolved against.
+func (s *Server) activeChatCallerFor(ctx context.Context, providerKey string) provider.ChatCaller {
+	return s.chatCallerFrom(
+		s.providerManagerFor(ctx),
+		func(key string) any { return s.activeChatClientFor(ctx, key) },
+		func(key string, idx int) *chat.Client { return s.chatClientIndexFor(ctx, key, idx) },
+		providerKey,
+	)
+}
+
+// chatCallerFrom builds a ChatCaller from one manager and one client lookup. The
+// rotating variant uses clientForIndex, so a pinned caller rotates over the key
+// pool of the revision it was resolved against.
+func (s *Server) chatCallerFrom(
+	pm *provider.ProviderManager,
+	clientFor func(string) any,
+	clientForIndex func(string, int) *chat.Client,
+	providerKey string,
+) provider.ChatCaller {
 	if pm != nil && pm.ProviderKeyCount(providerKey) > 1 {
 		return provider.NewRotatingChatClient(pm, providerKey, func(idx int) *chat.Client {
-			return s.chatClientIndex(providerKey, idx)
+			return clientForIndex(providerKey, idx)
 		})
 	}
-	if raw := s.activeChatClient(providerKey); raw != nil {
+	if raw := clientFor(providerKey); raw != nil {
 		if c, ok := raw.(*chat.Client); ok {
 			return c
 		}
@@ -333,6 +447,17 @@ func (s *Server) activeChatCaller(providerKey string) provider.ChatCaller {
 }
 
 func (s *Server) activeGoogleClient(providerKey string) any {
+	return s.googleClientFromSnapshot(s.runtimeSnapshot(), providerKey)
+}
+
+// activeGoogleClientFor is the pinned-snapshot variant of activeGoogleClient.
+func (s *Server) activeGoogleClientFor(ctx context.Context, providerKey string) any {
+	return s.googleClientFromSnapshot(s.snapshotFor(ctx), providerKey)
+}
+
+// googleClientFromSnapshot builds (or returns) the google-genai client for
+// providerKey from ONE snapshot.
+func (s *Server) googleClientFromSnapshot(snap *runtime.ConfigSnapshot, providerKey string) any {
 	s.invalidateClientCacheOnManagerChange()
 	// Check runtime-driven cache first.
 	s.googleCacheMu.RLock()
@@ -342,7 +467,6 @@ func (s *Server) activeGoogleClient(providerKey string) any {
 	}
 	s.googleCacheMu.RUnlock()
 
-	snap := s.runtimeSnapshot()
 	if snap == nil {
 		return s.googleClients[providerKey]
 	}
@@ -846,7 +970,13 @@ func hasModalityImage(modalities []string) bool {
 // natively consume image inputs. Missing metadata means NOT image-capable
 // (mirrors filterCandidatesByInput), so such candidates get visual assist.
 func (s *Server) candidateSupportsImage(c provider.ProviderCandidate) bool {
-	pm := s.activeProviderManager()
+	return s.candidateSupportsImageFor(context.Background(), c)
+}
+
+// candidateSupportsImageFor reads the capability metadata from the revision the
+// request pinned, so a reload cannot change an attempt's visual gating mid-flight.
+func (s *Server) candidateSupportsImageFor(ctx context.Context, c provider.ProviderCandidate) bool {
+	pm := s.providerManagerFor(ctx)
 	if pm == nil {
 		return false
 	}

@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"providerbridge/internal/config"
 	visualpkg "providerbridge/internal/extension/visual"
@@ -48,6 +49,52 @@ type coreUpstreamOutcome struct {
 	// completion cannot reprice the turn under another revision's provider,
 	// model metadata or credit.
 	PricingMgr *provider.ProviderManager
+
+	// streamUsage is the last Core usage a STREAMING attempt carried, recorded
+	// while the events flow to the inbound adapter. It keeps the presence flag
+	// (Reported) of the upstream report, so an inbound whose wire always renders
+	// a usage object can still tell an ABSENT report from a measured all-zero
+	// one instead of billing zeros.
+	streamUsageMu sync.Mutex
+	streamUsage   format.CoreUsage
+}
+
+// noteStreamUsage records the last Core usage carried by a stream event.
+func (o *coreUpstreamOutcome) noteStreamUsage(usage *format.CoreUsage) {
+	if o == nil || usage == nil {
+		return
+	}
+	o.streamUsageMu.Lock()
+	o.streamUsage = *usage
+	o.streamUsageMu.Unlock()
+}
+
+// StreamUsage returns the last Core usage a streaming attempt reported, and
+// whether a verified source reported it.
+func (o *coreUpstreamOutcome) StreamUsage() (format.CoreUsage, bool) {
+	if o == nil {
+		return format.CoreUsage{}, false
+	}
+	o.streamUsageMu.Lock()
+	defer o.streamUsageMu.Unlock()
+	return o.streamUsage, o.streamUsage.Present()
+}
+
+// teeCoreUsage wraps a Core event channel so the outcome remembers the last
+// usage report without altering the events the inbound adapter renders.
+func teeCoreUsage(events <-chan format.CoreStreamEvent, outcome *coreUpstreamOutcome) <-chan format.CoreStreamEvent {
+	if events == nil || outcome == nil {
+		return events
+	}
+	out := make(chan format.CoreStreamEvent)
+	go func() {
+		defer close(out)
+		for event := range events {
+			outcome.noteStreamUsage(event.Usage)
+			out <- event
+		}
+	}()
+	return out
 }
 
 // injectCoreWebSearchAlias is the alias-only variant of injectCoreWebSearch
@@ -71,7 +118,7 @@ func (s *Server) executeCoreUpstream(
 	modelAlias string,
 	sess *session.Session,
 ) (*coreUpstreamOutcome, error) {
-	pm := s.activeProviderManager()
+	pm := s.providerManagerFor(ctx)
 
 	preferred, ok := route.Preferred()
 	if !ok {
@@ -101,7 +148,7 @@ func (s *Server) executeCoreUpstream(
 		// is no longer replayable even if it fails before producing content.
 		markAttemptSideEffects(ctx)
 	}
-	searchCfg := s.resolvedSearchConfig(preferred.ProviderKey, modelAlias)
+	searchCfg := s.resolvedSearchConfig(ctx, preferred.ProviderKey, modelAlias)
 
 	// Tell the adapter which provider it is converting for: the chat adapter
 	// gates the reasoning_content echo on this (DeepSeek requires it, others 422).
@@ -143,7 +190,7 @@ func (s *Server) executeAnthropicUpstream(
 	// whose images the upstream cannot consume natively get visual assist
 	// (or the strip fallback).
 	hasImage := coreRequestHasImage(coreReq)
-	supportsImg := s.candidateSupportsImage(outcome.Preferred)
+	supportsImg := s.candidateSupportsImageFor(ctx, outcome.Preferred)
 	needsAssist := hasImage && !supportsImg
 	visRan := false
 
@@ -190,7 +237,9 @@ func (s *Server) executeAnthropicUpstream(
 						return nil, fmt.Errorf("visual search orchestration failed: %w", err)
 					}
 				}
-				outcome.CoreEvents = coreResponseToCoreStream(ctx, coreResp)
+				// A synthesized stream still reports usage on its terminal event;
+				// keep the same presence evidence the provider streams give.
+				outcome.CoreEvents = teeCoreUsage(coreResponseToCoreStream(ctx, coreResp), outcome)
 				return outcome, nil
 			}
 		}
@@ -219,7 +268,7 @@ func (s *Server) executeAnthropicUpstream(
 		if err != nil {
 			return nil, fmt.Errorf("anthropic stream conversion failed: %w", err)
 		}
-		outcome.CoreEvents = sr.Events
+		outcome.CoreEvents = teeCoreUsage(sr.Events, outcome)
 		outcome.ProviderBuf = sr.StreamBuffer
 		return outcome, nil
 	}
@@ -322,7 +371,7 @@ func (s *Server) executeChatUpstream(
 		return req, nil
 	}
 
-	chatCaller := s.activeChatCaller(outcome.Preferred.ProviderKey)
+	chatCaller := s.activeChatCallerFor(ctx, outcome.Preferred.ProviderKey)
 	if chatCaller == nil {
 		return nil, fmt.Errorf("no chat client for provider %q", outcome.Preferred.ProviderKey)
 	}
@@ -336,7 +385,7 @@ func (s *Server) executeChatUpstream(
 	// whose images the upstream cannot consume natively get visual assist
 	// (or the strip fallback).
 	hasImage := coreRequestHasImage(coreReq)
-	supportsImg := s.candidateSupportsImage(outcome.Preferred)
+	supportsImg := s.candidateSupportsImageFor(ctx, outcome.Preferred)
 	needsAssist := hasImage && !supportsImg
 	visRan := false
 
@@ -360,7 +409,9 @@ func (s *Server) executeChatUpstream(
 						return nil, fmt.Errorf("visual search orchestration failed: %w", err)
 					}
 				}
-				outcome.CoreEvents = coreResponseToCoreStream(ctx, coreResp)
+				// A synthesized stream still reports usage on its terminal event;
+				// keep the same presence evidence the provider streams give.
+				outcome.CoreEvents = teeCoreUsage(coreResponseToCoreStream(ctx, coreResp), outcome)
 				return outcome, nil
 			}
 		}
@@ -386,7 +437,7 @@ func (s *Server) executeChatUpstream(
 		if err != nil {
 			return nil, fmt.Errorf("chat stream conversion failed: %w", err)
 		}
-		outcome.CoreEvents = sr.Events
+		outcome.CoreEvents = teeCoreUsage(sr.Events, outcome)
 		outcome.ProviderBuf = sr.StreamBuffer
 		return outcome, nil
 	}

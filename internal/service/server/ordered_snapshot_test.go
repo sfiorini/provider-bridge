@@ -193,7 +193,7 @@ func TestOrderedHealthKeysMatchAdmissionAfterRotation(t *testing.T) {
 		t.Fatalf("status = %d, want 503 for a transient runner failure (body=%s)", recorder.Code, recorder.Body.String())
 	}
 
-	offerEntry := env.healthEntry("offer:acp/glm-5")
+	offerEntry := env.healthEntry(generationScopedKey("offer:acp/glm-5", oldGeneration))
 	if offerEntry == nil {
 		t.Fatal("no offer health entry after the failure")
 	}

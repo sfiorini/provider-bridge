@@ -130,6 +130,19 @@ func (s *orderedFakeTurnStream) terminal(result acprunner.TurnResult) {
 	close(s.events)
 }
 
+// endStream closes the event channel WITHOUT a terminal result, simulating a
+// runner connection that dies after its updates: EOF without a terminal is a
+// failure, never a truncated success.
+func (s *orderedFakeTurnStream) endStream() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.events)
+}
+
 // dial returns a connection bound to this runner and counts the dial.
 func (r *orderedFakeRunner) dial(ctx context.Context, acp config.ACPProviderConfig) (acpTurnClient, error) {
 	r.mu.Lock()
@@ -985,8 +998,8 @@ func TestOrderedACPLostStartAcknowledgementIsTerminal(t *testing.T) {
 	if closes != 1 {
 		t.Fatalf("runner connection closes = %d, want 1 (cancelling the unknown turn)", closes)
 	}
-	if entry := env.healthEntry(offerScope(provider.ProviderCandidate{ProviderKey: "acp", ModelSlug: "glm-5"}).Key); entry != nil {
-		t.Fatalf("an ambiguous delivery cooled the offer (entry=%+v)", entry)
+	if entries := env.healthEntriesWithPrefix("offer:acp/glm-5"); len(entries) != 0 {
+		t.Fatalf("an ambiguous delivery cooled the offer (entry=%+v)", entries[0])
 	}
 }
 
@@ -1023,7 +1036,7 @@ func TestOrderedACPTurnStartFailureFailsOverBeforePrompt(t *testing.T) {
 	if dials != 1 || len(starts) != 0 {
 		t.Fatalf("runner dials=%d turns=%d, want 1/0 (failure was before dispatch)", dials, len(starts))
 	}
-	if entry := env.healthEntry(offerScope(provider.ProviderCandidate{ProviderKey: "acp", ModelSlug: "glm-5"}).Key); entry == nil {
+	if entries := env.healthEntriesWithPrefix("offer:acp/glm-5"); len(entries) == 0 {
 		t.Fatal("the failing ACP offer was not cooled after a transient start failure")
 	}
 }

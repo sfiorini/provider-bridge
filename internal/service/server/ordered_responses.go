@@ -212,8 +212,13 @@ func (s *Server) renderACPResponses(
 	// reports the requested ID, while billing keeps the actual offer.
 	writer := &modelRewriteWriter{dst: w, transform: rewriteResponsesModelFrames(req.Model)}
 	var finalResponse *openai.Response
+	terminal := ""
 	for event := range stream.Chan() {
-		if event.Event == "response.completed" || event.Event == "response.incomplete" || event.Event == "response.failed" {
+		switch event.Event {
+		case "response.completed", "response.incomplete", "response.failed":
+			// The LAST terminal wins: response.failed may follow a lifecycle
+			// sequence that was already forwarded.
+			terminal = event.Event
 			if lifecycle, ok := event.Data.(openai.ResponseLifecycleEvent); ok {
 				captured := lifecycle.Response
 				finalResponse = &captured
@@ -224,13 +229,37 @@ func (s *Server) renderACPResponses(
 			break
 		}
 	}
-	if finalResponse == nil {
-		finalResponse = &openai.Response{Model: req.Model, Status: "completed"}
+	switch terminal {
+	case "response.completed", "response.incomplete":
+		if finalResponse == nil {
+			// A terminal frame without a Response object is a protocol
+			// violation, not a success: never fabricate a completed snapshot.
+			record.Error = map[string]string{"stage": "acp_terminal", "message": "terminal frame carried no Response object"}
+			s.writeTrace(record)
+			s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
+				requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error", "terminal frame carried no response")
+			return
+		}
+		record.OpenAIResponse = finalResponse
+		s.writeTrace(record)
+		s.recordACPCompletion(req.Model, outcome, coreUsageFromOpenAIResponse(finalResponse), requestStart)
+	default:
+		// A failed terminal (or a stream that ended without any terminal after
+		// commit) is a FAILED turn: the trace keeps the failed snapshot the
+		// adapter emitted, the consumer completion is an error, and the failed
+		// turn's usage is never billed as a successful completion.
+		message := "response stream ended without a terminal event"
+		if terminal == "response.failed" {
+			message = "upstream reported response.failed"
+		}
+		if finalResponse != nil {
+			record.OpenAIResponse = finalResponse
+		}
+		record.Error = map[string]string{"stage": "acp_terminal", "message": message}
+		s.writeTrace(record)
+		s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
+			requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error", message)
 	}
-	record.OpenAIResponse = finalResponse
-	s.writeTrace(record)
-
-	s.recordACPCompletion(req.Model, outcome, coreUsageFromOpenAIResponse(finalResponse), requestStart)
 }
 
 // renderACPResponsesCollection renders a committed non-streaming ACP result.
@@ -276,7 +305,9 @@ func (s *Server) recordACPCompletion(modelAlias string, outcome *coreUpstreamOut
 	if outcome == nil {
 		return
 	}
-	if outcome.OmitUsage || !usage.Present() {
+	// Only a measured report from a trusted provenance is billable: absent usage
+	// and a diagnostic source never become a bill.
+	if outcome.OmitUsage || !usage.Billable() {
 		s.onRequestCompleted(modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 			requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "success", "")
 		return

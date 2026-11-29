@@ -169,13 +169,18 @@ func openAIUsageFromResponse(data []byte, stream bool) (stats.Usage, openai.Usag
 		return openAIUsageFromSSE(data)
 	}
 	var payload struct {
-		Usage openai.Usage `json:"usage"`
+		// A pointer distinguishes an OMITTED usage object from a reported
+		// all-zero one: the first is absent usage, the second is a measurement.
+		Usage *openai.Usage `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return stats.Usage{}, openai.Usage{}, "", false
 	}
-	usage, ok := statsUsageFromOpenAIUsage(payload.Usage)
-	return usage, payload.Usage, "openai_response", ok
+	if payload.Usage == nil {
+		return stats.Usage{}, openai.Usage{}, "", false
+	}
+	usage, _ := statsUsageFromOpenAIUsage(*payload.Usage, true)
+	return usage, *payload.Usage, "openai_response", true
 }
 
 func openAIUsageFromSSE(data []byte) (stats.Usage, openai.Usage, string, bool) {
@@ -201,31 +206,39 @@ func openAIUsageFromSSE(data []byte) (stats.Usage, openai.Usage, string, bool) {
 			continue
 		}
 		var envelope struct {
-			Usage    openai.Usage `json:"usage"`
+			// Pointers preserve presence: an omitted usage is absent, a reported
+			// all-zero usage object is a measurement.
+			Usage    *openai.Usage `json:"usage"`
 			Response struct {
-				Usage openai.Usage `json:"usage"`
+				Usage *openai.Usage `json:"usage"`
 			} `json:"response"`
 		}
 		if err := json.Unmarshal([]byte(payload.String()), &envelope); err != nil {
 			continue
 		}
-		if usage, ok := statsUsageFromOpenAIUsage(envelope.Response.Usage); ok {
+		if envelope.Response.Usage != nil {
+			usage, _ := statsUsageFromOpenAIUsage(*envelope.Response.Usage, true)
 			last = usage
-			lastRaw = envelope.Response.Usage
+			lastRaw = *envelope.Response.Usage
 			found = true
 			continue
 		}
-		if usage, ok := statsUsageFromOpenAIUsage(envelope.Usage); ok {
+		if envelope.Usage != nil {
+			usage, _ := statsUsageFromOpenAIUsage(*envelope.Usage, true)
 			last = usage
-			lastRaw = envelope.Usage
+			lastRaw = *envelope.Usage
 			found = true
 		}
 	}
 	return last, lastRaw, "openai_sse", found
 }
 
-func statsUsageFromOpenAIUsage(usage openai.Usage) (stats.Usage, bool) {
-	if usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.InputTokensDetails.CachedTokens == 0 {
+// statsUsageFromOpenAIUsage converts a Responses usage object. present says the
+// upstream actually carried one: an all-zero report stays a MEASUREMENT (true),
+// while an omitted report is absent (false) and must never be recorded as zero
+// tokens.
+func statsUsageFromOpenAIUsage(usage openai.Usage, present bool) (stats.Usage, bool) {
+	if !present {
 		return stats.Usage{}, false
 	}
 	cacheRead := usage.InputTokensDetails.CachedTokens

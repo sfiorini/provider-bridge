@@ -407,6 +407,13 @@ func TestEvidenceRedactionAncestors(t *testing.T) {
 	resolvedWorkspace := filepath.Join(resolvedRoot, "workspace")
 	parent := filepath.Dir(root)
 
+	// The contract hides the ambient chain above the attempt root down to
+	// privateAncestorDepth; generic shallow prefixes (/tmp, /var) stay readable on
+	// purpose, so the leak set is exactly the ancestors the contract covers. On a
+	// platform whose temp dir sits directly under a shallow prefix the deepest
+	// ancestor IS that prefix, and asserting it here would contradict the
+	// documented contract.
+	ancestors := privateAncestors(root)
 	raw := strings.Join([]string{
 		"realized workspace " + resolvedWorkspace + "/note.txt",
 		"realized root " + resolvedRoot + "/xdg-config/opencode",
@@ -416,10 +423,15 @@ func TestEvidenceRedactionAncestors(t *testing.T) {
 	}, "\n")
 	got := red(raw)
 
-	for _, leak := range []string{root, resolvedRoot, resolvedWorkspace, parent, filepath.Dir(parent), qualificationKey} {
+	leaks := []string{root, resolvedRoot, resolvedWorkspace, parent, qualificationKey}
+	leaks = append(leaks, ancestors...)
+	for _, leak := range leaks {
 		if strings.Contains(got, leak) {
 			t.Fatalf("redaction leaked %q:\n%s", leak, got)
 		}
+	}
+	if len(ancestors) == 0 {
+		t.Fatal("the attempt root has no private ancestor: the redaction contract has nothing to hide")
 	}
 	for _, want := range []string{"$WORKSPACE/note.txt", "$ENV/xdg-config/opencode", "$PARENT/workspace", "******"} {
 		if !strings.Contains(got, want) {

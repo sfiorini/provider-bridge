@@ -62,13 +62,13 @@ type Tool struct {
 
 // Response represents an OpenAI Responses API response.
 type Response struct {
-	ID                string             `json:"id"`
-	Object            string             `json:"object"`
-	CreatedAt         int64              `json:"created_at,omitempty"`
-	Status            string             `json:"status"`
-	Model             string             `json:"model,omitempty"`
-	Output            []OutputItem       `json:"output"`
-	OutputText        string             `json:"output_text,omitempty"`
+	ID         string       `json:"id"`
+	Object     string       `json:"object"`
+	CreatedAt  int64        `json:"created_at,omitempty"`
+	Status     string       `json:"status"`
+	Model      string       `json:"model,omitempty"`
+	Output     []OutputItem `json:"output"`
+	OutputText string       `json:"output_text,omitempty"`
 	// Usage is a pointer so ABSENT usage stays absent on the wire. A provider
 	// that reported no usage must not become a measured zero-token report; a
 	// provider that reported real zeros keeps an explicit object.

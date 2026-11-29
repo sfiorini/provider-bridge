@@ -114,7 +114,7 @@ func TestResolvedSearchConfig_UsesModelOverrides(t *testing.T) {
 	}, nil, nil)
 	srv := &Server{runtime: rt}
 
-	cfg := srv.resolvedSearchConfig("main", "assistant-mini")
+	cfg := srv.resolvedSearchConfig(context.Background(), "main", "assistant-mini")
 	if cfg.tavilyKey != "model-tv" {
 		t.Fatalf("tavily=%q, want model-tv", cfg.tavilyKey)
 	}
@@ -142,7 +142,7 @@ func TestResolvedSearchConfig_FallsBackToProvider(t *testing.T) {
 	}, nil, nil)
 	srv := &Server{runtime: rt}
 
-	cfg := srv.resolvedSearchConfig("main", "")
+	cfg := srv.resolvedSearchConfig(context.Background(), "main", "")
 	if cfg.tavilyKey != "provider-tv" {
 		t.Fatalf("tavily=%q, want provider-tv", cfg.tavilyKey)
 	}
