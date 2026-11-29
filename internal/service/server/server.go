@@ -97,9 +97,16 @@ type Server struct {
 	orderedOnce sync.Once
 	ordered     *orderedRuntime
 
-	// memberExecutors are extension protocol executors (4C's ACP bridge). Empty
-	// in 4A/4B: ACP members stay ineligible until an executor is registered.
+	// memberExecutors are the extension protocol executors. The ACP member
+	// executor (story 4C) is always registered: an offer whose protocol is "acp"
+	// has no HTTP dispatch path, so its eligibility and execution must come from
+	// here. A deployment without ACP providers never reaches it.
 	memberExecutors []orderedMemberExecutor
+
+	// acpTurnDial dials the ACP runner for one turn. Nil selects the real mTLS
+	// runner dialer; tests replace it to exercise the wire contracts against a
+	// scripted runner.
+	acpTurnDial func(ctx context.Context, acp config.ACPProviderConfig) (acpTurnClient, error)
 }
 
 // invalidateClientCacheOnManagerChange clears the lazily-built client caches
@@ -400,6 +407,9 @@ func New(cfg Config) *Server {
 		clientCache:     make(map[string]*chat.Client),
 		googleCache:     make(map[string]*google.Client),
 	}
+	// The ACP executor is part of the ordered attempt seam, not an optional
+	// feature: an ACP offer is only servable through it.
+	s.memberExecutors = append(s.memberExecutors, newACPMemberExecutor(s))
 	s.mux.HandleFunc("/v1/responses", s.handleResponses)
 	s.mux.HandleFunc("/responses", s.handleResponses)
 	s.mux.HandleFunc("/v1/models", s.handleModels)

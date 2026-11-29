@@ -33,6 +33,9 @@ type coreUpstreamOutcome struct {
 	WSInjected bool
 	CoreResp   *format.CoreResponse
 	CoreEvents <-chan format.CoreStreamEvent
+	// OmitUsage marks an outcome whose usage source is unknown (an ACP turn that
+	// reported none). Absent usage must never be recorded as a measured zero.
+	OmitUsage bool
 	// ProviderBuf returns the raw upstream stream events for post-stream
 	// processing (trace capture, DeepSeek reasoning replay). Only set for
 	// streaming requests.

@@ -33,9 +33,10 @@ func (s *Server) executeOrderedCoreUpstream(
 	route *provider.ResolvedRoute,
 	sess *session.Session,
 	inbound inboundWire,
+	rawBody []byte,
 ) (*coreUpstreamOutcome, *orderedError) {
 	rt := s.orderedRuntimeFor()
-	plan := s.planOrderedAttempt(inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream})
+	plan := s.planOrderedAttempt(inbound, modelAlias, route, attemptOptions{Stream: coreReq.Stream, Core: coreReq, RawBody: rawBody})
 
 	var committed *coreUpstreamOutcome
 	_, orderedErr := s.coordinate(ctx, plan, func(attemptCtx context.Context, member attemptMember, owner string) (bool, *attemptFailure) {
@@ -43,66 +44,105 @@ func (s *Server) executeOrderedCoreUpstream(
 		attemptReq := cloneCoreRequest(coreReq)
 		single := &provider.ResolvedRoute{Explicit: true, Candidates: []provider.ProviderCandidate{member.Candidate}}
 
+		var outcome *coreUpstreamOutcome
+		var failure *attemptFailure
 		if executor := s.memberExecutorFor(member.Candidate.Protocol); executor != nil {
-			// Extension protocols produce a Core result through the same seam;
-			// no Core conversion exists for them in 4A/4B.
-			return false, &attemptFailure{Kind: failureInternal,
-				Message: "extension member executor has no Core conversion for this inbound"}
-		}
-		outcome, err := s.executeCoreUpstream(attemptCtx, attemptReq, single, modelAlias, sess)
-		if err != nil {
-			return false, classifyCoreFailure(err, rt.now)
-		}
-		if outcome == nil {
-			return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no result"}
-		}
-		if !attemptReq.Stream {
-			// A complete Core response is buffered: nothing reached the client,
-			// so committing here is safe and the next member may still serve.
-			committed = outcome
-			return true, nil
-		}
-		if outcome.CoreEvents == nil {
-			return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no stream"}
-		}
-
-		stage := newCoreStage(rt.stageLimit, rt.firstContentBudget, rt.now)
-		for {
-			select {
-			case <-attemptCtx.Done():
-				drainCoreEvents(outcome.CoreEvents)
-				return false, canceledFailure(attemptCtx)
-			case event, ok := <-outcome.CoreEvents:
-				if !ok {
-					return false, &attemptFailure{Kind: failureTransient,
-						Message: "upstream stream ended before any content"}
-				}
-				settled, failure := stage.add(event)
-				if failure != nil {
-					drainCoreEvents(outcome.CoreEvents)
-					return false, failure
-				}
-				if settled {
-					if !stage.commit {
-						return false, failure
-					}
-					// Commit: replay the staged events, then continue with
-					// the live remainder (guarded by a terminal event). The
-					// attempt keeps its cancellation scope until the stream
-					// ends — cancelling here would truncate it.
-					release := detachAttemptCancellation(attemptCtx)
-					outcome.CoreEvents = replayCoreEvents(stage.events, outcome.CoreEvents, release)
-					committed = outcome
-					return true, nil
-				}
+			coreExecutor, ok := executor.(orderedCoreMemberExecutor)
+			if !ok {
+				return false, &attemptFailure{Kind: failureInternal,
+					Message: "extension member executor has no Core result path for this inbound"}
 			}
+			outcome, failure = coreExecutor.ExecuteCoreMember(attemptCtx, orderedMemberRequest{
+				Inbound: inbound,
+				Model:   modelAlias,
+				Core:    attemptReq,
+				RawBody: rawBody,
+				Session: sess,
+			}, member)
+		} else {
+			outcome, failure = s.executeCoreMember(attemptCtx, attemptReq, single, modelAlias, sess, rt)
 		}
+		if failure != nil {
+			return false, failure
+		}
+		return s.stageCoreOutcome(attemptCtx, outcome, rt, &committed)
 	})
 
 	if orderedErr != nil {
 		return nil, orderedErr
 	}
 	return committed, nil
+}
+
+// executeCoreMember runs one HTTP Core member (anthropic or openai-chat).
+func (s *Server) executeCoreMember(
+	ctx context.Context,
+	attemptReq *format.CoreRequest,
+	single *provider.ResolvedRoute,
+	modelAlias string,
+	sess *session.Session,
+	rt *orderedRuntime,
+) (*coreUpstreamOutcome, *attemptFailure) {
+	outcome, err := s.executeCoreUpstream(ctx, attemptReq, single, modelAlias, sess)
+	if err != nil {
+		return nil, classifyCoreFailure(err, rt.now)
+	}
+	if outcome == nil {
+		return nil, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no result"}
+	}
+	return outcome, nil
+}
+
+// stageCoreOutcome drives one Core-level attempt through the commit boundary.
+//
+// A complete Core response is buffered: nothing reached the client, so committing
+// it here is safe and — before the commit — the next member may still serve. A
+// Core stream is staged event by event until it produces semantic content or a
+// validated terminal success; from that point the remaining events flow to the
+// caller's adapters under the attempt's still-live cancellation scope.
+func (s *Server) stageCoreOutcome(attemptCtx context.Context, outcome *coreUpstreamOutcome, rt *orderedRuntime, committed **coreUpstreamOutcome) (bool, *attemptFailure) {
+	if outcome == nil {
+		return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no result"}
+	}
+	if outcome.CoreEvents == nil {
+		if outcome.CoreResp == nil {
+			return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned neither a response nor a stream"}
+		}
+		*committed = outcome
+		return true, nil
+	}
+
+	stage := newCoreStage(rt.stageLimit, rt.firstContentBudget, rt.now)
+	for {
+		select {
+		case <-attemptCtx.Done():
+			drainCoreEvents(outcome.CoreEvents)
+			return false, canceledFailure(attemptCtx)
+		case event, ok := <-outcome.CoreEvents:
+			if !ok {
+				return false, &attemptFailure{Kind: failureTransient,
+					Message: "upstream stream ended before any content"}
+			}
+			settled, failure := stage.add(event)
+			if failure != nil {
+				drainCoreEvents(outcome.CoreEvents)
+				return false, failure
+			}
+			if settled {
+				if !stage.commit {
+					return false, failure
+				}
+				// Commit: replay the staged events, then continue with the live
+				// remainder (guarded by a terminal event). The attempt keeps its
+				// cancellation scope until the stream ends — cancelling here would
+				// truncate it.
+				release := detachAttemptCancellation(attemptCtx)
+				outcome.CoreEvents = replayCoreEvents(stage.events, outcome.CoreEvents, release)
+				*committed = outcome
+				return true, nil
+			}
+		}
+	}
 }
 
 // cloneCoreRequest returns an independent copy of a Core request. The attempt

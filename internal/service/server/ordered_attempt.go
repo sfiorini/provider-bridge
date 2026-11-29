@@ -27,6 +27,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -455,35 +456,46 @@ func (h *orderedHealth) persistDelete(scopeKey string) {
 
 // orderedMemberRequest carries one member attempt's inputs to an extension
 // executor. It is the seam story 4C uses: an ACP member executor receives the
-// same attempt scope, staged writer and staged Core request the HTTP members get,
-// so ACP text updates, terminal mapping and cancellation land in the same
+// same attempt scope and the same Core request the HTTP members get, so agent
+// text updates, terminal mapping and cancellation land in the same
 // commit/side-effect boundary without the coordinator learning about ACP.
 type orderedMemberRequest struct {
 	// Inbound is the consumer's wire protocol.
 	Inbound inboundWire
-	// Model is the requested public wrapper ID.
+	// Model is the requested public model ID (wrapper or direct slug).
 	Model string
 	// Responses is set for the Responses inbound (preserved wire fields).
 	Responses *openai.ResponsesRequest
 	// Core is set for the Messages/Chat inbounds.
 	Core *format.CoreRequest
-	// Writer receives the attempt output. For a raw-wire executor this is the
-	// attempt's staged writer; a Core executor returns a Core result instead.
-	Writer http.ResponseWriter
+	// RawBody is the original Responses body when the inbound is Responses. An
+	// executor that models fewer fields than the wire use it to fail closed on
+	// fields it cannot represent instead of ignoring them.
+	RawBody json.RawMessage
 	// Session is the request session (reasoning replay and plugin scanning).
 	Session *session.Session
 }
 
-// orderedMemberExecutor is implemented by an extension protocol executor. 4A/4B
-// register none, so every ACP member stays ineligible; 4C registers one and its
-// protocol becomes part of the eligibility matrix automatically.
+// orderedMemberExecutor is implemented by an extension protocol executor. An
+// ACP member is the runner-backed agent turn (story 4C); its protocol becomes
+// part of the eligibility matrix automatically.
 type orderedMemberExecutor interface {
 	// Supports reports whether this executor handles the upstream protocol.
 	Supports(protocol string) bool
-	// ExecuteMember runs one ordered attempt for the member. It must honor the
-	// ctx cancellation scope, report committed=true exactly when bytes reached
-	// the client, and return a classified failure otherwise.
-	ExecuteMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (committed bool, failure *attemptFailure)
+	// Ineligible reports the first requested feature this member cannot honor,
+	// so the coordinator can skip it before dispatch and explain why in the
+	// aggregate 400.
+	Ineligible(inbound inboundWire, candidate provider.ProviderCandidate, req orderedMemberRequest) string
+}
+
+// orderedCoreMemberExecutor is the execution half of an extension member: it
+// produces a Core result (complete response or ordered event stream), which the
+// coordinator stages and the inbound adapters render. Extensions never write the
+// consumer's wire directly, so the commit boundary and the wire contracts stay
+// in one reviewed place.
+type orderedCoreMemberExecutor interface {
+	orderedMemberExecutor
+	ExecuteCoreMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (*coreUpstreamOutcome, *attemptFailure)
 }
 
 // memberExecutorFor returns the registered extension executor for a protocol.
@@ -558,6 +570,14 @@ type attemptOptions struct {
 	PreviousResponseID string
 	// Stream reports whether the inbound request asks for a stream.
 	Stream bool
+	// Responses is the original Responses wire request (eligibility for
+	// members that inspect preserved fields).
+	Responses *openai.ResponsesRequest
+	// RawBody is the original inbound body, so an executor can reject fields the
+	// shared DTO does not model instead of silently ignoring them.
+	RawBody json.RawMessage
+	// Core is the converted Core request for the Messages/Chat inbounds.
+	Core *format.CoreRequest
 }
 
 // ineligible400Message builds a native 400 message naming unsupported fields.
@@ -614,6 +634,9 @@ func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *pr
 
 // memberMechanism maps (inbound, upstream protocol) to an execution mechanism.
 func memberMechanism(inbound inboundWire, candidate provider.ProviderCandidate) attemptMechanism {
+	if candidate.Protocol == config.ProtocolACP {
+		return mechanismACP
+	}
 	if inbound == inboundResponses {
 		if candidate.Protocol == config.ProtocolOpenAIResponse {
 			return mechanismRawResponses
@@ -625,9 +648,16 @@ func memberMechanism(inbound inboundWire, candidate provider.ProviderCandidate) 
 
 // memberIneligibility reports why a member cannot honor this request, or "".
 func (s *Server) memberIneligibility(inbound inboundWire, candidate provider.ProviderCandidate, opts attemptOptions) string {
-	if s.memberExecutorFor(candidate.Protocol) != nil {
-		// An extension executor (4C ACP) declares its own wire guarantees.
-		return ""
+	if executor := s.memberExecutorFor(candidate.Protocol); executor != nil {
+		// An extension executor (ACP) declares its own wire guarantees: a
+		// stateful agent turn represents far less than an HTTP completion, so it
+		// decides per request and per inbound instead of accepting everything.
+		return executor.Ineligible(inbound, candidate, orderedMemberRequest{
+			Inbound:   inbound,
+			Responses: opts.Responses,
+			Core:      opts.Core,
+			RawBody:   opts.RawBody,
+		})
 	}
 	switch inbound {
 	case inboundResponses:
@@ -1066,6 +1096,14 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal,
 				"side_effects", state.sideEffects)
 			return &orderedOutcome{Member: member, Committed: true}, nil
+		}
+
+		// A client cancellation (or the request deadline) wins over every
+		// fallback decision, including the side-effect boundary: there is no
+		// consumer left to answer, and a downstream disconnect must never
+		// penalize member health.
+		if ctx.Err() != nil {
+			return nil, deadlineOrCanceledError(ctx, plan.Model)
 		}
 
 		if state.sideEffects {

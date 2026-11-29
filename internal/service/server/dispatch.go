@@ -134,15 +134,26 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 	filteredCandidates, filterReason := server.filterCandidatesByInput(resolvedRoute.Candidates, responsesRequest.Input)
 	if len(filteredCandidates) == 0 {
 		log.Warn("no available provider after filtering", "model", responsesRequest.Model, "reason", filterReason)
+		// An ordered route filters its members inside the coordinator. If the
+		// request still has no member, the caller asked for a capability no
+		// member verifies: that is a client error, never an upstream failure.
+		status := http.StatusBadGateway
+		code := "provider_error"
+		message := fmt.Sprintf("no available provider for model %q with the requested features", responsesRequest.Model)
+		if orderedDispatchRequired(resolvedRoute) {
+			status = http.StatusBadRequest
+			code = "unsupported_request"
+			message = fmt.Sprintf("model %q has no member that accepts the requested input (%s)", responsesRequest.Model, filterReason)
+		}
 		payload := openai.ErrorResponse{Error: openai.ErrorObject{
-			Message: fmt.Sprintf("no available provider for model %q with the requested features", responsesRequest.Model),
+			Message: message,
 			Type:    "invalid_request_error",
-			Code:    "provider_error",
+			Code:    code,
 		}}
 		record.Error = traceError("provider_filtered", fmt.Errorf("candidates filtered: %s", filterReason))
 		record.OpenAIResponse = payload
 		server.writeTrace(record)
-		writeOpenAIError(writer, http.StatusBadGateway, payload)
+		writeOpenAIError(writer, status, payload)
 		return
 	}
 	resolvedRoute.Candidates = filteredCandidates
@@ -169,11 +180,13 @@ func (server *Server) handleResponses(writer http.ResponseWriter, request *http.
 		return
 	}
 
-	// Managed ordered wrapper: the coordinator owns member selection, retry
-	// and the response commit boundary across every member protocol. Ordinary
-	// single-provider routes keep their existing dispatch untouched.
-	if isWrapperRoute(resolvedRoute) {
-		server.serveOrderedResponses(writer, request, responsesRequest, resolvedRoute, record, requestStart)
+	// Managed ordered routes: an explicit wrapper, or any route containing an ACP
+	// offer (a runner-backed member has no HTTP dispatch path). The coordinator
+	// owns member selection, retry and the response commit boundary across every
+	// member protocol. Ordinary single-provider HTTP routes keep their existing
+	// dispatch untouched.
+	if orderedDispatchRequired(resolvedRoute) {
+		server.serveOrderedResponses(writer, request, responsesRequest, resolvedRoute, record, requestStart, body)
 		return
 	}
 

@@ -98,12 +98,19 @@ func (s *Server) recordInboundCompletion(
 		)
 
 		pluginUsage := usageFromAnthropic(outcome.Preferred.Protocol, "core", usage, true)
+		if outcome.OmitUsage {
+			// An ACP turn that reported no usage must not reach consumers as a
+			// measured zero.
+			pluginUsage = zeroUsage(outcome.Preferred.Protocol, "none")
+		}
 		s.onRequestCompleted(
 			modelAlias, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
 			requestStart, pluginUsage, reqCost, status, "",
 		)
 
-		if s.stats != nil {
+		if s.stats != nil && !outcome.OmitUsage {
+			// Unknown usage (an ACP turn that reported none) is never recorded as
+			// a measured zero.
 			s.stats.Record(modelAlias, outcome.Preferred.UpstreamModel, stats.Usage{
 				InputTokens:          usage.InputTokens,
 				OutputTokens:         usage.OutputTokens,
@@ -185,10 +192,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	var outcome *coreUpstreamOutcome
-	if isWrapperRoute(route) {
-		// Managed ordered wrapper: the coordinator owns member selection,
-		// retry, the commit boundary and the aggregate terminal error.
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundMessages)
+	if orderedDispatchRequired(route) {
+		// Managed ordered route: the coordinator owns member selection, retry,
+		// the commit boundary and the aggregate terminal error. An ACP-only
+		// route is ineligible for Messages and yields the native 400 naming
+		// max_tokens.
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundMessages, nil)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))
@@ -457,8 +466,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var outcome *coreUpstreamOutcome
-	if isWrapperRoute(route) {
-		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundChat)
+	if orderedDispatchRequired(route) {
+		orderedOutcome, orderedErr := s.executeOrderedCoreUpstream(r.Context(), coreReq, modelAlias, route, sess, inboundChat, body)
 		if orderedErr != nil {
 			log.Warn("ordered upstream exhausted", "model", modelAlias, "diagnostic", orderedUpstreamMessage(modelAlias, orderedErr))
 			record.Error = traceError("ordered_upstream", fmt.Errorf("%s", orderedUpstreamMessage(modelAlias, orderedErr)))

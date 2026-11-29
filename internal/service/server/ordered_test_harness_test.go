@@ -64,6 +64,13 @@ type orderedProviderSpec struct {
 	Protocol string
 	Models   []string
 	APIKey   string
+	// Managed/Offers/AllowedOffers declare a managed offer catalog (required
+	// for ACP).
+	Managed       bool
+	Offers        []config.OfferEntry
+	AllowedOffers []string
+	// ACP is the runner/profile/credential reference for protocol "acp".
+	ACP *config.ACPProviderConfig
 	// Handler overrides the default protocol handler.
 	Handler http.HandlerFunc
 }
@@ -101,10 +108,14 @@ func newOrderedEnv(t *testing.T, cfg orderedEnvConfig) *orderedEnv {
 			apiKey = "k-" + spec.Key
 		}
 		providerCfgs[spec.Key] = provider.ProviderConfig{
-			BaseURL:    upstream.server.URL,
-			APIKey:     apiKey,
-			Protocol:   spec.Protocol,
-			ModelNames: spec.Models,
+			BaseURL:       upstream.server.URL,
+			APIKey:        apiKey,
+			Protocol:      spec.Protocol,
+			ModelNames:    spec.Models,
+			Managed:       spec.Managed,
+			Offers:        spec.Offers,
+			AllowedOffers: spec.AllowedOffers,
+			ACP:           spec.ACP,
 		}
 		if spec.Protocol == config.ProtocolOpenAIChat {
 			chatClients[spec.Key] = chat.NewClient(chat.ClientConfig{

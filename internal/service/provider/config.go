@@ -29,9 +29,21 @@ func BuildProviderDefsFromConfig(cfg config.ProviderConfig) map[string]ProviderC
 			Offers:           def.Offers,
 			Managed:          def.Managed,
 			AllowedOffers:    append([]string(nil), def.AllowedOffers...),
+			ACP:              copyACPProviderConfig(def.ACP),
 		}
 	}
 	return defs
+}
+
+// copyACPProviderConfig returns an independent copy of an ACP provider
+// reference so a later graph edit cannot mutate an in-flight request's
+// runner, profile or credential coordinates.
+func copyACPProviderConfig(acp *config.ACPProviderConfig) *config.ACPProviderConfig {
+	if acp == nil {
+		return nil
+	}
+	copy := *acp
+	return &copy
 }
 
 // BuildModelRoutesFromConfig converts config model entries into route definitions.

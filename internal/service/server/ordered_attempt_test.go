@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"providerbridge/internal/config"
+	"providerbridge/internal/format"
 	"providerbridge/internal/service/provider"
 )
 
@@ -790,11 +791,14 @@ func TestOrderedAttemptDisablesNestedKeyRotation(t *testing.T) {
 // 4C seam
 // ============================================================================
 
-// fakeMemberExecutor is a stand-in for 4C's ACP executor: it proves the seam is
-// callable (extension protocol becomes eligible, receives the attempt scope) while
-// 4A/4B ship no ACP wire integration.
+// fakeMemberExecutor is a stand-in for an extension member executor (the ACP
+// executor is the real one): it proves the seam is callable — the extension
+// protocol becomes eligible, receives the attempt scope and the public model —
+// and that a Core-level extension result flows through the same staging/commit
+// boundary and wire adapters an HTTP member uses.
 type fakeMemberExecutor struct {
-	protocol string
+	protocol   string
+	ineligible string
 
 	mu    sync.Mutex
 	calls int
@@ -803,26 +807,36 @@ type fakeMemberExecutor struct {
 
 func (f *fakeMemberExecutor) Supports(protocol string) bool { return protocol == f.protocol }
 
-func (f *fakeMemberExecutor) ExecuteMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (bool, *attemptFailure) {
+func (f *fakeMemberExecutor) Ineligible(inbound inboundWire, candidate provider.ProviderCandidate, req orderedMemberRequest) string {
+	return f.ineligible
+}
+
+func (f *fakeMemberExecutor) ExecuteCoreMember(ctx context.Context, req orderedMemberRequest, member attemptMember) (*coreUpstreamOutcome, *attemptFailure) {
 	f.mu.Lock()
 	f.calls++
 	f.model = req.Model
 	f.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return false, &attemptFailure{Kind: failureCanceled, Message: "canceled"}
+		return nil, &attemptFailure{Kind: failureCanceled, Message: "canceled"}
 	}
-	// The executor writes through the attempt's staged writer, so the same
-	// commit boundary applies to extension members.
-	recorder := req.Writer
-	recorder.Header().Set("Content-Type", "application/json")
-	recorder.WriteHeader(http.StatusOK)
-	fmt.Fprint(recorder, responsesNonStreamBody("m-acp", "ok"))
-	return true, nil
+	return &coreUpstreamOutcome{
+		ModelAlias: req.Model,
+		Preferred:  member.Candidate,
+		CoreResp: &format.CoreResponse{
+			ID:     "resp_ext",
+			Model:  req.Model,
+			Status: "completed",
+			Messages: []format.CoreMessage{{
+				Role:    "assistant",
+				Content: []format.CoreContentBlock{{Type: "text", Text: "ok"}},
+			}},
+		},
+	}, nil
 }
 
 // TestOrderedAttemptExtensionSeam checks an extension protocol executor plugs into
-// ordered plans: its member becomes eligible, receives the public model and the
-// staged writer, and no HTTP upstream is contacted.
+// ordered plans: its member becomes eligible, receives the public model, its Core
+// result is rendered on the Responses wire, and no HTTP upstream is contacted.
 func TestOrderedAttemptExtensionSeam(t *testing.T) {
 	const extensionProtocol = "acp-test"
 	executor := &fakeMemberExecutor{protocol: extensionProtocol}

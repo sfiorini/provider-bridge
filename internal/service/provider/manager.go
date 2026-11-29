@@ -44,6 +44,10 @@ type ProviderConfig struct {
 	// AllowedOffers is the offer allowlist of a managed provider; empty means
 	// nothing is directly addressable and it is ignored when Managed is false.
 	AllowedOffers []string
+	// ACP carries the runner/profile/credential reference for protocol "acp".
+	// It is a copied value, never a live pointer into the config graph, so an
+	// in-flight request keeps the reference it resolved against.
+	ACP *config.ACPProviderConfig
 }
 
 // OfferAvailability classifies whether this provider may serve a model slug.
@@ -394,6 +398,7 @@ func (pm *ProviderManager) Reload(cfg config.ProviderConfig) error {
 			Offers:           def.Offers,
 			Managed:          def.Managed,
 			AllowedOffers:    append([]string(nil), def.AllowedOffers...),
+			ACP:              copyACPProviderConfig(def.ACP),
 		}
 	}
 
@@ -482,6 +487,12 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 				return "", nil, err
 			}
 			first := resolved.Candidates[0]
+			if first.Client == nil {
+				// An ACP offer resolves without an HTTP client: it has no HTTP
+				// dispatch path, and returning a nil client would be a trap for
+				// callers that only speak HTTP.
+				return "", nil, fmt.Errorf("provider %q has no HTTP client for model %q", first.ProviderKey, modelAlias)
+			}
 			return first.UpstreamModel, first.Client, nil
 		}
 		// No explicit route: use default provider with the model name as-is.
@@ -501,6 +512,9 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 			return "", nil, err
 		}
 		preferred := resolved.Candidates[0]
+		if preferred.Client == nil {
+			return "", nil, fmt.Errorf("provider %q has no HTTP client for model %q", preferred.ProviderKey, modelAlias)
+		}
 		return preferred.UpstreamModel, preferred.Client, nil
 	}
 
@@ -550,7 +564,7 @@ func (pm *ProviderManager) resolveModelInline(modelName string) (*ResolvedRoute,
 			return nil, err
 		}
 		client := pm.clients[providerKey]
-		if client == nil {
+		if client == nil && !pm.clientlessACP(providerKey) {
 			return nil, fmt.Errorf("provider %q (referenced by route %q) not configured", providerKey, modelName)
 		}
 		return &ResolvedRoute{
@@ -572,7 +586,7 @@ func (pm *ProviderManager) resolveModelInline(modelName string) (*ResolvedRoute,
 			return nil, err
 		}
 		client, ok := pm.clients[providerKey]
-		if !ok {
+		if !ok && !pm.clientlessACP(providerKey) {
 			return nil, fmt.Errorf("provider %q not found for model reference %q", providerKey, modelName)
 		}
 		return &ResolvedRoute{
@@ -602,7 +616,7 @@ func (pm *ProviderManager) resolveModelInline(modelName string) (*ResolvedRoute,
 		candidates := make([]ProviderCandidate, 0, len(sorted))
 		for _, entry := range sorted {
 			client := pm.clients[entry.providerKey]
-			if client == nil {
+			if client == nil && !pm.clientlessACP(entry.providerKey) {
 				continue
 			}
 			if pm.checkDirectRefAvailability(entry.providerKey, entry.modelSlug, modelName) != nil {
@@ -634,7 +648,7 @@ func (pm *ProviderManager) resolveWrapperInline(modelName string, route ModelRou
 		skippedReason := config.OfferAvailable
 		client := pm.clients[member.Provider]
 		switch {
-		case client == nil:
+		case client == nil && !pm.clientlessACP(member.Provider):
 			skippedReason = config.OfferUnknown
 		default:
 			skippedReason = pm.offerAvailabilityInline(member.Provider, member.Model)
@@ -660,6 +674,15 @@ func (pm *ProviderManager) resolveWrapperInline(modelName string, route ModelRou
 		return nil, &NoAvailableMemberError{Wrapper: modelName, Skipped: resolved.Skipped}
 	}
 	return resolved, nil
+}
+
+// clientlessACP reports whether a provider serves without an HTTP client. An
+// ACP offer is executed by the ordered ACP member executor (a runner turn), so
+// resolution must produce the candidate with a nil HTTP client instead of
+// treating the provider as unknown.
+func (pm *ProviderManager) clientlessACP(providerKey string) bool {
+	cfg, ok := pm.providers[providerKey]
+	return ok && cfg.Protocol == config.ProtocolACP
 }
 
 // offerAvailabilityInline reports offer availability for a provider key. A
