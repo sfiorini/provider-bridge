@@ -531,10 +531,12 @@ type orderedMemberExecutor interface {
 // eligibility, so nothing between planning and execution re-reads the graph.
 type orderedMemberRuntimeResolver interface {
 	orderedMemberExecutor
-	// ResolveMemberRuntime returns the runtime to pin for this candidate, or a
-	// reason the member cannot be used at all (missing reference, no bound
-	// credential generation).
-	ResolveMemberRuntime(candidate provider.ProviderCandidate) (memberRuntime, string)
+	// PinMemberRuntime captures the runtime this member must use. A zero runtime
+	// means the reference is unusable (unbound credential, no profile, no runner
+	// identity); the member stays planned so execution reports it with the same
+	// credential/internal classification — and the same failover — the live
+	// graph read used to produce.
+	PinMemberRuntime(candidate provider.ProviderCandidate) memberRuntime
 }
 
 // orderedCoreMemberExecutor is the execution half of an extension member: it
@@ -609,6 +611,11 @@ type memberRuntime struct {
 	ACP *config.ACPProviderConfig
 	// Generation is the health-scope generation of the pinned credential.
 	Generation string
+	// Unusable reports that the pinned reference cannot serve at all (no
+	// profile, no bound credential generation, no runner identity) and
+	// classifies the failure execution must report. ACP is nil in that case.
+	Unusable     string
+	UnusableKind failureKind
 }
 
 // ineligibleMember records a member skipped before dispatch, with the reason.
@@ -682,17 +689,7 @@ func (s *Server) planOrderedAttempt(inbound inboundWire, model string, route *pr
 			Mechanism: memberMechanism(inbound, candidate),
 		}
 		if resolver, ok := s.memberExecutorFor(candidate.Protocol).(orderedMemberRuntimeResolver); ok {
-			runtime, reason := resolver.ResolveMemberRuntime(candidate)
-			if reason != "" {
-				plan.Ineligible = append(plan.Ineligible, ineligibleMember{
-					Ordinal:  ordinal,
-					Provider: candidate.ProviderKey,
-					Model:    candidate.ModelSlug,
-					Reason:   reason,
-				})
-				continue
-			}
-			member.Runtime = runtime
+			member.Runtime = resolver.PinMemberRuntime(candidate)
 		}
 		reason := s.memberIneligibility(inbound, member, opts)
 		if reason == "" && opts.PreviousResponseID != "" {

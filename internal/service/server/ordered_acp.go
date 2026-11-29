@@ -190,37 +190,54 @@ func (e *acpMemberExecutor) Supports(protocol string) bool {
 	return protocol == config.ProtocolACP
 }
 
-// ResolveMemberRuntime pins the provider's durable runner/profile/credential
+// PinMemberRuntime pins the provider's durable runner/profile/credential
 // reference for one request. Everything after this point — eligibility,
 // execution and health scopes — reads the pinned copy, never the live graph.
-func (e *acpMemberExecutor) ResolveMemberRuntime(candidate provider.ProviderCandidate) (memberRuntime, string) {
+//
+// A reference without a profile, a bound credential generation or a runner
+// identity yields a zero runtime: the member stays planned so the attempt fails
+// closed with the credential/internal classification at execution, which keeps
+// the aggregate 503 and the failover behavior an unusable member always had.
+func (e *acpMemberExecutor) PinMemberRuntime(candidate provider.ProviderCandidate) memberRuntime {
 	def, ok := e.srv.activeProviderManager().ProviderDefForKey(candidate.ProviderKey)
 	if !ok || def.ACP == nil {
-		return memberRuntime{}, "provider has no ACP runner/profile reference"
+		return memberRuntime{
+			Unusable:     fmt.Sprintf("provider %q has no ACP runner/profile reference", candidate.ProviderKey),
+			UnusableKind: failureInternal,
+		}
 	}
 	acp := *def.ACP
 	acp.MCP = append([]string(nil), def.ACP.MCP...)
-	if strings.TrimSpace(acp.ProfileID) == "" {
-		return memberRuntime{}, "provider has no installed ACP profile"
+	switch {
+	case strings.TrimSpace(acp.ProfileID) == "":
+		return memberRuntime{
+			Unusable:     fmt.Sprintf("provider %q has no installed ACP profile", candidate.ProviderKey),
+			UnusableKind: failureInternal,
+		}
+	case acp.CredentialVersion == 0 || strings.TrimSpace(acp.CredentialInstance) == "":
+		return memberRuntime{
+			Unusable:     fmt.Sprintf("provider %q has no bound ACP credential generation", candidate.ProviderKey),
+			UnusableKind: failureCredential,
+		}
+	case strings.TrimSpace(acp.RunnerID) == "":
+		return memberRuntime{
+			Unusable:     fmt.Sprintf("provider %q has no runner identity", candidate.ProviderKey),
+			UnusableKind: failureInternal,
+		}
 	}
-	if strings.TrimSpace(acp.CredentialInstance) == "" || acp.CredentialVersion == 0 {
-		return memberRuntime{}, fmt.Sprintf("provider %q has no bound ACP credential generation", candidate.ProviderKey)
-	}
-	if strings.TrimSpace(acp.RunnerID) == "" {
-		return memberRuntime{}, "provider has no runner identity"
-	}
-	return memberRuntime{ACP: &acp, Generation: acpCredentialGeneration(&acp)}, ""
+	return memberRuntime{ACP: &acp, Generation: acpCredentialGeneration(&acp)}
 }
 
 // Ineligible returns the first requested feature a pinned ACP turn cannot
 // represent, or "" when the member may serve the request. The reason names the
 // field so the aggregate 400 tells the caller what to change.
+//
+// The feature matrix does not depend on the pinned reference: a member whose
+// reference is unusable is still evaluated here so a request that no ACP turn
+// could honor is refused with the real field name, and an otherwise valid
+// request reaches execution, where the unusable reference is reported and the
+// next member may serve.
 func (e *acpMemberExecutor) Ineligible(inbound inboundWire, member attemptMember, req orderedMemberRequest) string {
-	if member.Runtime.ACP == nil {
-		// The plan pins the runtime before eligibility; a missing pin means the
-		// member cannot be served, never that it silently degrades.
-		return "provider has no pinned ACP runtime"
-	}
 	switch inbound {
 	case inboundMessages:
 		// Story 1C: no shipping OpenCode artifact enforced a per-turn output
@@ -809,8 +826,13 @@ func acpRequestStream(req orderedMemberRequest) bool {
 // credential generation under an attempt that already passed eligibility.
 func (e *acpMemberExecutor) referenceFor(member attemptMember) (*config.ACPProviderConfig, *attemptFailure) {
 	if member.Runtime.ACP == nil {
-		return nil, &attemptFailure{Kind: failureInternal,
-			Message: fmt.Sprintf("provider %q has no pinned ACP runtime", member.Candidate.ProviderKey)}
+		kind := member.Runtime.UnusableKind
+		message := member.Runtime.Unusable
+		if message == "" {
+			kind = failureInternal
+			message = fmt.Sprintf("provider %q has no pinned ACP runtime", member.Candidate.ProviderKey)
+		}
+		return nil, &attemptFailure{Kind: kind, Message: message}
 	}
 	acp := *member.Runtime.ACP
 	acp.MCP = append([]string(nil), member.Runtime.ACP.MCP...)

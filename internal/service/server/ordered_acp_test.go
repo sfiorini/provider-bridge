@@ -1567,3 +1567,52 @@ func TestOrderedACPScopesAreCredentialGenerationScoped(t *testing.T) {
 }
 
 func boolPtr(value bool) *bool { return &value }
+
+// TestOrderedACPUnboundCredentialIsUnavailable proves an ACP reference without a
+// bound credential generation is an availability problem, not a bad request: an
+// ACP-only wrapper answers 503 with zero runner dials, and a mixed wrapper serves
+// the same request through its HTTP member instead of claiming the request was
+// invalid.
+func TestOrderedACPUnboundCredentialIsUnavailable(t *testing.T) {
+	unbound := acpProviderSpec("acp")
+	unbound.ACP = &config.ACPProviderConfig{
+		RunnerID:  "runner-1",
+		Address:   "127.0.0.1:1",
+		ProfileID: "opencode",
+		// A revoked credential clears the instance and version.
+	}
+
+	runner := &orderedFakeRunner{}
+	env := newACPEnv(t, orderedEnvConfig{
+		Providers: []orderedProviderSpec{
+			unbound,
+			{Key: "raw", Protocol: config.ProtocolOpenAIResponse, Models: []string{"m-raw"}},
+		},
+		Routes: map[string]provider.ModelRoute{
+			"acp-only": {Members: []config.RouteMember{{Provider: "acp", Model: "glm-5"}}},
+			"mixed": {Members: []config.RouteMember{
+				{Provider: "acp", Model: "glm-5"},
+				{Provider: "raw", Model: "m-raw"},
+			}},
+		},
+	}, runner)
+
+	recorder := env.doResponses(context.Background(), orderedResponsesBody("acp-only", false, map[string]any{"store": false}))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 for an unusable ACP reference (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if dials, _, _, starts := runner.snapshot(); dials != 0 || len(starts) != 0 {
+		t.Fatalf("an unbound credential reached the runner: dials=%d turns=%d", dials, len(starts))
+	}
+
+	recorder = env.doResponses(context.Background(), orderedResponsesBody("mixed", false, map[string]any{"store": false}))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("mixed status = %d, want 200 through the HTTP member (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if env.upstreams["raw"].Calls() != 1 {
+		t.Fatalf("raw HTTP calls = %d, want 1", env.upstreams["raw"].Calls())
+	}
+	if dials, _, _, starts := runner.snapshot(); dials != 0 || len(starts) != 0 {
+		t.Fatalf("the mixed wrapper dialed the unusable ACP member: dials=%d turns=%d", dials, len(starts))
+	}
+}

@@ -204,7 +204,7 @@ func (a *OpenAIAdapter) FromCoreResponse(ctx context.Context, resp *format.CoreR
 
 	// Convert Messages → Output items.
 	var output []OutputItem
-		for _, msg := range resp.Messages {
+	for _, msg := range resp.Messages {
 		if msg.Role != "assistant" {
 			continue
 		}
