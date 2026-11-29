@@ -753,6 +753,11 @@ func (s *streamConverterState) convertEvent(events chan<- format.CoreStreamEvent
 		})
 
 	case "message_delta":
+		// The stop reason is the upstream's terminal claim and is ALWAYS carried,
+		// even when the frame reports no usage (or an explicit `"usage": null`,
+		// which decodes to a nil pointer). Gating the whole event on usage made a
+		// measured-nothing turn lose its stop reason: the consumer's message_delta
+		// then had none, and the bridge classified a completed turn as truncated.
 		if ev.Usage != nil {
 			totalInput := ev.Usage.InputTokens + ev.Usage.CacheReadInputTokens
 			s.finalUsage = &format.CoreUsage{
@@ -764,12 +769,12 @@ func (s *streamConverterState) convertEvent(events chan<- format.CoreStreamEvent
 				Reported:          true,
 				Source:            format.UsageProvenanceUpstream,
 			}
-			s.emit(events, format.CoreStreamEvent{
-				Type:       format.CoreEventInProgress,
-				Usage:      s.finalUsage,
-				StopReason: ev.Delta.StopReason,
-			})
 		}
+		s.emit(events, format.CoreStreamEvent{
+			Type:       format.CoreEventInProgress,
+			Usage:      s.finalUsage,
+			StopReason: ev.Delta.StopReason,
+		})
 
 	case "message_stop":
 		s.emit(events, format.CoreStreamEvent{

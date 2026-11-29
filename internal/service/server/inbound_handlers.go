@@ -826,9 +826,32 @@ func (s *Server) writeChatSSE(
 	// delivered a finish_reason ends without it, so a client cannot mistake a
 	// failed turn for a completed one.
 	if !verdict.failed() {
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		if flusher, ok := w.(http.Flusher); ok {
+		// The marker is part of the delivered turn: if it could not be written the
+		// consumer never received the end of the stream, so the attempt is NOT a
+		// success — a rejected [DONE] write used to be discarded while the turn was
+		// still accounted (and settled) as delivered.
+		if _, err := w.Write([]byte("data: [DONE]\n\n")); err != nil {
+			slog.Default().Warn("SSE [DONE] write failed; the turn was not delivered", "error", err)
+			verdict.ClientGone = true
+		} else if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
+		}
+	}
+	// A stream that ended without an upstream finish_reason is a TRUNCATED turn,
+	// not an empty success: the consumer is told with ONE error envelope (and no
+	// [DONE]) instead of being left with a stream that merely stops.
+	if verdict.Terminal == "" && !verdict.Failed && !verdict.ClientGone {
+		message := "upstream stream ended without a finish_reason"
+		verdict.Failed = true
+		verdict.Message = message
+		envelope := chat.ChatStreamChunk{Error: &chat.ChatStreamError{Message: message, Type: "server_error"}}
+		if payload, err := json.Marshal(envelope); err == nil {
+			if _, err := w.Write([]byte("data: " + string(payload) + "\n\n")); err != nil {
+				slog.Default().Warn("SSE error envelope write failed", "error", err)
+				verdict.ClientGone = true
+			} else if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
 		}
 	}
 

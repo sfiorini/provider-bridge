@@ -107,9 +107,26 @@ type stagedAttemptWriter struct {
 	failureWritten    bool
 	failureMsg        string
 	writeErr          error
+	// sealed records that the committed stream is already a FAILURE: an invalid
+	// terminal (or a terminal belonging to another protocol) was received after
+	// the commit. Nothing may recover it into a success afterwards — a later
+	// valid terminal is not forwarded, and Finish closes the stream with ONE
+	// protocol-native failure terminal.
+	sealed bool
 	// responseID is the Responses object id the stream OPENED with. A terminal
-	// naming a different response is not this request's terminal.
+	// naming a different response is not this request's terminal, and the native
+	// failure terminal names the opened response.
 	responseID string
+	// responseModel is the model identity the stream OPENED with, echoed on the
+	// native failure terminal.
+	responseModel string
+	// lastSeqNum is the highest sequence_number the stream carried, so the native
+	// failure terminal continues the sequence instead of restarting it.
+	lastSeqNum int64
+	sawSeq     bool
+	delivered  []byte
+	completion func(delivered []byte, terminalDelivered bool)
+	finished   bool
 }
 
 // stageOutcome is the result of closing one staged attempt.
@@ -235,22 +252,30 @@ func nextSSEFrame(buf []byte) (int, bool) {
 	}
 }
 
-// settleFrameIdentity records the Responses object id a frame carries and
-// reports a terminal frame that names a DIFFERENT response than the one the
-// stream opened. The caller holds the lock.
+// settleFrameIdentity records the Responses identity and sequence a frame
+// carries and reports a terminal frame that names a DIFFERENT response than the
+// one the stream opened. A sequence_number is tracked so the native failure
+// terminal continues the stream's sequence instead of restarting it. The caller
+// holds the lock.
 func (w *stagedAttemptWriter) settleFrameIdentity(frame []byte, class frameClass) (frameClass, string) {
-	id := responsesSnapshotID(frame)
-	if id != "" {
+	snapshot := responsesSnapshot(frame)
+	if snapshot.id != "" {
 		if w.responseID == "" {
 			// The first snapshot that names a response IS the identity the
 			// stream opened with (response.created / response.in_progress).
-			w.responseID = id
-		} else if class == frameTerminalSuccess && id != w.responseID {
-			return frameTerminalInvalid, fmt.Sprintf("upstream terminal named response %q, want the opened %q", id, w.responseID)
+			w.responseID = snapshot.id
+			w.responseModel = snapshot.model
+		} else if class == frameTerminalSuccess && snapshot.id != w.responseID {
+			return frameTerminalInvalid, fmt.Sprintf("upstream terminal named response %q, want the opened %q", snapshot.id, w.responseID)
 		}
-		return class, ""
 	}
-	if class == frameTerminalSuccess && w.responseID != "" {
+	if snapshot.seq != nil {
+		w.sawSeq = true
+		if *snapshot.seq > w.lastSeqNum {
+			w.lastSeqNum = *snapshot.seq
+		}
+	}
+	if class == frameTerminalSuccess && snapshot.id == "" && w.responseID != "" {
 		// The stream opened with a response identity, so a terminal that names
 		// NO response cannot be proven to be this request's terminal.
 		return frameTerminalInvalid, fmt.Sprintf("upstream terminal carried no response id, want the opened %q", w.responseID)
@@ -281,7 +306,7 @@ func (w *stagedAttemptWriter) classifyPendingLocked() bool {
 		}
 		frame := w.pending[offset : offset+end]
 		offset += end
-		class, message := classifySSEFrame(frame)
+		class, message := classifySSEFrame(frame, w.protocol)
 		if refined, identityMessage := w.settleFrameIdentity(frame, class); refined != class {
 			class, message = refined, identityMessage
 		}
@@ -411,9 +436,14 @@ func terminateSSEFrame(frame []byte) []byte {
 // that already reported response.completed can never append response.failed, and
 // a forwarded failure never gains a second failure terminal.
 func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
-	class, message := classifySSEFrame(frame)
+	class, message := classifySSEFrame(frame, w.protocol)
 	if refined, identityMessage := w.settleFrameIdentity(frame, class); refined != class {
 		class, message = refined, identityMessage
+	}
+	if w.sealed {
+		// The stream is already a failure: a later frame (a "recovered" success
+		// terminal included) must never rewrite that verdict.
+		return nil, false
 	}
 	settled := w.terminalForwarded || w.failureWritten
 	switch class {
@@ -424,8 +454,11 @@ func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
 		w.sawTerminal = true
 		w.terminalForwarded = true
 	case frameTerminalInvalid:
-		// A malformed success terminal is never forwarded: the stream is closed
-		// by the ONE native failure terminal Finish appends.
+		// A malformed (or foreign-protocol) success terminal is never forwarded:
+		// the stream is SEALED as a failure, so no later frame can turn it back
+		// into a success, and Finish closes it with the ONE native failure
+		// terminal.
+		w.sealed = true
 		w.sawFailure = true
 		w.failureMsg = message
 		return nil, false
@@ -449,6 +482,9 @@ func (w *stagedAttemptWriter) gateFrameLocked(frame []byte) ([]byte, bool) {
 }
 
 // writeRawLocked writes bytes straight to the destination and records a failure.
+// The bytes that ACTUALLY reached the consumer are retained: a completion verdict
+// must be computed from what was delivered, never from the raw upstream copy the
+// frame gate suppressed (a duplicate terminal, a foreign frame, a raw tail).
 func (w *stagedAttemptWriter) writeRawLocked(p []byte) error {
 	if len(p) == 0 {
 		return nil
@@ -457,8 +493,20 @@ func (w *stagedAttemptWriter) writeRawLocked(p []byte) error {
 		w.writeErr = err
 		return err
 	}
+	w.delivered = append(w.delivered, p...)
 	w.flush()
 	return nil
+}
+
+// DeferCompletion registers the completion record of a managed raw passthrough.
+// It is invoked exactly once when the attempt closes, with the bytes that reached
+// the consumer and whether a validated success terminal was among them. The raw
+// passthrough must never bill or record the completion itself: the frames it
+// "wrote" may have been suppressed by the terminal gate.
+func (w *stagedAttemptWriter) DeferCompletion(fn func(delivered []byte, terminalDelivered bool)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.completion = fn
 }
 
 // flush flushes the destination when it supports it.
@@ -492,8 +540,40 @@ func (w *stagedAttemptWriter) clientGoneOutcome(err error) stageOutcome {
 // that reached no terminal is closed with ONE protocol-native failure terminal.
 func (w *stagedAttemptWriter) Finish() stageOutcome {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	if w.finished {
+		w.mu.Unlock()
+		return stageOutcome{Committed: w.committed}
+	}
+	w.finished = true
+	outcome := w.finishLocked()
+	terminalDelivered := w.terminalDeliveredLocked(outcome)
+	completion := w.completion
+	w.completion = nil
+	delivered := append([]byte(nil), w.delivered...)
+	w.mu.Unlock()
+	if completion != nil {
+		// Outside the lock: completion accounting prices the turn and runs plugin
+		// hooks, and nothing it does may re-enter this writer.
+		completion(delivered, terminalDelivered)
+	}
+	return outcome
+}
 
+// terminalDeliveredLocked reports whether the consumer actually received a
+// validated success terminal for this attempt.
+func (w *stagedAttemptWriter) terminalDeliveredLocked(outcome stageOutcome) bool {
+	if !outcome.Committed || outcome.Failure != nil || w.writeErr != nil {
+		return false
+	}
+	if w.protocol != stageResponsesSSE {
+		// A buffered body IS the terminal: it was committed whole.
+		return true
+	}
+	return w.terminalForwarded && !w.sealed
+}
+
+// finishLocked closes the attempt. The caller holds the lock.
+func (w *stagedAttemptWriter) finishLocked() stageOutcome {
 	if w.writeErr != nil {
 		return w.clientGoneOutcome(w.writeErr)
 	}
@@ -570,12 +650,17 @@ func (w *stagedAttemptWriter) classifyFinalTailLocked() {
 		return
 	}
 	tail := w.pending[offset:]
-	class, message := classifySSEFrame(tail)
+	class, message := classifySSEFrame(tail, w.protocol)
 	if refined, identityMessage := w.settleFrameIdentity(tail, class); refined != class {
 		class, message = refined, identityMessage
 	}
 	switch class {
 	case frameFailure, frameTerminalInvalid:
+		if w.committed && class == frameTerminalInvalid {
+			// The stream already committed content: an invalid terminal seals it
+			// as a failure and can never be recovered into a success.
+			w.sealed = true
+		}
 		w.sawFailure = true
 		w.failureMsg = message
 	case frameTerminalSuccess, frameSemantic:
@@ -611,6 +696,20 @@ func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 		}
 		return stageOutcome{Committed: true, Rendered: true,
 			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
+	case w.sawFailure:
+		// A malformed or foreign-protocol terminal sealed this stream as a
+		// failure. It is never recoverable into a success — not even by a later
+		// valid terminal — so the consumer is told with ONE typed failure
+		// terminal instead of being left with content and no verdict.
+		message := w.failureMsg
+		if message == "" {
+			message = "upstream produced an invalid terminal"
+		}
+		if err := w.emitFailureTerminalLocked(message); err != nil {
+			return w.clientGoneOutcome(err)
+		}
+		return stageOutcome{Committed: true, Rendered: true,
+			Failure: &attemptFailure{Kind: failureTransient, Message: message}}
 	case w.sawTerminal:
 		// A validated terminal was classified but never forwarded. The client
 		// cannot be left believing the turn ended, so it is closed like any other
@@ -635,27 +734,56 @@ func (w *stagedAttemptWriter) finishCommittedLocked() stageOutcome {
 // committed stream whose upstream produced none. It goes through the same frame
 // transform as the rest of the stream, so a public wrapper ID is preserved.
 func (w *stagedAttemptWriter) emitFailureTerminalLocked(message string) error {
-	frame := []byte("event: response.failed\ndata: " + string(mustFailureFrame(message)) + "\n\n")
+	sequence := int64(-1)
+	if w.sawSeq {
+		sequence = w.lastSeqNum + 1
+		w.lastSeqNum = sequence
+	}
+	frame := []byte("event: response.failed\ndata: " +
+		string(responsesFailureFrame(w.responseID, w.responseModel, sequence, message)) + "\n\n")
 	if w.transform != nil {
 		frame = w.transform(frame)
 	}
 	return w.writeRawLocked(frame)
 }
 
-// mustFailureFrame encodes the response.failed payload.
-func mustFailureFrame(message string) []byte {
-	payload, err := json.Marshal(map[string]any{
-		"type": "response.failed",
-		"response": map[string]any{
-			"status": "failed",
-			"error": map[string]any{
-				"code":    "upstream_error",
-				"message": message,
-			},
+// responsesFailureFrame encodes ONE protocol-native response.failed event.
+//
+// A Responses client parses a typed event, not a status code: an event carrying
+// only `{"type":"response.failed","error":…}` is undecodable by a strict client
+// and loses the identity of the response it terminates. The frame therefore
+// carries the sequence_number that continues the stream, and a Response object
+// with the id the stream OPENED with, the "response" object type, an EMPTY output
+// array (the items that were not delivered) and the error object.
+//
+// sequence < 0 means the stream never carried a sequence number, so none is
+// fabricated.
+func responsesFailureFrame(id, model string, sequence int64, message string) []byte {
+	response := map[string]any{
+		"object": "response",
+		"status": "failed",
+		"output": []any{},
+		"error": map[string]any{
+			"code":    "upstream_error",
+			"message": message,
 		},
-	})
+	}
+	if id != "" {
+		response["id"] = id
+	}
+	if model != "" {
+		response["model"] = model
+	}
+	event := map[string]any{
+		"type":     "response.failed",
+		"response": response,
+	}
+	if sequence >= 0 {
+		event["sequence_number"] = sequence
+	}
+	payload, err := json.Marshal(event)
 	if err != nil {
-		return []byte(`{"type":"response.failed"}`)
+		return []byte(`{"type":"response.failed","response":{"object":"response","status":"failed","output":[]}}`)
 	}
 	return payload
 }
@@ -700,16 +828,38 @@ type sseFrameProbe struct {
 	// stream on a frame that proves nothing.
 	Response *struct {
 		ID     string `json:"id"`
+		Model  string `json:"model"`
 		Status string `json:"status"`
 		Error  *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	} `json:"response"`
+	// SequenceNumber orders the events of one Responses stream. A native failure
+	// terminal the bridge appends must continue the sequence, not restart it.
+	SequenceNumber *int64 `json:"sequence_number"`
 }
 
 // classifySSEFrame classifies one complete SSE frame (including its trailing
-// blank line).
-func classifySSEFrame(frame []byte) (frameClass, string) {
+// blank line) for the wire the writer is staging.
+//
+// The classifier is PROTOCOL-SPECIFIC. A managed Responses stream used to be
+// classified by shape alone, so a Chat Completions finish chunk, a `[DONE]`
+// marker or an Anthropic `message_stop` was accepted as a successful Responses
+// terminal: the consumer received a "success" it cannot decode, and the attempt
+// settled as delivered. Only the events the Responses wire itself defines can
+// terminate (or carry) a Responses stream.
+func classifySSEFrame(frame []byte, protocol stageProtocol) (frameClass, string) {
+	switch protocol {
+	case stageJSONBody:
+		// A buffered body is classified by its HTTP status in Finish.
+		return frameSemantic, ""
+	default:
+		return classifyResponsesSSEFrame(frame)
+	}
+}
+
+// classifyResponsesSSEFrame classifies one frame of a Responses event stream.
+func classifyResponsesSSEFrame(frame []byte) (frameClass, string) {
 	payload, eventName := ssePayload(frame)
 	if len(payload) == 0 {
 		return frameLifecycle, ""
@@ -728,55 +878,101 @@ func classifySSEFrame(frame []byte) (frameClass, string) {
 		// content, and never retry after forwarding it.
 		return frameSemantic, ""
 	}
-	if eventName == "error" || probe.Type == "error" || probe.Type == "response.failed" {
+	eventType := probe.Type
+	if eventType == "" {
+		// Some gateways carry the type only in the SSE `event:` line.
+		eventType = eventName
+	}
+	// A frame whose shape belongs to another wire protocol is foreign here.
+	if class, message, foreign := classifyForeignFrame(payload, &probe, eventType); foreign {
+		return class, message
+	}
+	if eventType == "response.failed" {
+		message := "upstream reported an error"
+		if probe.Error != nil && probe.Error.Message != "" {
+			message = probe.Error.Message
+		}
+		if probe.Response != nil && probe.Response.Error != nil && probe.Response.Error.Message != "" {
+			message = probe.Response.Error.Message
+		}
+		return frameFailure, message
+	}
+	if eventName == "error" || probe.Type == "error" {
 		message := "upstream reported an error"
 		if probe.Error != nil && probe.Error.Message != "" {
 			message = probe.Error.Message
 		}
 		return frameFailure, message
 	}
-	if strings.Contains(string(payload), "\"choices\"") {
-		return classifyChatChunk(&probe)
-	}
 
-	switch probe.Type {
-	case "ping":
-		return frameLifecycle, ""
+	switch eventType {
 	case "response.created", "response.in_progress",
 		"response.output_item.added", "response.content_part.added",
 		"response.reasoning_summary_part.added":
 		return frameLifecycle, ""
-	case "response.completed", "response.incomplete", "message_stop", "message_delta":
-		if probe.Type == "response.completed" || probe.Type == "response.incomplete" {
-			if message, ok := validateResponsesTerminal(&probe, probe.Type); !ok {
-				return frameTerminalInvalid, message
-			}
+	case "response.completed", "response.incomplete":
+		if message, ok := validateResponsesTerminal(&probe, eventType); !ok {
+			return frameTerminalInvalid, message
 		}
 		return frameTerminalSuccess, ""
-	case "message_start", "content_block_start":
-		if contentBlockHasPayload(&probe) {
-			return frameSemantic, ""
-		}
-		return frameLifecycle, ""
-	case "content_block_delta":
-		if deltaHasPayload(probe.Delta) {
-			return frameSemantic, ""
-		}
-		return frameLifecycle, ""
 	case "response.output_text.delta", "response.function_call_arguments.delta",
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if deltaHasPayload(probe.Delta) {
 			return frameSemantic, ""
 		}
 		return frameLifecycle, ""
-	case "content_block_stop", "response.output_item.done", "response.content_part.done",
+	case "response.output_item.done", "response.content_part.done",
 		"response.output_text.done", "response.function_call_arguments.done",
 		"response.reasoning_summary_text.done", "response.reasoning_summary_part.done":
+		return frameSemantic, ""
+	case "":
+		// No type at all: an unknown shape. Treat it as semantic (the client
+		// already has part of the answer) rather than guessing a protocol.
 		return frameSemantic, ""
 	}
 	// Unknown frames are semantic: forwarding them means the client already has
 	// part of the response, so the attempt must commit rather than fall back.
 	return frameSemantic, ""
+}
+
+// classifyForeignFrame reports whether a frame carries a shape from another wire
+// protocol (Chat Completions or Anthropic Messages). Its TERMINALS are rejected:
+// a foreign terminal must never settle a Responses attempt as a success. Foreign
+// content frames stay semantic (the bytes are on the wire, so the attempt may
+// commit but must not claim a success terminal it did not receive).
+func classifyForeignFrame(payload []byte, probe *sseFrameProbe, eventType string) (frameClass, string, bool) {
+	if strings.HasPrefix(eventType, "response.") {
+		// A Responses event that merely nests a "choices"-looking field is not a
+		// foreign frame; the protocol name decides, not a substring.
+		return frameLifecycle, "", false
+	}
+	if strings.Contains(string(payload), `"choices"`) {
+		class, message := classifyChatChunk(probe)
+		if class == frameTerminalSuccess {
+			return frameTerminalInvalid, "upstream carried a Chat Completions terminal on a Responses wire: " + messageOr(message, "foreign terminal"), true
+		}
+		return class, "", true
+	}
+	switch eventType {
+	case "message_start", "content_block_start", "content_block_delta",
+		"content_block_stop", "ping":
+		// Anthropic Messages lifecycle/content: semantic, never a terminal.
+		if contentBlockHasPayload(probe) || deltaHasPayload(probe.Delta) || eventType == "content_block_stop" {
+			return frameSemantic, "", true
+		}
+		return frameLifecycle, "", true
+	case "message_delta", "message_stop":
+		return frameTerminalInvalid, "upstream carried an Anthropic Messages terminal (" + eventType + ") on a Responses wire", true
+	}
+	return frameLifecycle, "", false
+}
+
+// messageOr returns message, or fallback when it is empty.
+func messageOr(message, fallback string) string {
+	if strings.TrimSpace(message) == "" {
+		return fallback
+	}
+	return message
 }
 
 // validateResponsesTerminal checks that a Responses terminal payload is the
@@ -802,21 +998,36 @@ func validateResponsesTerminal(probe *sseFrameProbe, eventType string) (string, 
 	return "", true
 }
 
-// responsesSnapshotID returns the Responses object id a frame carries, if any.
-func responsesSnapshotID(frame []byte) string {
+// responsesFrameIdentity is the Responses identity one frame carries, if any.
+type responsesFrameIdentity struct {
+	id    string
+	model string
+	seq   *int64
+}
+
+// responsesSnapshot reads the response id, model and sequence_number a frame
+// carries.
+func responsesSnapshot(frame []byte) responsesFrameIdentity {
 	payload, _ := ssePayload(frame)
 	if len(payload) == 0 {
-		return ""
+		return responsesFrameIdentity{}
 	}
 	var probe struct {
 		Response *struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			Model string `json:"model"`
 		} `json:"response"`
+		SequenceNumber *int64 `json:"sequence_number"`
 	}
-	if err := json.Unmarshal(payload, &probe); err != nil || probe.Response == nil {
-		return ""
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return responsesFrameIdentity{}
 	}
-	return strings.TrimSpace(probe.Response.ID)
+	snapshot := responsesFrameIdentity{seq: probe.SequenceNumber}
+	if probe.Response != nil {
+		snapshot.id = strings.TrimSpace(probe.Response.ID)
+		snapshot.model = strings.TrimSpace(probe.Response.Model)
+	}
+	return snapshot
 }
 
 // classifyChatChunk classifies a Chat Completions chunk.
@@ -1197,23 +1408,14 @@ func drainCoreEvents(events <-chan format.CoreStreamEvent) {
 	}()
 }
 
-// writePostCommitFailure emits a protocol-native failure terminal for a staged
-// Responses attempt whose upstream died after commit.
-func writePostCommitFailure(w http.ResponseWriter, message string) {
-	payload, err := json.Marshal(map[string]any{
-		"type": "response.failed",
-		"response": map[string]any{
-			"status": "failed",
-			"error": map[string]any{
-				"code":    "upstream_error",
-				"message": message,
-			},
-		},
-	})
-	if err != nil {
-		return
-	}
-	_, _ = io.WriteString(w, "event: response.failed\ndata: "+string(payload)+"\n\n")
+// writePostCommitFailure emits ONE typed protocol-native failure terminal for a
+// committed Responses attempt whose upstream died after the commit. The event is
+// typed like the Responses API (see responsesFailureFrame): a client parses the
+// event, so it must carry the sequence number that continues the stream and the
+// id/model of the response it terminates. sequence < 0 emits no sequence number.
+func writePostCommitFailure(w http.ResponseWriter, id, model string, sequence int64, message string) {
+	frame := responsesFailureFrame(id, model, sequence, message)
+	_, _ = io.WriteString(w, "event: response.failed\ndata: "+string(frame)+"\n\n")
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}

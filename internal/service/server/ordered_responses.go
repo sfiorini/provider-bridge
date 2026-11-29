@@ -213,7 +213,7 @@ func (s *Server) renderACPResponses(
 	outcome.CoreEvents = teeCoreUsage(outcome.CoreEvents, outcome)
 	streamAny, err := clientStream.FromCoreStream(ctx, coreReq, outcome.CoreEvents)
 	if err != nil {
-		writePostCommitFailure(w, "response rendering failed")
+		writePostCommitFailure(w, "", req.Model, -1, "response rendering failed")
 		settlement.Fail(&attemptFailure{Kind: failureTransient, Message: "response rendering failed"})
 		record.Error = traceError("acp_from_core_stream", err)
 		s.writeTrace(record)
@@ -221,7 +221,7 @@ func (s *Server) renderACPResponses(
 	}
 	stream, ok := streamAny.(*openai.OpenAIStreamResult)
 	if !ok {
-		writePostCommitFailure(w, "response rendering failed")
+		writePostCommitFailure(w, "", req.Model, -1, "response rendering failed")
 		settlement.Fail(&attemptFailure{Kind: failureTransient, Message: "response rendering failed"})
 		record.Error = traceError("acp_stream_type", fmt.Errorf("unexpected stream result type %T", streamAny))
 		s.writeTrace(record)
@@ -238,6 +238,10 @@ func (s *Server) renderACPResponses(
 	// late response.failed contradict a response.completed the consumer already
 	// received (and would bill a delivered answer as a failure).
 	openedID := ""
+	openedModel := ""
+	// openedSeq is the highest sequence_number the stream carried, so a native
+	// failure terminal continues the sequence instead of restarting it.
+	openedSeq := int64(-1)
 	terminal := ""
 	// clientGone records that the destination rejected a write: a downstream
 	// disconnect must never penalize member health.
@@ -252,6 +256,12 @@ func (s *Server) renderACPResponses(
 			if id := strings.TrimSpace(lifecycle.Response.ID); id != "" && openedID == "" {
 				openedID = id
 			}
+			if model := strings.TrimSpace(lifecycle.Response.Model); model != "" && openedModel == "" {
+				openedModel = model
+			}
+			if lifecycle.SequenceNumber >= 0 && lifecycle.SequenceNumber > openedSeq {
+				openedSeq = lifecycle.SequenceNumber
+			}
 		}
 		terminalEvent := event.Event == "response.completed" ||
 			event.Event == "response.incomplete" || event.Event == "response.failed"
@@ -265,7 +275,7 @@ func (s *Server) renderACPResponses(
 			// is never forwarded, and the stream is closed with ONE native failure.
 			if message, ok := validateResponsesLifecycle(event.Event, finalResponse, openedID); !ok {
 				settlement.Fail(&attemptFailure{Kind: failureTransient, Message: message})
-				writePostCommitFailure(w, message)
+				writePostCommitFailure(w, openedID, openedModelOrDefault(openedModel, req.Model), failureSequence(openedSeq), message)
 				drainResponsesStream(stream)
 				record.Error = map[string]string{"stage": "acp_terminal", "message": message}
 				s.writeTrace(record)
@@ -519,4 +529,23 @@ func drainResponsesStream(stream *openai.OpenAIStreamResult) {
 		for range stream.Chan() {
 		}
 	}()
+}
+
+// failureSequence returns the sequence number a native failure terminal appends:
+// one past the last event the stream carried, or -1 when it carried none (the
+// failure frame then omits the field instead of fabricating a sequence).
+func failureSequence(last int64) int64 {
+	if last < 0 {
+		return -1
+	}
+	return last + 1
+}
+
+// openedModelOrDefault returns the model the stream opened with, falling back to
+// the requested public model.
+func openedModelOrDefault(opened, fallback string) string {
+	if strings.TrimSpace(opened) != "" {
+		return opened
+	}
+	return fallback
 }

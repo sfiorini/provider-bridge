@@ -329,6 +329,13 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 		var finalUsage *format.CoreUsage
 		var lastModel string
 		var seenCompletion bool
+		// sawFinish records that the UPSTREAM itself ended the turn: a chunk
+		// carried a non-empty finish_reason. It is the only evidence that the
+		// stream is complete. An upstream whose body simply ends is a TRUNCATED
+		// turn: synthesizing a completion for it would report a cut-off answer as
+		// a success, and every consumer (and the bridge's own accounting) would
+		// believe it.
+		var sawFinish bool
 
 		emit := func(ev format.CoreStreamEvent) {
 			seqNum++
@@ -351,8 +358,21 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 				}
 				bufMu.Unlock()
 				if !ok {
-					// Channel closed — emit completion if not already done.
+					// Channel closed: the upstream stream ENDED. A completed turn
+					// needs the upstream's own finish_reason; EOF without one is a
+					// truncated generation and must fail instead of being reported
+					// as a completion the upstream never claimed.
 					if !seenCompletion {
+						if !sawFinish {
+							emit(format.CoreStreamEvent{
+								Type: format.CoreEventFailed,
+								Error: &format.CoreError{
+									Type:    "upstream_error",
+									Message: "upstream chat stream ended without a finish_reason",
+								},
+							})
+							return
+						}
 						if finalUsage != nil {
 							emit(format.CoreStreamEvent{
 								Type:   format.CoreEventCompleted,
@@ -534,8 +554,10 @@ func (a *ChatProviderAdapter) ToCoreStreamWithRequest(ctx context.Context, req *
 						}
 					}
 
-					// Emit content_block.done when finish_reason is set.
+					// Emit content_block.done when finish_reason is set. It is also
+					// the upstream's own terminal claim.
 					if sc.FinishReason != "" {
+						sawFinish = true
 						stopReason := a.mapFinishReason(sc.FinishReason)
 						if state.hasReasoning {
 							emit(format.CoreStreamEvent{

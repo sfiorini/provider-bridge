@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -643,6 +644,13 @@ candidateLoop:
 		usageEnabled := upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode <= 299 && (server.stats != nil || server.pluginRegistry != nil)
 		shouldCapture := traceEnabled || usageEnabled
 
+		// A MANAGED attempt's writer gates the frames: some of the bytes this
+		// passthrough "wrote" (a duplicate terminal, a foreign frame, a raw tail)
+		// never reached the consumer. Completion accounting for it is therefore
+		// handed to the writer, which prices only a validated, DELIVERED terminal
+		// parsed from the frames it actually forwarded.
+		managed, managedAttempt := writer.(*stagedAttemptWriter)
+
 		var captured bytes.Buffer
 		target := io.Writer(writer)
 		if shouldCapture {
@@ -655,8 +663,17 @@ candidateLoop:
 		}
 
 		if traceEnabled {
+			// The trace records the UPSTREAM wire (what the provider sent), which
+			// is diagnostic evidence, not a billing source.
 			record.OpenAIResponse = mbtrace.RawJSONOrString(captured.Bytes())
 			server.writeTrace(record)
+		}
+
+		if managedAttempt {
+			server.deferManagedRawCompletion(managed, request.Context(), responsesRequest.Model, actualModel,
+				providerKey, proxyStart, pm, responsesRequest.Stream)
+			record.Model = fmt.Sprintf("%s (%s)", responsesRequest.Model, providerKey)
+			return
 		}
 
 		// Capture usage for metrics recording.
@@ -708,4 +725,50 @@ candidateLoop:
 	if hookErr == "" {
 		hookErr = fmt.Sprintf("all %d candidates failed: %v", len(openaiCandidates), lastErr)
 	}
+}
+
+// deferManagedRawCompletion hands a managed raw passthrough's completion record to
+// the staging writer that owns the consumer wire. The record is emitted when the
+// attempt closes, from the frames the terminal gate actually DELIVERED:
+//
+//   - a validated success terminal was delivered → bill the usage those delivered
+//     frames carry (parsed with the shared SSE reader, so CRLF framing is read);
+//   - no delivered terminal → the turn is an ERROR completion and nothing is
+//     billed, however much usage an upstream frame the gate suppressed carried.
+func (server *Server) deferManagedRawCompletion(
+	stage *stagedAttemptWriter,
+	ctx context.Context,
+	model, actualModel, providerKey string,
+	start time.Time,
+	pm *provider.ProviderManager,
+	stream bool,
+) {
+	if stage == nil {
+		return
+	}
+	stage.DeferCompletion(func(delivered []byte, terminalDelivered bool) {
+		var billingUsage stats.BillingUsage
+		var metricTelemetry plugin.RequestUsage
+		status, errMsg := "success", ""
+		if !terminalDelivered {
+			status = "error"
+			errMsg = "the consumer received no validated success terminal"
+		} else if u, raw, source, ok := openAIUsageFromResponse(delivered, stream); ok {
+			billingUsage = u.BillingUsage()
+			metricTelemetry = usageFromStats(config.ProtocolOpenAIResponse, source, u, raw)
+			if server.stats != nil {
+				server.stats.RecordBilling(model, actualModel, billingUsage)
+				logBillingUsageLine(model, actualModel, billingUsage, server.stats)
+			}
+		}
+		if metricTelemetry.Protocol == "" {
+			metricTelemetry = zeroUsage(config.ProtocolOpenAIResponse, "none")
+		}
+		cost := float64(0)
+		if server.stats != nil && terminalDelivered {
+			cost = computeCostWithProviderPricing(pm, server.stats, model, actualModel, providerKey, billingUsage)
+		}
+		server.onRequestCompletedFor(ctx, model, actualModel, providerKey, start,
+			metricTelemetry, cost, status, errMsg)
+	})
 }

@@ -130,8 +130,11 @@ func TestToCoreStreamArrayFormDelta(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
 		t.Fatalf("unmarshal error: %v", err)
 	}
-	src := make(chan ChatStreamChunk, 1)
+	src := make(chan ChatStreamChunk, 2)
 	src <- chunk
+	// The upstream's own terminal claim: without a finish_reason the adapter
+	// reports a truncated stream, which is not what this test is about.
+	src <- ChatStreamChunk{Choices: []StreamChoice{{Index: 0, Delta: Delta{}, FinishReason: "stop"}}}
 	close(src)
 
 	adapter := NewChatProviderAdapter(0, nil, format.CorePluginHooks{})

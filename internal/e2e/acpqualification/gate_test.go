@@ -855,3 +855,127 @@ func TestWireGateCaptureLoaderKeepsUnattributedAttempts(t *testing.T) {
 		t.Fatalf("attribution inference is wrong: %+v", captures)
 	}
 }
+
+// TestWireGateZeroEgressCountsUnresolvedAttempts proves the zero-egress half of
+// the gate counts attempts it cannot attribute. "No correlated attempt" is not the
+// same as "no attempt": an unattributable line (a lost correlation marker, an
+// unparseable model) could be this request's own egress, and a line that carries
+// the request's id but no parseable model is PROOF the request reached the
+// upstream. Accepting either as "zero egress" would let a rejected request
+// dispatch agent work invisibly.
+func TestWireGateZeroEgressCountsUnresolvedAttempts(t *testing.T) {
+	attributed := true
+	unattributed := false
+	h := &acpWireHarness{t: t, cfg: wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}}
+	record := acpWireCase{Name: "messages/acp-only", Endpoint: "/v1/messages", Model: "qualified",
+		RequestID: "qual-aaaa", ExpectNoTurn: true, Status: http.StatusBadRequest}
+
+	// A completely unattributable attempt: no request id at all.
+	h.expectFailure("an unattributable attempt passed a zero-egress case", func(n *acpWireHarness) {
+		n.requireNoDispatch(n.cfg, record, nil, []upstreamCapture{
+			{Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true},
+		})
+	})
+
+	// This request's own id with an unparseable model: the producer recorded
+	// attributed:false, but the line still names this request.
+	h.expectFailure("a matching id with an unparseable model passed a zero-egress case", func(n *acpWireHarness) {
+		n.requireNoDispatch(n.cfg, record, nil, []upstreamCapture{
+			{RequestID: "qual-aaaa", Provider: "opencode-go", Path: "/messages", Status: 200, Served: true, Attributed: &unattributed},
+		})
+	})
+
+	// Unattributed lines for OTHER requests are still evidence of egress that this
+	// case cannot rule out.
+	h.expectFailure("an unattributed attempt beside another case's evidence passed a zero-egress case", func(n *acpWireHarness) {
+		n.requireNoDispatch(n.cfg, record, nil, []upstreamCapture{
+			{RequestID: "qual-bbbb", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+			{Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true},
+		})
+	})
+
+	// The negative control: only another case's attributed evidence.
+	h.requireNoDispatch(h.cfg, record, nil, []upstreamCapture{
+		{RequestID: "qual-bbbb", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+	})
+}
+
+// TestWireGateUnresolvedServedAttemptIsRejectedPerCase proves a served case
+// cannot ignore its own unresolved egress: an attempt carrying the request's id
+// but no parseable model proves the request reached the upstream, so the case's
+// generation evidence is unresolved — not absent, and never silently accepted.
+func TestWireGateUnresolvedServedAttemptIsRejectedPerCase(t *testing.T) {
+	unattributed := false
+	attributed := true
+	cfg := wiresEnv{Wrapper: "qualified", ModelOption: "opencode-go/glm-5"}
+	h := &acpWireHarness{t: t, cfg: cfg}
+	record := acpWireCase{Name: "responses/wrapper", Endpoint: "/v1/responses", Model: "qualified",
+		RequestID: "qual-aaaa", Status: http.StatusOK}
+	entry := &turnEvidence{Dispatch: bridgeTurnLine{
+		Msg: "acp turn dispatch", RequestID: "qual-aaaa", TurnID: "turn-1",
+		RunnerID: "runner-1", ProfileID: "opencode", InstanceID: "inst-1",
+		CredentialVersion: 3, CredentialGeneration: "gen-3", ModelOption: "opencode-go/glm-5",
+	}}
+	h.expectFailure("an unresolved attempt for the request satisfied a served requirement", func(n *acpWireHarness) {
+		n.requireUpstreamCapture(cfg, record, entry, []upstreamCapture{
+			// The request's own egress, model unparseable: never evidence of a
+			// served generation.
+			{RequestID: "qual-aaaa", Provider: "opencode-go", Path: "/messages", Status: 200, Served: true, Attributed: &unattributed},
+			// Another request's served generation: not evidence for this one.
+			{RequestID: "qual-bbbb", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+		}, 1)
+	})
+
+	// The control: a resolved served generation for this request satisfies it.
+	h.requireUpstreamCapture(cfg, record, entry, []upstreamCapture{
+		{RequestID: "qual-aaaa", Provider: "opencode-go", Model: "glm-5", Path: "/messages", Status: 200, Served: true, Attributed: &attributed},
+	}, 1)
+}
+
+// TestWireGateCaptureLoaderRejectsContradictoryAttribution proves the loader
+// checks the producer's attribution FLAG against its identity fields. The old
+// check compared an inferred verdict against the fields it was derived from, so it
+// could never fail.
+func TestWireGateCaptureLoaderRejectsContradictoryAttribution(t *testing.T) {
+	// Claiming attribution without a request id or model.
+	contradictory := writeTempCapture(t,
+		`{"request_id":"qual-1","provider":"opencode-go","path":"/messages","status":200,"served":true,"attributed":true}`,
+	)
+	if reason := captureLoadFailure(t, contradictory); !strings.Contains(reason, "contradicts its attribution") {
+		t.Fatalf("a line claiming attribution without an identity was accepted: %q", reason)
+	}
+
+	// Claiming to be unattributable while carrying a complete identity pair.
+	contradictory = writeTempCapture(t,
+		`{"request_id":"qual-1","provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true,"attributed":false}`,
+	)
+	if reason := captureLoadFailure(t, contradictory); !strings.Contains(reason, "contradicts its attribution") {
+		t.Fatalf("a line denying an attribution it carries was accepted: %q", reason)
+	}
+
+	// A consistent unattributed line is kept: it proves egress.
+	consistent := writeTempCapture(t,
+		`{"provider":"opencode-go","model":"glm-5","path":"/messages","status":200,"served":true,"attributed":false,"error":"no correlation marker in the request body"}`,
+	)
+	if captures := loadUpstreamCaptures(t, consistent); len(captures) != 1 {
+		t.Fatalf("a consistent unattributed attempt was dropped: %+v", captures)
+	}
+}
+
+// captureLoadFailure reports the loader's rejection reason, or "" when it accepted
+// the file.
+func captureLoadFailure(t gateT, path string) string {
+	t.Helper()
+	recorder := &failureRecorder{}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if _, ok := recovered.(fatalfSentinel); !ok {
+					panic(recovered)
+				}
+			}
+		}()
+		loadUpstreamCaptures(recorder, path)
+	}()
+	return recorder.message
+}

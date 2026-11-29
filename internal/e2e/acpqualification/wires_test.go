@@ -1794,6 +1794,24 @@ func (c upstreamCapture) attributedAttempt() bool {
 	return c.RequestID != "" && c.Model != ""
 }
 
+// attemptForRequest reports whether this attempt's egress could belong to the
+// recorded request. A matching request id is enough: a producer that recovered the
+// correlation marker but could not parse the model records `attributed:false`
+// WITH the id, and that line still proves THIS request reached the upstream. It is
+// therefore never evidence a served generation, and it must never be silently
+// ignored when a case claims the upstream was untouched.
+func (c upstreamCapture) attemptForRequest(requestID string) bool {
+	return requestID != "" && c.RequestID == requestID
+}
+
+// unresolvedAttempt reports an attempt with NO request id at all. It proves egress
+// happened, but it cannot be excluded from ANY case: a lost marker leaves nothing
+// to tell which request it belongs to. A case that claims zero egress must
+// therefore treat such a line as unresolved rather than absent.
+func (c upstreamCapture) unresolvedAttempt() bool {
+	return c.RequestID == ""
+}
+
 // served reports whether this attempt produced an answer. A producer that predates
 // the status field recorded only served generations.
 func (c upstreamCapture) servedGeneration() bool {
@@ -1829,9 +1847,21 @@ func loadUpstreamCaptures(t gateT, path string) []upstreamCapture {
 		if entry.Path != "" && !generationPath(entry.Path) {
 			t.Fatalf("upstream capture line %q names the non-generating path %q: it cannot evidence a generation", line, entry.Path)
 		}
-		// An ATTRIBUTED line must name the request and the model it claims;
-		// an unattributed one is kept (it proves egress happened) but can never
-		// evidence a request.
+		// The producer's attribution FLAG and its identity FIELDS must agree.
+		// Checking the inferred verdict against the fields could never fail (the
+		// verdict is derived FROM them); checking the claimed flag is what catches a
+		// producer that says "attributed" while leaving the identity empty, or
+		// "unattributed" while carrying a complete id/model pair.
+		if entry.Attributed != nil {
+			complete := entry.RequestID != "" && entry.Model != ""
+			if *entry.Attributed != complete {
+				t.Fatalf("upstream capture line %q contradicts its attribution: attributed=%v but request_id=%q model=%q",
+					line, *entry.Attributed, entry.RequestID, entry.Model)
+			}
+		}
+		// A line that INFERS attribution still has to name both halves; an
+		// unattributed one is kept (it proves egress happened) but can never evidence
+		// a request.
 		if entry.attributedAttempt() && (entry.RequestID == "" || entry.Model == "") {
 			t.Fatalf("upstream capture line %q claims attribution without a request_id/model", line)
 		}
@@ -1967,15 +1997,23 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 	if minGenerations < 1 {
 		minGenerations = 1
 	}
-	var mine, served, rejected []upstreamCapture
+	var mine, served, rejected, unresolved []upstreamCapture
 	for _, capture := range captures {
-		if !capture.attributedAttempt() || capture.RequestID != record.RequestID {
+		// A matching request id is this request's egress even when the producer
+		// could not parse the model. Such a line can never evidence a SUCCESSFUL
+		// generation, but it must never be dropped either: it is the difference
+		// between "no evidence for this request" and "this request reached the
+		// upstream and we could not read what it asked for".
+		if !capture.attemptForRequest(record.RequestID) {
 			continue
 		}
 		mine = append(mine, capture)
-		if capture.servedGeneration() {
+		switch {
+		case !capture.attributedAttempt():
+			unresolved = append(unresolved, capture)
+		case capture.servedGeneration():
 			served = append(served, capture)
-		} else {
+		default:
 			rejected = append(rejected, capture)
 		}
 	}
@@ -1986,6 +2024,15 @@ func (h *acpWireHarness) requireUpstreamCapture(cfg wiresEnv, record acpWireCase
 				record.Name, record.Model, len(mine), upstreamAttemptDetail(mine))
 		}
 		return
+	}
+	if len(unresolved) != 0 {
+		// An attempt that carries this request's id but no parseable model is
+		// UNRESOLVED for this case: it proves the request reached the upstream, and
+		// the gate cannot accept it as a served generation nor pretend it did not
+		// happen.
+		h.t.Fatalf("%s (model=%q) made %d upstream attempt(s) that cannot be resolved to a provider/model "+
+			"(%s): the request reached the upstream, so its generation evidence is unresolved rather than absent",
+			record.Name, record.Model, len(unresolved), upstreamAttemptDetail(unresolved))
 	}
 	if len(served) < minGenerations {
 		// An attempt the producer could not attribute is NOT evidence for this
@@ -2029,7 +2076,29 @@ func (h *acpWireHarness) requireNoDispatch(cfg wiresEnv, record acpWireCase, tur
 		h.t.Fatalf("%s was expected to start NO agent turn, but %d turn(s) carried its request id: %v",
 			record.Name, len(turns), turnAttributionHint(record, turns))
 	}
+	// Zero egress needs BOTH halves. requireUpstreamCapture proves that no attempt
+	// carries THIS request's id, but an attempt with no id at all cannot be
+	// excluded from this case: its correlation marker may have been lost, so it
+	// could be this request's egress. Counting it is the only honest verdict.
+	unresolved := unresolvedAttempts(captures)
+	if len(unresolved) != 0 {
+		h.t.Fatalf("%s was expected to leave ZERO upstream attempts, but the capture holds %d attempt(s) that "+
+			"cannot be attributed to any request (%s): an unattributable attempt cannot be excluded from this case",
+			record.Name, len(unresolved), upstreamAttemptDetail(unresolved))
+	}
 	h.requireUpstreamCapture(cfg, record, nil, captures, 0)
+}
+
+// unresolvedAttempts returns the recorded attempts with no request id. They prove
+// egress happened and cannot be assigned to any single case.
+func unresolvedAttempts(captures []upstreamCapture) []upstreamCapture {
+	var unresolved []upstreamCapture
+	for _, capture := range captures {
+		if capture.unresolvedAttempt() {
+			unresolved = append(unresolved, capture)
+		}
+	}
+	return unresolved
 }
 
 // unattributedAttempts counts the recorded attempts that could not be tied to any

@@ -59,14 +59,64 @@ type coreUpstreamOutcome struct {
 	streamUsage   format.CoreUsage
 }
 
-// noteStreamUsage records the last Core usage carried by a stream event.
+// noteStreamUsage records the usage a stream event carried, MERGING it with the
+// report already seen instead of replacing it.
+//
+// A streaming turn is measured in halves: an Anthropic upstream reports the
+// prompt count on message_start and the output count on message_delta, and the
+// delta's own input_tokens is 0. Keeping only the LAST report therefore erased
+// the measured prompt count from accounting — the turn billed zero input tokens
+// for a prompt the upstream had measured. The merge keeps each half from the
+// report that measured it, and an unmeasured placeholder never erases a
+// measurement.
 func (o *coreUpstreamOutcome) noteStreamUsage(usage *format.CoreUsage) {
 	if o == nil || usage == nil {
 		return
 	}
 	o.streamUsageMu.Lock()
-	o.streamUsage = *usage
+	o.streamUsage = mergeStreamUsage(o.streamUsage, *usage)
 	o.streamUsageMu.Unlock()
+}
+
+// mergeStreamUsage folds one stream usage report into the report already seen.
+// Both reports are measurements of the same turn, so a half the newer report did
+// not measure (a zero count on a delta that only measures output) is kept from
+// the older one. A report that is NOT a measurement never replaces a measured
+// one.
+func mergeStreamUsage(previous, next format.CoreUsage) format.CoreUsage {
+	if !next.Present() {
+		return previous
+	}
+	if !previous.Present() {
+		return next
+	}
+	if !next.Reported {
+		// A placeholder (or an unverified source) must not overwrite a
+		// measurement the stream already delivered.
+		if previous.Reported {
+			return previous
+		}
+		return next
+	}
+	if !previous.Reported {
+		// The newer report is the measurement: start from it and keep nothing.
+		return next
+	}
+	merged := next
+	if merged.InputTokens == 0 && merged.CachedInputTokens == 0 &&
+		(previous.InputTokens != 0 || previous.CachedInputTokens != 0) {
+		merged.InputTokens = previous.InputTokens
+		merged.CachedInputTokens = previous.CachedInputTokens
+	}
+	if merged.OutputTokens == 0 && previous.OutputTokens != 0 {
+		merged.OutputTokens = previous.OutputTokens
+	}
+	if merged.TotalTokens < merged.InputTokens+merged.OutputTokens {
+		merged.TotalTokens = merged.InputTokens + merged.OutputTokens
+	}
+	merged.Reported = true
+	merged.Source = next.Source
+	return merged
 }
 
 // StreamUsage returns the last Core usage a streaming attempt reported, and

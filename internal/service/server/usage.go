@@ -187,7 +187,10 @@ func openAIUsageFromSSE(data []byte) (stats.Usage, openai.Usage, string, bool) {
 	var last stats.Usage
 	var lastRaw openai.Usage
 	found := false
-	for _, event := range strings.Split(string(data), "\n\n") {
+	// The SAME frame reader the terminal gate uses: SSE frames end at "\n\n" OR
+	// "\r\n\r\n", so splitting on "\n\n" alone made a CRLF stream one
+	// undecodable event and its usage unreadable.
+	for _, event := range splitSSEEvents(data) {
 		var payload strings.Builder
 		for _, line := range strings.Split(event, "\n") {
 			line = strings.TrimSpace(line)
@@ -251,4 +254,23 @@ func statsUsageFromOpenAIUsage(usage openai.Usage, present bool) (stats.Usage, b
 		OutputTokens:         usage.OutputTokens,
 		CacheReadInputTokens: cacheRead,
 	}, true
+}
+
+// splitSSEEvents splits an SSE body into its frames, accepting both LF and CRLF
+// line endings (nextSSEFrame is the one SSE reader of this package).
+func splitSSEEvents(data []byte) []string {
+	var events []string
+	rest := data
+	for {
+		end, ok := nextSSEFrame(rest)
+		if !ok {
+			break
+		}
+		events = append(events, string(rest[:end]))
+		rest = rest[end:]
+	}
+	if len(rest) > 0 {
+		events = append(events, string(rest))
+	}
+	return events
 }

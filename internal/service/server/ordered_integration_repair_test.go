@@ -1058,8 +1058,10 @@ func TestStagedWriterRejectsATerminalForAnotherResponse(t *testing.T) {
 		t.Fatalf("outcome = %+v, want a committed failure terminal", outcome)
 	}
 	body := recorder.Body.String()
-	if strings.Contains(body, "resp_other") {
-		t.Fatalf("a terminal for another response reached the client (body=%s)", body)
+	// The failure message names the foreign response it rejected; what must never
+	// reach the client is that response's SUCCESS SNAPSHOT.
+	if strings.Contains(body, `"status":"completed"`) || strings.Contains(body, "event: response.completed") {
+		t.Fatalf("a completed terminal for another response reached the client (body=%s)", body)
 	}
 	if got := countOccurrences(body, "event: response.failed"); got != 1 {
 		t.Fatalf("client received %d failure terminals, want exactly 1 (body=%s)", got, body)

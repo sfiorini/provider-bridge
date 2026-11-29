@@ -1857,9 +1857,15 @@ func TestToCoreStream_ToolCallArgsDelta(t *testing.T) {
 	}
 }
 
-func TestToCoreStream_EmptyChunk(t *testing.T) {
+// TestToCoreStream_UsageOnlyChunkCompletes proves a usage-only chunk that
+// FOLLOWS the upstream's finish_reason is folded into one completion: the usage
+// chunk is not itself a terminal, so the finish_reason chunk supplies it.
+func TestToCoreStream_UsageOnlyChunkCompletes(t *testing.T) {
 	adapter := newTestAdapter()
 	src := make(chan chat.ChatStreamChunk, 2)
+	src <- chat.ChatStreamChunk{
+		Choices: []chat.StreamChoice{{Index: 0, Delta: chat.Delta{}, FinishReason: "stop"}},
+	}
 	src <- chat.ChatStreamChunk{
 		Usage: &chat.Usage{PromptTokens: 3, CompletionTokens: 6, TotalTokens: 9},
 	}
@@ -1875,15 +1881,24 @@ func TestToCoreStream_EmptyChunk(t *testing.T) {
 		evts = append(evts, e)
 	}
 
-	if len(evts) != 1 {
-		t.Fatalf("got %d events, want 1 (completed only)", len(evts))
+	var completed []format.CoreStreamEvent
+	for _, event := range evts {
+		if event.Type == format.CoreEventCompleted {
+			completed = append(completed, event)
+		}
 	}
-	if evts[0].Type != format.CoreEventCompleted {
-		t.Errorf("event.Type = %q, want %q", evts[0].Type, format.CoreEventCompleted)
+	if len(completed) != 1 {
+		t.Fatalf("got %d completion events, want exactly 1: %+v", len(completed), evts)
+	}
+	if completed[0].Usage == nil || completed[0].Usage.OutputTokens != 6 {
+		t.Fatalf("the completion lost the measured usage: %+v", completed[0].Usage)
 	}
 }
 
-func TestToCoreStream_NoContent(t *testing.T) {
+// TestToCoreStream_NoContentFails proves an EMPTY upstream stream (no chunk at
+// all) is not a successful empty answer: the upstream never claimed a terminal,
+// so the attempt must be reportable as a failure rather than a completion.
+func TestToCoreStream_NoContentFails(t *testing.T) {
 	adapter := newTestAdapter()
 	src := make(chan chat.ChatStreamChunk)
 	close(src)
@@ -1899,10 +1914,10 @@ func TestToCoreStream_NoContent(t *testing.T) {
 	}
 
 	if len(evts) != 1 {
-		t.Fatalf("got %d events, want 1 (completed)", len(evts))
+		t.Fatalf("got %d events, want 1 (failed)", len(evts))
 	}
-	if evts[0].Type != format.CoreEventCompleted {
-		t.Errorf("event.Type = %q, want %q", evts[0].Type, format.CoreEventCompleted)
+	if evts[0].Type != format.CoreEventFailed {
+		t.Errorf("event.Type = %q, want %q", evts[0].Type, format.CoreEventFailed)
 	}
 }
 

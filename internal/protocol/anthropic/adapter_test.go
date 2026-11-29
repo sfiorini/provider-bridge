@@ -907,3 +907,71 @@ func TestToCoreStreamOmitsAnUnreportedStartUsage(t *testing.T) {
 		}
 	}
 }
+
+// TestToCoreStreamKeepsStopReasonWithNullUsage proves the stop reason survives a
+// message_delta that reports no usage. An Anthropic upstream may send
+// `"usage": null` (encoding/json decodes the pointer to nil) or omit the field;
+// gating the whole event on usage used to DROP the stop reason, so the consumer's
+// message_delta carried none and the bridge classified a completed turn as a
+// truncated stream.
+func TestToCoreStreamKeepsStopReasonWithNullUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		usage  *anthropic.Usage
+		rawSSE string
+	}{
+		{name: "nil usage pointer", usage: nil},
+		{
+			name:   "explicit usage null on the wire",
+			rawSSE: `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":null}`,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var delta anthropic.StreamEvent
+			if tc.rawSSE != "" {
+				if err := json.Unmarshal([]byte(tc.rawSSE), &delta); err != nil {
+					t.Fatalf("decode message_delta: %v", err)
+				}
+				if delta.Usage != nil {
+					t.Fatalf(`an explicit "usage": null decoded as a report: %+v`, delta.Usage)
+				}
+			} else {
+				delta = anthropic.StreamEvent{
+					Type:  "message_delta",
+					Delta: anthropic.StreamDelta{StopReason: "end_turn"},
+					Usage: tc.usage,
+				}
+			}
+			adapter := newTestAdapter()
+			source := &fakeAnthropicStream{events: []anthropic.StreamEvent{
+				{Type: "message_start", Message: &anthropic.MessageResponse{ID: "msg_1", Model: "claude-x"}},
+				{Type: "content_block_start", Index: 0, ContentBlock: &anthropic.ContentBlock{Type: "text"}},
+				{Type: "content_block_delta", Index: 0, Delta: anthropic.StreamDelta{Type: "text_delta", Text: "ok"}},
+				{Type: "content_block_stop", Index: 0},
+				delta,
+				{Type: "message_stop"},
+			}}
+			result, err := adapter.ToCoreStream(context.Background(), source)
+			if err != nil {
+				t.Fatalf("ToCoreStream: %v", err)
+			}
+			stopReason := ""
+			completed := false
+			for event := range result.Events {
+				if event.Type == format.CoreEventInProgress && event.StopReason != "" {
+					stopReason = event.StopReason
+				}
+				if event.Type == format.CoreEventCompleted {
+					completed = true
+				}
+			}
+			if stopReason != "end_turn" {
+				t.Fatalf("core.in_progress stop reason = %q, want end_turn (the usage-less delta was dropped)", stopReason)
+			}
+			if !completed {
+				t.Fatal("the Core stream never completed")
+			}
+		})
+	}
+}

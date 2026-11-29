@@ -517,8 +517,10 @@ func TestStagedWriterRejectsTheChatDoneMarker(t *testing.T) {
 		t.Fatalf("outcome = %+v, want a committed, rendered failure", outcome)
 	}
 	body := recorder.Body.String()
-	if strings.Contains(body, "[DONE]") {
-		t.Fatalf("the Chat marker reached a Responses consumer (body=%s)", body)
+	// The native failure terminal's MESSAGE names the marker it rejected; what
+	// must never reach the client is the marker FRAME itself.
+	if strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("the Chat marker frame reached a Responses consumer (body=%s)", body)
 	}
 	if got := countOccurrences(body, "event: response.failed"); got != 1 {
 		t.Fatalf("client received %d failure terminals, want exactly 1 (body=%s)", got, body)

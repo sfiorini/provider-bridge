@@ -253,6 +253,15 @@ Each scope holds a failure count, a cooldown and a quarantine flag.
 - **Half-open probe.** An expired-failure scope admits exactly one probe: the
   first request takes a lease (TTL `halfOpenLeaseTTL`), everyone else is told
   when to retry. The lease bounds a crashed probe.
+- **Lease renewal (owner + generation fenced).** A stream can outlive the TTL,
+  so a probe whose terminal is still pending **renews** its lease: the deferred
+  settlement re-asserts it every `halfOpenLeaseTTL/3`, and `renew` only extends
+  a lease whose owner **and** credential generation still match. Without
+  renewal a competing request could take the lease mid-stream and the only
+  evidence about the scope would come from an attempt that no longer owns it.
+  Renewal is itself bounded: after `halfOpenLeaseLifetimeCap` (10m) it stops, so
+  a renderer that dies without settling lets the lease expire instead of
+  blocking the scope forever.
 - **Owner-only settlement.** `reportSuccess` ignores a success from a request
   that does not own the lease, so a concurrent success cannot clear a cooldown
   the probe is still testing.
@@ -294,11 +303,29 @@ and bytes until the attempt commits:
   staged is flushed in order, then the writer becomes a frame gate.
 - **After the commit**, exactly one terminal is forwarded and nothing follows
   it. A committed failure is rendered as one protocol-native terminal.
-- **Terminal validation.** A success terminal must carry a Response object, a
+- **Terminal validation is protocol-specific.** Only the events the Responses
+  wire defines can carry or terminate a Responses stream. The classifier reads
+  the wire the writer is staging, so a Chat Completions finish chunk or
+  usage-only chunk, an Anthropic `message_delta`/`message_stop` and the Chat
+  `[DONE]` marker are **foreign terminals**: they never settle a Responses
+  attempt as a success. (Classifying by shape alone let a foreign terminal reach
+  a Responses consumer as a success it cannot decode.)
+- **Terminal identity.** A success terminal must carry a Response object, a
   status matching its event type, no error, and the id the stream *opened*
   with. When the stream opened with an id, a terminal without one is invalid.
   An invalid terminal is never forwarded: before the commit it aborts, after it
   the stream ends with one native `response.failed`.
+- **An invalid terminal after the commit SEALS the stream.** Once an invalid (or
+  foreign) terminal has been received on a committed stream, the verdict is a
+  failure: later frames are dropped — including a late, perfectly valid
+  `response.completed` — and Finish closes the stream with one native failure
+  terminal. A failure may never be "recovered" into a success.
+- **The native failure terminal is typed.** The appended `response.failed`
+  carries the `sequence_number` that continues the stream (one past the last
+  event it carried) and a Response object with the id **and** model the stream
+  opened with, `"object":"response"`, `"status":"failed"`, an **empty** `output`
+  array and the error object. A client parses the event, so an untyped frame is
+  an undecodable terminal that loses the identity of the response it ends.
 - **SSE framing.** Frames are split on `\n\n` **or** `\r\n\r\n`. A terminal that
   arrives without its blank line is still the terminal and is
   **dispatched with the missing blank line**; forwarding a raw tail would leave
@@ -333,7 +360,7 @@ runs *after* the commit (Responses frame transform, `applyAnthropicPublicModel`,
 | Wire | Success terminal | Notes |
 |---|---|---|
 | Responses | `response.completed` / `response.incomplete` | identity must match `response.created`; nothing after it |
-| Chat Completions | chunk with `finish_reason`, then `[DONE]` | `[DONE]` only when a finish chunk was delivered; an error envelope ends the stream without it |
+| Chat Completions | chunk with `finish_reason`, then `[DONE]` | `[DONE]` only when a finish chunk was delivered; an error envelope ends the stream without it; a rejected `[DONE]` write is a downstream disconnect, never a delivered turn |
 | Anthropic Messages | `message_delta` (stop reason) **and** `message_stop` | both are required before the turn counts as delivered |
 
 ### 6.3 Usage
@@ -355,6 +382,23 @@ runs *after* the commit (Responses frame transform, `applyAnthropicPublicModel`,
 - **Chat Completions** renders usage only when the consumer asked for it
   (`stream_options.include_usage`); accounting reads `AccountingUsage`
   regardless.
+- **A Chat upstream EOF without a `finish_reason` is a failure.** The upstream's
+  own finish reason is the only terminal claim it makes; synthesizing a
+  completion at EOF reported a cut-off answer (and billed a generation the
+  upstream never claimed) as a finished turn. The truncation is delivered to a
+  Chat consumer as one SSE error envelope, with no `[DONE]`.
+- **Accounting merges the halves of a streamed measurement.** An Anthropic
+  upstream reports the prompt count on `message_start` and the output count on
+  `message_delta` (whose own input is 0). `StreamUsage` merges the two measured
+  halves and never lets an unmeasured placeholder overwrite a measurement, so a
+  measured prompt is not accounted as zero input tokens.
+- **A managed raw Responses passthrough bills only a DELIVERED terminal.** Its
+  completion is computed when the attempt closes, from the frames the terminal
+  gate actually forwarded (read with the shared SSE reader, so CRLF framing
+  works). Usage carried by a suppressed frame — a duplicate terminal, a foreign
+  frame, a stream that never reached its terminal — is never billed, and an
+  undelivered turn is recorded as `status=error`. A turn that later fails is
+  also zeroed in its captured completion.
 
 ## 7. ACP members
 
@@ -412,7 +456,14 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    integer `max_tokens` within the fixture cap, boolean `stream`), the model the
    case claims, the streaming mode it claims, and a native rejection status.
 5. **Exact-zero assertions**: a request that must not dispatch proves both
-   halves — no correlated turn *and* no upstream attempt.
+   halves — no correlated turn *and* no upstream attempt, where an attempt the
+   capture could not attribute (no request id at all) also fails the case: it
+   cannot be excluded from this request, so a zero-egress claim is unproven. An
+   attempt that carries the request's id but no parseable model is *unresolved*
+   for that case: it proves the request reached the upstream, so it satisfies no
+   served-generation requirement and is rejected rather than counted as absent.
+   The loader also rejects a line whose `attributed` flag contradicts its own
+   identity fields.
 
 What it still does not prove is recorded in the gate's `limitations` block: an
 MCP round trip is corroborated but not proven by capture lines (only the
@@ -450,8 +501,18 @@ log.
 - ACP Messages remains gated on a verified cap-proof artifact; until then it
   fails closed with a native 400 naming `max_tokens`.
 - The deferred settlement relies on the renderer always settling. Every renderer
-  path settles explicitly (including rendering errors and disconnects), and the
-  half-open lease TTL bounds a renderer that dies without doing so.
+  path settles explicitly (including rendering errors and disconnects). The lease
+  renewal loop stops at `halfOpenLeaseLifetimeCap` and the TTL then bounds a
+  renderer that dies without settling, so a leaked settlement cannot block a scope
+  forever — but for up to that cap (10m) the scope stays probing.
+- A Chat upstream that ends its body without a `finish_reason` is now a FAILED
+  turn. An OpenAI-compatible provider that emits neither a finish chunk nor
+  `[DONE]` used to be reported as a completed (possibly empty) turn, so a
+  deployment relying on that leniency will now see an error envelope instead of a
+  silent success.
+- A managed raw Responses passthrough keeps the frames it forwarded in memory for
+  the completion verdict, in addition to the trace capture. A very large streamed
+  response therefore holds roughly twice its size during the attempt.
 - Two dispatch paths still exist (`handleWithAdapters` for the Responses inbound
   and `executeCoreUpstream` for the Core inbounds). They now share the commit and
   settlement semantics, but the reconciliation in AGENTS.md §6 is still the

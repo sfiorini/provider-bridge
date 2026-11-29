@@ -88,6 +88,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The half-open probe lease of a streamed attempt is RENEWED while the stream
+  stays active (owner and credential generation fenced, every TTL/3, capped at
+  10 minutes) instead of silently expiring after its TTL: a stream longer than
+  `halfOpenLeaseTTL` used to hand its scope to a competing request mid-flight, so
+  the only evidence about the scope came from an attempt that no longer owned
+  the probe.
+- A Chat Completions upstream body that ends without a `finish_reason` is a
+  FAILED turn: the provider adapter used to synthesize a completion at EOF, so a
+  truncated generation reached the consumer as a finished answer (with a `[DONE]`
+  marker) and was billed. The consumer now receives one SSE error envelope, no
+  `[DONE]`, and the offer cools. A rejected `[DONE]` write is classified as a
+  downstream disconnect instead of being discarded while the turn was still
+  accounted as delivered.
+- The staged Responses terminal classifier is protocol-specific: a Chat
+  Completions finish/usage chunk and an Anthropic `message_delta`/`message_stop`
+  are foreign terminals that can no longer settle a Responses attempt as a
+  success. An invalid terminal received after the commit SEALS the stream as a
+  failure — a later, valid `response.completed` is neither forwarded nor allowed
+  to undo the verdict — and the native failure terminal is now the TYPED
+  Responses event: it carries the `sequence_number` that continues the stream and
+  a Response object with the opened id and model, `"object":"response"`, an empty
+  `output` array and the error object.
+- Accounting merges the measured halves of a streamed turn: an Anthropic
+  upstream reports its prompt count on `message_start` and its output count on
+  `message_delta`, so keeping only the last report billed a measured prompt as
+  zero input tokens. An unmeasured placeholder no longer overwrites a
+  measurement. A `message_delta` with no usage (or `"usage": null`) keeps its
+  stop reason, so a completed turn is no longer classified as truncated.
+- A managed raw Responses passthrough bills only a validated terminal the
+  consumer actually received, parsed from the frames the terminal gate forwarded
+  with the shared SSE reader (CRLF framing included). Usage from a suppressed
+  frame — a duplicate terminal, a foreign frame, a stream that never reached its
+  terminal — is never billed, such a turn is recorded as an error, and a
+  committed failure zeroes the captured usage and cost. The qualification gate
+  now counts unattributable attempts against a zero-egress case, rejects a
+  request's own attempt that carries no parseable model instead of treating it as
+  absent, and checks the capture's `attributed` flag against its identity fields
+  (the previous contradiction check compared a value with its own inputs and
+  could never fail).
 - Managed Chat Completions and Anthropic Messages streams settle health and
   completion accounting at the terminal the consumer actually received instead
   of at the commit: a stream that commits and then dies without its terminal

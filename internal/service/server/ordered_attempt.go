@@ -70,6 +70,15 @@ const (
 	// halfOpenLeaseTTL bounds a half-open probe so a crashed probe cannot
 	// block the scope forever.
 	halfOpenLeaseTTL = 30 * time.Second
+	// halfOpenLeaseRenewDivisor sets how often a live probe re-asserts its lease:
+	// TTL/3 leaves two renewal windows of slack before the lease could expire.
+	halfOpenLeaseRenewDivisor = 3
+	// halfOpenLeaseLifetimeCap bounds how long a deferred settlement may keep
+	// RENEWING its leases. Renewal must not make a probe immortal: a renderer that
+	// dies without settling stops renewing at this cap, the lease then expires,
+	// and the scope is probed again. It is deliberately longer than the default
+	// attempt timeout, because a slow consumer may legitimately still be reading.
+	halfOpenLeaseLifetimeCap = 10 * time.Minute
 	// defaultAttemptTimeout bounds one member attempt. The request deadline
 	// always wins; this only stops a hung member from consuming the whole
 	// request budget.
@@ -497,6 +506,29 @@ func (h *orderedHealth) release(scope healthScope, owner string) {
 		return
 	}
 	delete(h.leases, scope.Key)
+}
+
+// renew re-asserts a half-open lease for its current owner, extending it by one
+// TTL. A stream can outlive the TTL — a slow consumer, a long generation — and
+// without renewal a COMPETING request could take the lease while the first probe
+// was still in flight, so the only evidence about the scope would come from an
+// attempt that no longer owns it. Only the CURRENT owner of the CURRENT credential
+// generation may renew: a superseded owner or a retired generation can neither
+// keep nor steal a live probe.
+func (h *orderedHealth) renew(scope healthScope, owner string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lease, ok := h.leases[scope.Key]
+	if !ok || lease.Owner != owner || !generationMatches(scope, lease.Generation) {
+		return false
+	}
+	if entry, ok := h.entries[scope.Key]; ok && !generationMatches(scope, entry.Generation) {
+		// The scope moved on to another credential generation: keeping this
+		// generation's probe alive would block the current one.
+		return false
+	}
+	lease.Expires = h.now().Add(halfOpenLeaseTTL)
+	return true
 }
 
 // reportSuccess clears a scope's failure state. Only a success clears it, and
@@ -1149,6 +1181,11 @@ func (st *attemptState) failCompletion(failure *attemptFailure) {
 	}
 	st.completion.Status = "error"
 	st.completion.Error = failure.Message
+	// The turn was not delivered, so nothing may be billed for it: the counts and
+	// the cost captured before the failure was detected belong to a completion the
+	// consumer never received.
+	st.completion.Usage = zeroUsage(st.completion.Usage.Protocol, "none")
+	st.completion.Cost = 0
 }
 
 // flushCompletion emits the captured completion for a committed attempt.
@@ -1391,6 +1428,80 @@ type healthSettlement struct {
 	scopes []healthScope
 	owner  string
 	member attemptMember
+	// stopRenew/renewDone bound the renewal goroutine: a settlement that never
+	// arrives at a terminal stops renewing here (and its leases expire at the
+	// cap) instead of keeping a scope blocked forever.
+	stopRenew chan struct{}
+	renewDone chan struct{}
+}
+
+// newHealthSettlement builds a deferred settlement and starts keeping its
+// half-open probe leases alive. The return value is nil-safe: every method
+// tolerates a nil receiver, so callers may hold nil for a non-deferred attempt.
+func newHealthSettlement(rt *orderedRuntime, scopes []healthScope, owner string, member attemptMember) *healthSettlement {
+	settlement := &healthSettlement{rt: rt, scopes: scopes, owner: owner, member: member}
+	settlement.startRenewal()
+	return settlement
+}
+
+// startRenewal re-asserts the settlement's probe leases while the stream is still
+// active. The loop stops at the first settlement verdict, or when the lease
+// lifetime cap is reached (a renderer that died without settling must not keep a
+// scope probing forever).
+func (h *healthSettlement) startRenewal() {
+	if h == nil || h.rt == nil || h.rt.health == nil || len(h.scopes) == 0 {
+		return
+	}
+	interval := h.rt.leaseRenewInterval
+	if interval <= 0 {
+		interval = halfOpenLeaseTTL / halfOpenLeaseRenewDivisor
+	}
+	h.stopRenew = make(chan struct{})
+	h.renewDone = make(chan struct{})
+	go func() {
+		defer close(h.renewDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		started := h.rt.health.now()
+		for {
+			select {
+			case <-h.stopRenew:
+				return
+			case <-ticker.C:
+				if h.rt.health.now().Sub(started) > halfOpenLeaseLifetimeCap {
+					return
+				}
+				h.renewProbes()
+			}
+		}
+	}()
+}
+
+// renewProbes re-asserts ownership of every probe lease this settlement holds.
+func (h *healthSettlement) renewProbes() {
+	if h == nil || h.rt == nil || h.rt.health == nil {
+		return
+	}
+	for _, scope := range h.scopes {
+		h.rt.health.renew(scope, h.owner)
+	}
+}
+
+// stopRenewal ends the renewal loop and waits for it, so a settled attempt
+// cannot renew a lease it has already released.
+func (h *healthSettlement) stopRenewal() {
+	if h == nil || h.stopRenew == nil {
+		return
+	}
+	select {
+	case <-h.stopRenew:
+		// already stopped
+	default:
+		close(h.stopRenew)
+	}
+	if h.renewDone != nil {
+		<-h.renewDone
+	}
 }
 
 // Success clears the scopes of the attempt that committed a validated success
@@ -1438,6 +1549,7 @@ func (h *healthSettlement) releaseProbes() {
 	if h.rt == nil {
 		return
 	}
+	h.stopRenewal()
 	for _, scope := range h.scopes {
 		h.rt.health.release(scope, h.owner)
 	}
@@ -1487,6 +1599,10 @@ type orderedRuntime struct {
 	attemptTimeout     time.Duration
 	firstContentBudget time.Duration
 	stageLimit         int
+	// leaseRenewInterval overrides how often a deferred settlement re-asserts its
+	// half-open leases (tests set it to drive renewal deterministically). Zero
+	// uses halfOpenLeaseTTL/halfOpenLeaseRenewDivisor.
+	leaseRenewInterval time.Duration
 }
 
 // orderedRuntimeFor lazily builds this server's coordinator state.
@@ -1663,7 +1779,7 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 					"model", plan.Model, "provider", candidate.ProviderKey,
 					"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal)
 				return &orderedOutcome{Member: member, Committed: true,
-					Settlement: &healthSettlement{rt: rt, scopes: scopes, owner: owner, member: member}}, nil
+					Settlement: newHealthSettlement(rt, scopes, owner, member)}, nil
 			}
 			for _, scope := range scopes {
 				rt.health.reportSuccess(scope, owner)
