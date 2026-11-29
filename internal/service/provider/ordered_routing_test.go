@@ -429,3 +429,31 @@ func TestACPReferenceResolutionRequiresKnownManagedOffer(t *testing.T) {
 		t.Fatal("provider manager accepted an unmanaged ACP provider")
 	}
 }
+
+func TestPersistedAliasesCannotShadowManagedDirectReferences(t *testing.T) {
+	pm, err := NewProviderManager(map[string]ProviderConfig{
+		"acp":     {Protocol: config.ProtocolACP, Managed: true},
+		"default": {BaseURL: "https://hosted.example.test", APIKey: "fixture"},
+	}, map[string]ModelRoute{
+		"acp/unknown":  {Provider: "default", Name: "hosted"},
+		"unknown(acp)": {Members: []config.RouteMember{{Provider: "default", Model: "hosted"}}},
+		"legacy-acp":   {Provider: "acp", Name: "unknown"},
+		"hosted-route": {Provider: "default", Name: "hosted"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"acp/unknown", "unknown(acp)", "legacy-acp"} {
+		_, err := pm.ResolveModel(name)
+		var unavailable *UnavailableOfferError
+		if !errors.As(err, &unavailable) || unavailable.Reason != config.OfferUnknown {
+			t.Errorf("ResolveModel(%q) = %v, want unknown managed offer", name, err)
+		}
+		if _, _, err := pm.ClientFor(name); !errors.As(err, &unavailable) {
+			t.Errorf("ClientFor(%q) = %v, want unknown managed offer", name, err)
+		}
+	}
+	if _, err := pm.ResolveModel("hosted-route"); err != nil {
+		t.Fatalf("HTTP route became unavailable: %v", err)
+	}
+}

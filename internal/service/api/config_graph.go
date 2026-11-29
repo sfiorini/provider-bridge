@@ -71,7 +71,7 @@ func (r *Router) handlePatchConfigGraph(w http.ResponseWriter, req *http.Request
 	}
 	resp, err := r.configGraphService().Patch(req.Context(), body)
 	if err == nil && touchesACP && configGraphCommitted(resp) {
-		r.retryPendingACPRevocationsNow(req.Context())
+		r.retryPendingACPRevocationsNow(req.Context(), resp.Revision)
 	}
 	r.acpMu.Unlock()
 	if err != nil {
@@ -157,7 +157,7 @@ func (r *Router) handleCreateConfigResource(w http.ResponseWriter, req *http.Req
 	}
 	resp, err := r.configGraphService().CreateResource(req.Context(), kind, body.ID, body.Value)
 	if err == nil && touchesACP && configGraphCommitted(resp) {
-		r.retryPendingACPRevocationsNow(req.Context())
+		r.retryPendingACPRevocationsNow(req.Context(), resp.Revision)
 	}
 	r.acpMu.Unlock()
 	if err != nil {
@@ -216,7 +216,7 @@ func (r *Router) handleDeleteConfigResource(w http.ResponseWriter, req *http.Req
 	}
 	resp, err := r.configGraphService().DeleteResource(req.Context(), kind, id, baseRevision)
 	if err == nil && touchesACP && configGraphCommitted(resp) {
-		r.retryPendingACPRevocationsNow(req.Context())
+		r.retryPendingACPRevocationsNow(req.Context(), resp.Revision)
 	}
 	r.acpMu.Unlock()
 	if err != nil {

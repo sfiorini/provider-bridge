@@ -607,6 +607,11 @@ func FromFileConfigWithOptions(fileConfig FileConfig, opts LoadOptions) (Config,
 		Extensions:       topExtensions,
 		extensionSpecs:   specs,
 	}
+	if opts.Persisted {
+		cfg.legacyRouting = cfg.persistedRoutingCompatibility()
+	} else if opts.Previous != nil {
+		cfg.legacyRouting = opts.Previous.legacyRouting
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err

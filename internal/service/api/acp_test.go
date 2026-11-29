@@ -176,6 +176,7 @@ func (f *fakeACPRunner) Probe(_ context.Context, req acprunner.ProbeRequest) (ac
 	if !suppress && result.AppliedModelOption == "" && req.ModelOption != "" {
 		result.AppliedModelOption = req.ModelOption
 	}
+	result.StageProtected = req.StageID != ""
 	return result, nil
 }
 

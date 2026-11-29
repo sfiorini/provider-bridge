@@ -1447,7 +1447,8 @@ func helperAuthClasses(t *testing.T, path string) []string {
 }
 
 func TestStagedProbeVerifiesCredentialOverRealRunner(t *testing.T) {
-	tr := startTestRunner(t, "auth-verify", nil)
+	clock := newFakeClock()
+	tr := startTestRunner(t, "auth-verify", func(cfg *ServerConfig) { cfg.Now = clock.Now })
 	client := tr.dial(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1500,6 +1501,14 @@ func TestStagedProbeVerifiesCredentialOverRealRunner(t *testing.T) {
 	if len(classes) != 2 || classes[0] != "invalid" || classes[1] != "valid" {
 		t.Fatalf("recording upstream classifications = %v", classes)
 	}
+
+	// The probe has released its lease. Historical revocation and periodic
+	// cleanup must leave the verified stage intact while the graph commits.
+	if _, err := client.Revoke(ctx, RevokeRequest{InstanceID: "inst-auth", Version: valid.Version}); err == nil {
+		t.Fatal("historical revoke erased a verified stage")
+	}
+	clock.Advance(24 * time.Hour)
+	tr.server.creds.Sweep()
 
 	// Bind the working secret, then revoke it: a probe of the revoked
 	// version must be refused before any process starts.
@@ -1583,5 +1592,57 @@ func TestCredentialedProbeAndTurnRequireCredentialInjection(t *testing.T) {
 		PermissionMode:    PermissionDeny,
 	}); !isRPCError(err, CodeInvalidParams) {
 		t.Fatalf("credentialed turn without credential injection error = %v, want invalid_params", err)
+	}
+}
+
+func TestVerifiedStageSurvivesInterruptedBindAndRunnerRestart(t *testing.T) {
+	clock := newFakeClock()
+	tr := startTestRunner(t, "auth-verify", func(cfg *ServerConfig) { cfg.Now = clock.Now })
+	client := tr.dial(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	stage, err := client.Stage(ctx, StageRequest{
+		InstanceID: "interrupted", ProfileID: "helper", AuthMethod: "api-key",
+		Secret: "valid-secret", GraphRevision: 12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := client.Probe(ctx, ProbeRequest{
+		InstanceID: stage.InstanceID, ProfileID: stage.ProfileID,
+		CredentialVersion: stage.Version, StageID: stage.StageID, Prompt: "Reply with exactly: OK",
+	})
+	if err != nil || probe.Prompt == nil || probe.Prompt.Outcome != OutcomeSuccess {
+		t.Fatalf("verification failed: %+v, %v", probe, err)
+	}
+
+	creds := tr.server.Credentials()
+	obstacle := filepath.Join(creds.instanceDir(stage.InstanceID), "state.json.tmp")
+	if err := os.Mkdir(obstacle, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bind := BindRequest{StageID: stage.StageID, InstanceID: stage.InstanceID, Version: stage.Version, GraphRevision: stage.GraphRevision}
+	if _, err := client.Bind(ctx, bind); err == nil {
+		t.Fatal("bind should fail while manifest writes are blocked")
+	}
+	if err := os.Remove(obstacle); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(24 * time.Hour)
+	creds.Sweep()
+	if err := tr.server.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := newCredentialStore(t, creds.Dir(), creds.Generation()+1, clock)
+	restarted.Sweep()
+	ref := CredentialReference{InstanceID: stage.InstanceID, Version: stage.Version, GraphRevision: stage.GraphRevision, ProfileID: stage.ProfileID}
+	result, err := restarted.Reconcile(ReconcileRequest{References: []CredentialReference{ref}})
+	if err != nil || len(result.Retained) != 1 || len(result.Missing) != 0 {
+		t.Fatalf("committed credential did not survive: %+v, %v", result, err)
+	}
+	if _, err := restarted.Bind(bind); err != nil {
+		t.Fatalf("recovery bind: %v", err)
 	}
 }

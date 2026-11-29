@@ -24,8 +24,8 @@ import (
 //
 // "staged" exists between Stage and Bind: the gateway writes the secret to the
 // runner first, commits the graph revision, then binds the version. A staged
-// version is therefore never durable and is reclaimed when it ages out or when
-// a crash reconciliation finds it.
+// version cannot serve turns. Probe-verified stages survive until bind or until
+// the gateway reconciles them against the durable graph.
 type credentialState string
 
 const (
@@ -107,8 +107,10 @@ type BindRequest struct {
 // Version is zero. Matching live leases are returned so the caller can cancel
 // exactly the turns that hold them.
 type RevokeRequest struct {
-	InstanceID string `json:"instanceId"`
-	Version    uint64 `json:"version"`
+	InstanceID    string `json:"instanceId"`
+	Version       uint64 `json:"version"`
+	StageID       string `json:"stageId,omitempty"`
+	GraphRevision uint64 `json:"graphRevision,omitempty"`
 }
 
 // RevokeResult reports what revocation affected.
@@ -210,6 +212,7 @@ type credentialVersion struct {
 // credentialMeta is the persisted, secret-free part of a version.
 type credentialMeta struct {
 	StageID          string          `json:"stageId"`
+	ProbeVerified    bool            `json:"probeVerified,omitempty"`
 	Version          uint64          `json:"version"`
 	ProfileID        string          `json:"profileId"`
 	State            credentialState `json:"state"`
@@ -527,7 +530,7 @@ func (s *CredentialStore) Bind(req BindRequest) (CredentialInfo, error) {
 		}
 		return infoOf(inst, ver), nil
 	case credentialStaged:
-		if ver.Version < inst.lastBound || ver.recovered || (!ver.graphConfirmed && s.now().Sub(ver.StagedAt) >= s.stagedTTL) {
+		if ver.Version < inst.lastBound || ver.recovered || (!ver.graphConfirmed && !ver.ProbeVerified && s.now().Sub(ver.StagedAt) >= s.stagedTTL) {
 			return CredentialInfo{}, ErrCredentialNotStaged
 		}
 	case credentialRevoked:
@@ -584,6 +587,18 @@ func (s *CredentialStore) Revoke(req RevokeRequest) (RevokeResult, error) {
 		sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
 		for _, v := range versions {
 			targets = append(targets, inst.versions[v])
+		}
+	}
+	for _, ver := range targets {
+		if req.GraphRevision != 0 && (req.Version == 0 || req.GraphRevision != ver.GraphRevision) {
+			return RevokeResult{}, ErrGraphRevision
+		}
+		if req.StageID != "" && (req.Version == 0 || req.StageID != ver.StageID || ver.State != credentialStaged && ver.State != credentialRevoked) {
+			return RevokeResult{}, ErrCredentialNotStaged
+		}
+		if ver.State == credentialStaged && (ver.ProbeVerified || ver.graphConfirmed || ver.recovered || len(ver.leases) > 0) &&
+			req.StageID == "" && req.GraphRevision == 0 {
+			return RevokeResult{}, ErrCredentialNotBound
 		}
 	}
 	now := s.now()
@@ -695,7 +710,7 @@ func (s *CredentialStore) AcquireStagedLease(req LeaseRequest, stageID string) (
 	}
 	switch ver.State {
 	case credentialStaged:
-		if stageID != ver.StageID {
+		if stageID != ver.StageID || ver.recovered || (!ver.ProbeVerified && !ver.graphConfirmed && s.now().Sub(ver.StagedAt) >= s.stagedTTL) {
 			return Lease{}, ErrCredentialNotStaged
 		}
 	case credentialRevoked:
@@ -704,6 +719,30 @@ func (s *CredentialStore) AcquireStagedLease(req LeaseRequest, stageID string) (
 		return Lease{}, ErrCredentialNotBound
 	}
 	return s.issueLeaseLocked(inst, ver, req)
+}
+
+// protectProbedStage persists the handoff from a successful verification
+// prompt to the graph writer before the probe releases its lease.
+func (s *CredentialStore) protectProbedStage(leaseID, stageID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ver, lease, err := s.findLeaseLocked(leaseID)
+	if err != nil {
+		return err
+	}
+	if !s.now().Before(lease.ExpiresAt) {
+		return ErrLeaseExpired
+	}
+	if ver.State != credentialStaged || ver.StageID != stageID {
+		return ErrCredentialNotStaged
+	}
+	inst := cloneInstance(s.instances[lease.InstanceID])
+	inst.versions[ver.Version].ProbeVerified = true
+	if err := s.saveInstance(inst); err != nil {
+		return err
+	}
+	s.instances[lease.InstanceID] = inst
+	return nil
 }
 
 // issueLeaseLocked records one lease on a validated version. The caller
@@ -872,7 +911,7 @@ func (s *CredentialStore) Reconcile(req ReconcileRequest) (ReconcileResult, erro
 					}
 					continue
 				}
-				if ver.recovered || now.Sub(ver.StagedAt) >= s.stagedTTL {
+				if len(ver.leases) == 0 && (ver.recovered || ver.ProbeVerified || now.Sub(ver.StagedAt) >= s.stagedTTL) {
 					// Recovered stages may already be referenced by a committed graph
 					// revision. Keep them inaccessible until authoritative reconcile.
 					ver.State = credentialRevoked
@@ -1003,7 +1042,7 @@ func (s *CredentialStore) Sweep() []Lease {
 					delete(ver.leases, id)
 				}
 			}
-			stageExpired := !ver.graphConfirmed && !ver.recovered && now.Sub(ver.StagedAt) >= s.stagedTTL
+			stageExpired := !ver.ProbeVerified && !ver.graphConfirmed && !ver.recovered && len(ver.leases) == 0 && now.Sub(ver.StagedAt) >= s.stagedTTL
 			if ver.State == credentialStaged && stageExpired {
 				ver.State = credentialRevoked
 				ver.RevokedAt = ptrTime(now)

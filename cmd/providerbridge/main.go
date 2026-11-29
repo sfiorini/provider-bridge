@@ -91,6 +91,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	cfg, err = config.LoadFromFileWithOptions(resolvedConfigPath, config.LoadOptions{
 		ExtensionSpecs: extensions.ConfigSpecs(),
+		Persisted:      true,
 	})
 	if err != nil {
 		writeStartupError(stderr, "failed to load config file", resolvedConfigPath, err,

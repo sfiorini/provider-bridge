@@ -1080,6 +1080,7 @@ type ModelOption struct {
 // ProbeResult is the capability probe answer. No upstream model identity is
 // claimed here: that needs wire-level evidence.
 type ProbeResult struct {
+	StageProtected     bool          `json:"stageProtected,omitempty"`
 	ProfileID          string        `json:"profileId"`
 	InstanceID         string        `json:"instanceId"`
 	CredentialVersion  uint64        `json:"credentialVersion,omitempty"`

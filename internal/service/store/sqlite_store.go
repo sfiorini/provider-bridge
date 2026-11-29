@@ -697,7 +697,7 @@ func (s *SQLiteConfigStore) LoadAll() (*config.Config, error) {
 	if fc.Mode == "" {
 		return nil, fmt.Errorf("%w: mode is empty", ErrConfigNotSeeded)
 	}
-	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
+	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs, Persisted: true})
 	if err != nil {
 		return nil, fmt.Errorf("convert file config: %w", err)
 	}
@@ -1113,19 +1113,16 @@ func (s *SQLiteConfigStore) ApplyGuardedChanges(ctx context.Context, guard Stage
 	var before, fc config.FileConfig
 	previewComplete := errors.New("staged configuration materialized")
 	err = s.db.WithTx(ctx, func(tx db.Tx) error {
-		if guard != nil {
-			var err error
-			before, err = s.readFileConfig(tx)
-			if err != nil {
-				return err
-			}
+		var err error
+		before, err = s.readFileConfig(tx)
+		if err != nil {
+			return err
 		}
 		for _, ch := range pending {
 			if err := s.applyChangeTx(ctx, tx, ch); err != nil {
 				return fmt.Errorf("change #%d (%s/%s): %w", ch.ID, ch.Resource, ch.TargetKey, err)
 			}
 		}
-		var err error
 		fc, err = s.readFileConfig(tx)
 		if err != nil {
 			return err
@@ -1135,15 +1132,15 @@ func (s *SQLiteConfigStore) ApplyGuardedChanges(ctx context.Context, guard Stage
 	if !errors.Is(err, previewComplete) {
 		return err
 	}
-	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
+	old, err := config.FromFileConfigWithOptions(before, config.LoadOptions{ExtensionSpecs: s.extensionSpecs, Persisted: true})
+	if err != nil {
+		return err
+	}
+	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs, Previous: &old})
 	if err != nil {
 		return err
 	}
 	if guard != nil {
-		old, err := config.FromFileConfigWithOptions(before, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
-		if err != nil {
-			return err
-		}
 		if err := guard(&old, &cfg, pending); err != nil {
 			return err
 		}

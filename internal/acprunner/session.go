@@ -2202,6 +2202,12 @@ func (m *Manager) Probe(ctx context.Context, connID uint64, req ProbeRequest) (*
 	if turn.reapFailed {
 		return nil, ErrReapTimeout
 	}
+	if req.StageID != "" && result.Prompt != nil && result.Prompt.Outcome == OutcomeSuccess {
+		if err := m.creds.protectProbedStage(lease.ID, req.StageID); err != nil {
+			return nil, err
+		}
+		result.StageProtected = true
+	}
 	turn.scrub(&result.AgentVersion, &result.CurrentModelOption, &result.AppliedModelOption)
 	for i := range result.ModelOptions {
 		turn.scrub(&result.ModelOptions[i].Name, &result.ModelOptions[i].Value)

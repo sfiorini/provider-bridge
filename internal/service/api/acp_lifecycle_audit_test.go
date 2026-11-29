@@ -844,7 +844,7 @@ func TestACPLosingStageRetainedWhenGraphReadFails(t *testing.T) {
 	r := f.handler.(*Router)
 	r.store = acpReadFaultStore{r.store}
 	fake := newFakeACPRunner()
-	r.revokeLosingStage(context.Background(), fake, "runner-1", "stage-instance", 1)
+	r.revokeLosingStage(context.Background(), fake, config.ACPProviderConfig{RunnerID: "runner-1"}, acprunner.CredentialInfo{InstanceID: "stage-instance", Version: 1})
 	if revoked := fake.revokeRequests(); len(revoked) != 0 {
 		t.Fatalf("revoked a stage without a successful graph read: %+v", revoked)
 	}
@@ -1047,5 +1047,104 @@ func TestACPGraphRejectsUnmanagedAndUnknownAlias(t *testing.T) {
 	}, acpAuthHeader)
 	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "unknown ACP offer") {
 		t.Fatalf("unknown ACP alias = %d: %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestACPInstanceReplacementImmediatelyRevokesOldGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bindErr    error
+		wantStatus int
+	}{
+		{name: "bound", wantStatus: http.StatusOK},
+		{name: "interrupted bind", bindErr: context.DeadlineExceeded, wantStatus: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeACPRunner()
+			f := enrollACPFixture(t, fake)
+			fake.bindErr = tc.bindErr
+			resp := f.authRequest(http.MethodPost, "/acp/providers/acp/rotate", map[string]any{
+				"instance_id": "replacement", "secret": "replacement", "auth_method": "api-key",
+			}, acpAuthHeader)
+			if resp.Code != tc.wantStatus {
+				t.Fatalf("replace = %d, want %d: %s", resp.Code, tc.wantStatus, resp.Body.String())
+			}
+			revokes := fake.revokeRequests()
+			if len(revokes) != 1 || revokes[0].InstanceID != "acp" || revokes[0].Version != 1 || revokes[0].GraphRevision == 0 {
+				t.Fatalf("old instance was not immediately revoked by exact reference: %+v", revokes)
+			}
+			if rows := pendingRevocationRows(t, f); len(rows) != 0 {
+				t.Fatalf("successful revoke left intent: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestACPPendingRevocationTriesAlternateTrustedTransport(t *testing.T) {
+	for _, ca := range []string{"old-ca", "new-ca"} {
+		t.Run(ca, func(t *testing.T) {
+			fake := newFakeACPRunner()
+			f := newFixtureWithOptions(t, fixtureOptions{
+				mutateConfig: func(cfg *config.Config) {
+					cfg.AuthToken = acpTestToken
+					p := acpSeedReference("alternate", "shared", 1, 9)
+					p.ACP.CAFile = ca
+					if ca == "old-ca" {
+						p.ACP.CredentialInstance, p.ACP.CredentialVersion, p.ACP.CredentialRevision = "", 0, 0
+					}
+					cfg.ProviderDefs["acp"] = p
+				},
+				routerOptions: []RouterOption{WithACPRunnerFactory(func(_ context.Context, ref config.ACPProviderConfig) (ACPRunner, error) {
+					if ref.Address == "original" {
+						return nil, errors.New("original endpoint unavailable")
+					}
+					return fake, nil
+				})},
+			})
+			original := acpRunnerTransport{RunnerID: "runner-1", Address: "original", CAFile: "old-ca"}
+			row := acpRevocationRow(original, "shared", 1, "8")
+			if err := operationalStore(t, f).UpsertOperationalState(context.Background(), row); err != nil {
+				t.Fatal(err)
+			}
+			resp := f.authRequest(http.MethodPost, "/acp/reconcile", nil, acpAuthHeader)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("reconcile = %d: %s", resp.Code, resp.Body.String())
+			}
+			wantRevokes, wantPending := 1, 0
+			if ca != "old-ca" {
+				wantRevokes, wantPending = 0, 1
+			}
+			if revokes := fake.revokeRequests(); len(revokes) != wantRevokes {
+				t.Fatalf("revokes = %+v, want %d", revokes, wantRevokes)
+			}
+			if rows := pendingRevocationRows(t, f); len(rows) != wantPending {
+				t.Fatalf("pending = %+v, want %d", rows, wantPending)
+			}
+		})
+	}
+}
+
+func TestACPRevocationIntentsKeepDistinctRunnerTrust(t *testing.T) {
+	ctx := context.Background()
+	f := enrollACPFixture(t, newFakeACPRunner())
+	old := acpRunnerTransport{RunnerID: "runner-1", Address: "old", CAFile: "old-ca"}
+	replacement := acpRunnerTransport{RunnerID: "runner-1", Address: "replacement", CAFile: "new-ca"}
+	for _, transport := range []acpRunnerTransport{old, replacement} {
+		row := acpRevocationRow(transport, "reused", 1, "42")
+		if err := operationalStore(t, f).UpsertOperationalState(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows := pendingRevocationRows(t, f); len(rows) != 2 {
+		t.Fatalf("replacement runner overwrote an outstanding revocation: %+v", rows)
+	}
+}
+
+func TestACPProviderCannotHistoricallyRevokeFutureVersion(t *testing.T) {
+	fake := newFakeACPRunner()
+	f := enrollACPFixture(t, fake)
+	resp := f.authRequest(http.MethodPost, "/acp/providers/acp/revoke", map[string]any{"version": 2}, acpAuthHeader)
+	if resp.Code != http.StatusConflict || len(fake.revokeRequests()) != 0 {
+		t.Fatalf("future version revoke = %d: %s, runner calls = %+v", resp.Code, resp.Body.String(), fake.revokeRequests())
 	}
 }

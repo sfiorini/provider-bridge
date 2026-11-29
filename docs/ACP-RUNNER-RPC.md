@@ -263,20 +263,30 @@ Story 3C (gateway management) uses `acprunner.Client`: `Profiles`, `Stage`,
 `Bind`, `Status`, `Reconcile`, `Probe`, `Revoke`, `StartTurn`, `CancelTurn`.
 The enrollment order is: stage with the expected graph revision → probe the
 staged credential with one real generation (rejected before commit) → commit the
-graph → bind with the returned stage ID, version and the same revision. A losing stage is reclaimed by
-`Reconcile`; a failed bind keeps the previous version serving. The graph
-revision and the credential generation are recorded so a restart cannot confuse
-an old stage with the committed one. Enrollment and rotation reject a
+graph → bind with the returned stage ID, version and the same revision. The
+runner saves successful probe verification before returning `stageProtected`.
+Verified stages survive the staging TTL and reject historical revocation while
+staged. Use matching stage identity to discard a losing stage, or reconcile
+against durable graph references. A failed bind can leave the committed
+generation unavailable until reconcile confirms and binds the verified stage.
+Upgrade the runner before enrolling or rotating credentials with the gateway. Enrollment and rotation reject a
 credential instance referenced by another provider. Binding a new generation
 retires the previous one for that instance and lets its active leases drain.
 Generic graph edits and imports can retain or remove committed references.
 New credentials and replacements require the staged lifecycle.
 
 The store records each revocation intent and its runner transport in the
-same SQLite transaction as the graph change. Reconcile sends one complete
-reference set per runner identity and uses the recorded transport for each
-revocation, including after deletion of the runner's last provider.
-A `not_found` response completes the intent. Dial and RPC failures count
+same SQLite transaction as the graph change. An instance replacement dispatches
+the recorded revocation as soon as the graph commits. Retry uses the original
+transport first, then may try another configured endpoint that verifies the
+same runner ID using the same CA configuration. Use a new CA file path when
+changing roots and keep the original trust configuration available while
+revocations are outstanding. The runner checks the recorded credential
+revision for newly written intents. A `not_found` response completes the
+intent. Existing runner IDs with multiple CA configurations load for upgrade.
+Reference reconciliation and enrollment for those runners require resolving the
+CA conflict first. Previously saved unknown ACP aliases remain in the graph
+and return model unavailable. Dial and RPC failures count
 toward the per-intent automatic retry budget. `GET /api/v1/acp/revocations`
 lists exhausted intents and identifies legacy intents that lack transport.
 Use `POST /api/v1/acp/revocations/retry` for a single manual attempt or

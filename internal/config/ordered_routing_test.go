@@ -402,3 +402,56 @@ func TestManagedOfferPublishedReferenceRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedProviderReservesUnknownDirectReferences(t *testing.T) {
+	seed := strings.Replace(orderedRoutingLegacyYAML, "    offers:\n", "    managed: true\n    offers:\n", 1)
+	for _, alias := range []string{"agent-a/unknown", "unknown(agent-a)"} {
+		for _, route := range []string{"hosted/balanced", "\n    members:\n      - provider: hosted\n        model: balanced"} {
+			if _, err := config.LoadFromYAML([]byte(seed + "  " + alias + ": " + route + "\n")); err == nil {
+				t.Errorf("accepted route %s = %s in a managed provider namespace", alias, route)
+			}
+		}
+	}
+}
+
+func TestPersistedRoutingGrandfathersUnsafeLegacyEntries(t *testing.T) {
+	seed := strings.Replace(orderedRoutingLegacyYAML, "routes:\n", `  acp-a:
+    protocol: acp
+    managed: true
+    acp: {runner_id: shared, address: localhost:1, ca_file: old-ca}
+  acp-b:
+    protocol: acp
+    managed: true
+    acp: {runner_id: shared, address: localhost:2, ca_file: new-ca}
+routes:
+  old-acp-alias: acp-a/unknown
+  acp-a/unknown: hosted/balanced
+  unknown-wrapper(acp-a):
+    members:
+      - provider: hosted
+        model: balanced
+`, 1)
+	before, err := config.LoadFromYAMLWithOptions([]byte(seed), config.LoadOptions{Persisted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Routes["old-acp-alias"].Provider != "acp-a" || before.ProviderDefs["hosted"].BaseURL == "" {
+		t.Fatal("compatibility load lost the route or HTTP provider")
+	}
+	candidate := before.ToFileConfig()
+	candidate.Defaults.SystemPrompt = "an unrelated edit"
+	if _, err := config.FromFileConfigWithOptions(candidate, config.LoadOptions{Previous: &before}); err != nil {
+		t.Fatalf("unrelated edit blocked: %v", err)
+	}
+	candidate.Routes["new-acp-alias"] = candidate.Routes["old-acp-alias"]
+	if _, err := config.FromFileConfigWithOptions(candidate, config.LoadOptions{Previous: &before}); err == nil {
+		t.Fatal("new unknown ACP alias was accepted")
+	}
+	delete(candidate.Routes, "new-acp-alias")
+	p := candidate.Providers["acp-b"]
+	p.ACP.CAFile = "third-ca"
+	candidate.Providers["acp-b"] = p
+	if _, err := config.FromFileConfigWithOptions(candidate, config.LoadOptions{Previous: &before}); err == nil {
+		t.Fatal("new conflicting CA was accepted")
+	}
+}

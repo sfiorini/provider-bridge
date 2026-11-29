@@ -248,12 +248,20 @@ func NewProviderManager(providerCfgs map[string]ProviderConfig, routes map[strin
 	pm := &ProviderManager{
 		clients:        make(map[string]ProviderClient, len(providerCfgs)),
 		providers:      providerCfgs,
-		routes:         routes,
+		routes:         make(map[string]ModelRoute, len(routes)),
 		resolvedWS:     make(map[string]string, len(providerCfgs)),
 		apiKeys:        make(map[string][]string, len(providerCfgs)),
 		httpClients:    make(map[string]*http.Client, len(providerCfgs)),
 		activeIdx:      make(map[string]int, len(providerCfgs)),
 		keyClientPools: make(map[string]map[int]*anthropic.Client, len(providerCfgs)),
+	}
+
+	// Persisted aliases can predate the managed namespace reservation.
+	// Keep those graph entries out of the runtime routing table.
+	for alias, route := range routes {
+		if key, _ := ParseModelRef(alias); !providerCfgs[key].Managed {
+			pm.routes[alias] = route
+		}
 	}
 
 	// Build clients for each provider config. ACP providers are served by a
@@ -445,16 +453,16 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 		}
 	}
 
+	// A reserved direct reference cannot fall through to an alias or a
+	// default client (including when the ACP provider has no HTTP client).
+	if pm.providers[provider].Managed {
+		if err := pm.checkDirectRefAvailability(provider, upstream, modelAlias); err != nil {
+			return "", nil, err
+		}
+		return "", nil, fmt.Errorf("provider %q has no HTTP client", provider)
+	}
 	route, ok := pm.routes[modelAlias]
 	if !ok {
-		// A direct ACP reference cannot fall through to the default HTTP
-		// provider while the ACP provider has no client in this manager.
-		if pm.providers[provider].Protocol == config.ProtocolACP {
-			if err := pm.checkDirectRefAvailability(provider, upstream, modelAlias); err != nil {
-				return "", nil, err
-			}
-			return "", nil, fmt.Errorf("ACP provider %q has no HTTP client", provider)
-		}
 		// No explicit route: use default provider with the model name as-is.
 		if err := pm.checkDirectRefAvailability(pm.defaultK, modelAlias, modelAlias); err != nil {
 			return "", nil, err
@@ -502,7 +510,7 @@ func (pm *ProviderManager) ClientFor(modelAlias string) (string, ProviderClient,
 //
 // Returns error if no candidates are found.
 func (pm *ProviderManager) ResolveModel(modelName string) (*ResolvedRoute, error) {
-	// 1. Route alias (highest priority)
+	// 1. Route alias (outside any reserved managed provider namespace)
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	if route, ok := pm.routes[modelName]; ok {

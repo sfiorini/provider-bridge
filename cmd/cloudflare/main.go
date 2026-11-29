@@ -36,6 +36,7 @@ func main() {
 	}
 
 	cfg, err := config.LoadFromYAMLWithOptions([]byte(rawConfig), config.LoadOptions{
+		Persisted:      true,
 		ExtensionSpecs: app.BuiltinExtensions().ConfigSpecs(),
 	})
 	if err != nil {

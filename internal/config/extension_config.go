@@ -28,6 +28,12 @@ type ExtensionConfigSpec struct {
 
 type LoadOptions struct {
 	ExtensionSpecs []ExtensionConfigSpec
+	// Persisted permits compatibility for previously accepted settings when
+	// reading the startup YAML or authoritative database.
+	Persisted bool
+	// Previous carries only previously accepted compatibility exceptions
+	// into validation of a proposed graph edit.
+	Previous *Config
 }
 
 type ExtensionFileConfig struct {

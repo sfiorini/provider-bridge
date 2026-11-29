@@ -90,6 +90,7 @@ type Config struct {
 	Extensions     map[string]ExtensionSettings
 
 	extensionSpecs extensionSpecIndex
+	legacyRouting  *legacyRoutingConfig
 }
 
 // RouteMember is one concrete provider/model offer pair in an ordered route
@@ -391,7 +392,7 @@ func (cfg Config) validateTransform() error {
 		return errors.New("providers are required in transform mode")
 	}
 	hasProviderModel := false
-	runnerCAs := make(map[string]string)
+	runnerTransports := make(map[string]map[string]string)
 	for key, def := range cfg.ProviderDefs {
 		if key == "" {
 			return errors.New("providers cannot contain empty provider keys")
@@ -412,10 +413,15 @@ func (cfg Config) validateTransform() error {
 				return err
 			}
 			acp := def.ACP
-			if ca, known := runnerCAs[acp.RunnerID]; known && ca != acp.CAFile {
-				return fmt.Errorf("providers.%s.acp.ca_file: transports at runner %q must use the same CA configuration", key, acp.RunnerID)
+			for other, ca := range runnerTransports[acp.RunnerID] {
+				if ca != acp.CAFile && (!cfg.legacyRunnerTransport(key, acp) || !cfg.legacyRunnerTransport(other, cfg.ProviderDefs[other].ACP)) {
+					return fmt.Errorf("providers.%s.acp.ca_file: transports at runner %q must use the same CA configuration", key, acp.RunnerID)
+				}
 			}
-			runnerCAs[acp.RunnerID] = acp.CAFile
+			if runnerTransports[acp.RunnerID] == nil {
+				runnerTransports[acp.RunnerID] = make(map[string]string)
+			}
+			runnerTransports[acp.RunnerID][key] = acp.CAFile
 		default:
 			return fmt.Errorf("providers.%s.protocol must be \"anthropic\", \"openai-response\", \"google-genai\", \"openai-chat\", or \"acp\"", key)
 		}
@@ -455,12 +461,9 @@ func (cfg Config) validateTransform() error {
 		if !ok {
 			return fmt.Errorf("routes.%s references unknown provider %q", alias, route.Provider)
 		}
-		if def.Protocol == ProtocolACP {
-			if !slices.ContainsFunc(def.Offers, func(offer OfferEntry) bool {
-				return offer.Model == route.Model || offer.UpstreamName == route.Model
-			}) {
-				return fmt.Errorf("routes.%s references unknown ACP offer %q", alias, route.Model)
-			}
+		if def.Protocol == ProtocolACP && !hasRouteOffer(def, route.Model) &&
+			(cfg.legacyRouting == nil || cfg.legacyRouting.unknownACP[alias] != (RouteMember{Provider: route.Provider, Model: route.Model})) {
+			return fmt.Errorf("routes.%s references unknown ACP offer %q", alias, route.Model)
 		}
 	}
 	return cfg.validateWrapperNamespace()
@@ -526,10 +529,59 @@ func validateWrapperRoute(cfg Config, alias string, route RouteEntry) error {
 	return nil
 }
 
+type legacyRouteTarget struct {
+	target   RouteMember
+	reserved string
+	members  []RouteMember
+}
+
+type persistedRunnerTrust struct {
+	runnerID string
+	caFile   string
+}
+
+type legacyRoutingConfig struct {
+	runnerTrust map[string]persistedRunnerTrust
+	unknownACP  map[string]RouteMember
+	reserved    map[string]legacyRouteTarget
+}
+
+func hasRouteOffer(def ProviderDef, model string) bool {
+	return slices.ContainsFunc(def.Offers, func(offer OfferEntry) bool {
+		return offer.Model == model || offer.UpstreamName == model
+	})
+}
+
+func (cfg Config) legacyRunnerTransport(key string, acp *ACPProviderConfig) bool {
+	return cfg.legacyRouting != nil && cfg.legacyRouting.runnerTrust[key] == (persistedRunnerTrust{runnerID: acp.RunnerID, caFile: acp.CAFile})
+}
+
+func (cfg Config) persistedRoutingCompatibility() *legacyRoutingConfig {
+	legacy := &legacyRoutingConfig{
+		runnerTrust: make(map[string]persistedRunnerTrust),
+		unknownACP:  make(map[string]RouteMember),
+		reserved:    make(map[string]legacyRouteTarget),
+	}
+	for key, def := range cfg.ProviderDefs {
+		if def.Protocol == ProtocolACP && def.ACP != nil {
+			legacy.runnerTrust[key] = persistedRunnerTrust{runnerID: def.ACP.RunnerID, caFile: def.ACP.CAFile}
+		}
+	}
+	for alias, route := range cfg.Routes {
+		target := RouteMember{Provider: route.Provider, Model: route.Model}
+		if def := cfg.ProviderDefs[route.Provider]; !route.IsWrapper() && def.Protocol == ProtocolACP && !hasRouteOffer(def, route.Model) {
+			legacy.unknownACP[alias] = target
+		}
+		if provider, _ := modelref.Parse(alias); cfg.ProviderDefs[provider].Managed {
+			legacy.reserved[alias] = legacyRouteTarget{target: target, reserved: provider, members: slices.Clone(route.Members)}
+		}
+	}
+	return legacy
+}
+
 // validateWrapperNamespace keeps wrapper IDs out of the directly addressable
-// provider/model namespace. Legacy aliases keep their historical shadowing
-// behavior; only new wrappers must be unambiguous across every accepted
-// addressing syntax.
+// provider/model namespace. Managed providers reserve every direct reference;
+// unmanaged providers retain historical alias shadowing.
 func (cfg Config) validateWrapperNamespace() error {
 	for key, def := range cfg.ProviderDefs {
 		names := map[string]string{}
@@ -551,6 +603,19 @@ func (cfg Config) validateWrapperNamespace() error {
 			}
 		}
 		for alias, route := range cfg.Routes {
+			if def.Managed {
+				if provider, _ := modelref.Parse(alias); provider == key {
+					if cfg.legacyRouting != nil {
+						prior := cfg.legacyRouting.reserved[alias]
+						if prior.reserved == provider &&
+							prior.target == (RouteMember{Provider: route.Provider, Model: route.Model}) &&
+							slices.Equal(prior.members, route.Members) {
+							continue
+						}
+					}
+					return fmt.Errorf("routes.%s: route id collides with directly addressable model namespace of %q", alias, key)
+				}
+			}
 			if !route.IsWrapper() && !def.Managed {
 				continue
 			}

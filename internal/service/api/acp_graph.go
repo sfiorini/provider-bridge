@@ -41,26 +41,28 @@ const acpPendingRevocationReason = "a config graph change removed the credential
 // same transaction that removes the reference. It carries transport
 // coordinates only - never credential material.
 type acpRunnerTransport struct {
-	RunnerID   string `json:"runner_id,omitempty"`
-	Address    string `json:"address,omitempty"`
-	ServerName string `json:"server_name,omitempty"`
-	CAFile     string `json:"ca_file,omitempty"`
-	CertFile   string `json:"cert_file,omitempty"`
-	KeyFile    string `json:"key_file,omitempty"`
-	BridgeID   string `json:"bridge_id,omitempty"`
-	ProfileID  string `json:"profile_id,omitempty"`
+	RunnerID           string `json:"runner_id,omitempty"`
+	Address            string `json:"address,omitempty"`
+	ServerName         string `json:"server_name,omitempty"`
+	CAFile             string `json:"ca_file,omitempty"`
+	CertFile           string `json:"cert_file,omitempty"`
+	KeyFile            string `json:"key_file,omitempty"`
+	BridgeID           string `json:"bridge_id,omitempty"`
+	ProfileID          string `json:"profile_id,omitempty"`
+	CredentialRevision uint64 `json:"credential_revision,omitempty"`
 }
 
 func acpTransportOf(acp config.ACPProviderConfig) acpRunnerTransport {
 	return acpRunnerTransport{
-		RunnerID:   acp.RunnerID,
-		Address:    acp.Address,
-		ServerName: acp.ServerName,
-		CAFile:     acp.CAFile,
-		CertFile:   acp.CertFile,
-		KeyFile:    acp.KeyFile,
-		BridgeID:   acp.BridgeID,
-		ProfileID:  acp.ProfileID,
+		RunnerID:           acp.RunnerID,
+		Address:            acp.Address,
+		ServerName:         acp.ServerName,
+		CAFile:             acp.CAFile,
+		CertFile:           acp.CertFile,
+		KeyFile:            acp.KeyFile,
+		BridgeID:           acp.BridgeID,
+		ProfileID:          acp.ProfileID,
+		CredentialRevision: acp.CredentialRevision,
 	}
 }
 
@@ -100,10 +102,18 @@ func decodeACPTransport(metadata string) (acpRunnerTransport, error) {
 	return t, nil
 }
 
-// RunnerID identifies one credential store. The dialer verifies it against
-// both the TLS certificate and the runner handshake before any lifecycle RPC.
+// RunnerID and the trusted CA configuration identify a credential store.
+// Address, server name and client certificate can differ across transports.
+type acpRunnerTrust struct {
+	runnerID, caFile string
+}
+
+func (t acpRunnerTransport) trust() acpRunnerTrust {
+	return acpRunnerTrust{t.RunnerID, t.CAFile}
+}
+
 type acpCredentialLocation struct {
-	runnerID string
+	acpRunnerTrust
 	instance string
 	version  uint64
 }
@@ -112,14 +122,14 @@ func acpLocation(acp *config.ACPProviderConfig) acpCredentialLocation {
 	if acp == nil {
 		return acpCredentialLocation{}
 	}
-	return acpCredentialLocation{acp.RunnerID, acp.CredentialInstance, acp.CredentialVersion}
+	return acpCredentialLocation{acpTransportOf(*acp).trust(), acp.CredentialInstance, acp.CredentialVersion}
 }
 
 func acpRevocationRow(transport acpRunnerTransport, instance string, version uint64, revision string) store.OperationalStateRow {
 	id := base64.RawURLEncoding.EncodeToString
 	return store.OperationalStateRow{
-		ScopeKey: fmt.Sprintf("%s:v3:%s:%s:%d", acpPendingRevocationKind,
-			id([]byte(transport.RunnerID)), id([]byte(instance)), version),
+		ScopeKey: fmt.Sprintf("%s:v4:%s:%s:%d:%s:%d", acpPendingRevocationKind,
+			id([]byte(transport.RunnerID)), id([]byte(instance)), version, id([]byte(transport.CAFile)), transport.CredentialRevision),
 		Kind:       acpPendingRevocationKind,
 		Reason:     acpPendingRevocationReason,
 		Generation: revision,
@@ -172,7 +182,7 @@ func (acpGraphCommitHook) GraphCommitRows(ctx context.Context, old, new config.F
 		if key != bind.provider || next != bind.target || strconv.FormatUint(next.CredentialRevision, 10) != revision {
 			return nil, fmt.Errorf("%w: %s", store.ErrACPCredentialVerification, key)
 		}
-		if prev := acpLocation(previous); prev.runnerID == loc.runnerID && prev.instance == loc.instance {
+		if prev := acpLocation(previous); prev.acpRunnerTrust == loc.acpRunnerTrust && prev.instance == loc.instance {
 			if loc.version <= prev.version {
 				return nil, fmt.Errorf("%w: credential version must advance", store.ErrACPCredentialVerification)
 			}
@@ -401,8 +411,8 @@ func stagedChangeTouchesACP(before, after *config.Config, ch store.ChangeRow) bo
 }
 
 // retryPendingACPRevocationsNow runs under the graph/lifecycle lock.
-func (r *Router) retryPendingACPRevocationsNow(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+func (r *Router) retryPendingACPRevocationsNow(ctx context.Context, committedRevision string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	cfg, err := r.store.LoadAll()
 	if err != nil {
@@ -416,7 +426,7 @@ func (r *Router) retryPendingACPRevocationsNow(ctx context.Context) {
 	}
 	for _, row := range rows {
 		target, ok := parseACPRevocationKey(row.ScopeKey)
-		if !ok || ctx.Err() != nil {
+		if !ok || ctx.Err() != nil || committedRevision != "" && row.Generation != committedRevision {
 			continue
 		}
 		outcome := &acpReconcileOutcome{}

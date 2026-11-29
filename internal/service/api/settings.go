@@ -251,8 +251,12 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 		return
 	}
 
-	// Parse the YAML via LoadFromYAML which validates and returns a full Config.
-	var opts config.LoadOptions
+	persisted, err := r.store.LoadAll()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "load_error", fmt.Sprintf("failed to read the current config: %v", err))
+		return
+	}
+	opts := config.LoadOptions{Previous: persisted}
 	if r.registry != nil {
 		opts.ExtensionSpecs = r.registry.ConfigSpecs()
 	}
@@ -274,11 +278,6 @@ func (r *Router) handlePostConfigImport(w http.ResponseWriter, req *http.Request
 	// include_secrets) rather than credentials. Resolve them against what the
 	// store already holds so a backup round trip can never persist a mask as a
 	// live secret.
-	persisted, err := r.store.LoadAll()
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "load_error", fmt.Sprintf("failed to read the current config: %v", err))
-		return
-	}
 	effectiveTavily, effectiveFirecrawl, err := r.effectiveWebSearchSecrets(*persisted)
 	if err != nil {
 		respondStageError(w, err)
@@ -520,7 +519,7 @@ func (r *Router) handlePostChangesApply(w http.ResponseWriter, req *http.Request
 		return
 	}
 	if err == nil && touchesACP {
-		r.retryPendingACPRevocationsNow(req.Context())
+		r.retryPendingACPRevocationsNow(req.Context(), "")
 	}
 	if errors.Is(err, store.ErrRevisionConflict) {
 		respondError(w, http.StatusConflict, "revisionConflict", err.Error())

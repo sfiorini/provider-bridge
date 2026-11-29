@@ -570,6 +570,9 @@ func (s *Server) listModels() []map[string]any {
 	}
 
 	for alias, route := range routes {
+		if key, _ := config.ParseModelRef(alias); providerDefs[key].Managed {
+			continue
+		}
 		if def, ok := providerDefs[route.Provider]; ok && !route.IsWrapper() && catalogOfferAvailability(def, route.Model) != config.OfferAvailable {
 			continue
 		}

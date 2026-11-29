@@ -321,7 +321,7 @@ func (s *Service) DeleteResource(ctx context.Context, kind ResourceKind, id stri
 }
 
 func (s *Service) acceptCandidate(ctx context.Context, before config.Config, fc config.FileConfig, revision string, ops []PatchOp, commit bool) (PatchResponse, error) {
-	candidate, errs := s.runtimeConfigFromFileConfig(fc, ops)
+	candidate, errs := s.runtimeConfigFromFileConfig(fc, &before, ops)
 	if len(errs) > 0 {
 		return PatchResponse{Result: ResultValidationRejected, Revision: revision, Errors: errs}, nil
 	}
@@ -422,8 +422,8 @@ func runtimeRejection(ops []PatchOp, revision string, err error) PatchResponse {
 	}
 }
 
-func (s *Service) runtimeConfigFromFileConfig(fc config.FileConfig, ops []PatchOp) (config.Config, []FieldError) {
-	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs})
+func (s *Service) runtimeConfigFromFileConfig(fc config.FileConfig, before *config.Config, ops []PatchOp) (config.Config, []FieldError) {
+	cfg, err := config.FromFileConfigWithOptions(fc, config.LoadOptions{ExtensionSpecs: s.extensionSpecs, Previous: before})
 	if err != nil {
 		return config.Config{}, []FieldError{runtimeFieldError(ops, "configValidationRejected", err)}
 	}

@@ -1092,3 +1092,48 @@ func TestUpgradeBinaryGeneratedLegacyDatabase(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadExistingACPGraphWithConflictingCAsAndUnknownAlias(t *testing.T) {
+	ctx := context.Background()
+	_, cs := newHarnessForCurrentSchema(t)
+	raw := `mode: Transform
+models:
+  m: {}
+providers:
+  hosted:
+    protocol: openai-chat
+    base_url: https://hosted.example.test
+    api_key: fixture
+    offers: [{model: m}]
+  first:
+    protocol: acp
+    managed: true
+    acp: {runner_id: shared, address: localhost:1, ca_file: first-ca}
+  second:
+    protocol: acp
+    managed: true
+    acp: {runner_id: shared, address: localhost:2, ca_file: second-ca}
+routes:
+  hosted-route: hosted/m
+  unknown-legacy: first/unknown
+`
+	legacy, err := config.LoadFromYAMLWithOptions([]byte(raw), config.LoadOptions{Persisted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := cs.SaveConfig(ctx, &legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cs.LoadAll()
+	if err != nil {
+		t.Fatalf("read persisted graph: %v", err)
+	}
+	if loaded.ProviderDefs["hosted"].Protocol != config.ProtocolOpenAIChat || loaded.Routes["unknown-legacy"].Provider != "first" {
+		t.Fatalf("persisted provider and route definitions were not preserved")
+	}
+	loaded.Defaults.SystemPrompt = "unrelated graph edit"
+	if _, err := cs.SaveConfigIfRevision(ctx, loaded, rev); err != nil {
+		t.Fatalf("unrelated graph edit blocked: %v", err)
+	}
+}
