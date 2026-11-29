@@ -46,6 +46,12 @@ var errStageAbort = errors.New("attempt staging aborted")
 // stream is sealed as a failure instead of growing without limit. It is
 // deliberately far above a normal Responses terminal (which carries the whole
 // response object) and far above the pre-commit staging limit.
+//
+// The bound is enforced on EVERY frame — one that is already complete inside a
+// single write as well as one that is still being reassembled — so it does not
+// depend on where the upstream's write boundaries happen to fall: a 9 MiB frame
+// delivered as one write and the same frame delivered as sixteen writes are
+// refused identically.
 const postCommitFrameLimit = 8 << 20
 
 // frameClass is the commit classification of one staged frame.
@@ -473,6 +479,16 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 				}
 				frame := w.post[:end]
 				w.post = w.post[end:]
+				if len(frame) > postCommitFrameLimit {
+					// A COMPLETE frame above the bound cannot be classified within bounded
+					// memory either. Enforcing the bound only on the unterminated residue
+					// made it depend on write boundaries: the same oversized frame was
+					// forwarded whole when the upstream happened to end it inside one
+					// write. Nothing of it reaches the consumer; the stream is sealed so
+					// Finish closes it with ONE native failure terminal.
+					w.sealFrameOverflowLocked(len(frame))
+					return nil
+				}
 				if out, forward := w.gateFrameLocked(frame); forward {
 					if err := w.writeRawLocked(out); err != nil {
 						return err
@@ -487,15 +503,23 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 				// One frame that never ends cannot be classified within bounded
 				// memory. The stream is sealed as a failure, so Finish closes it with
 				// ONE native failure terminal instead of buffering the frame forever.
-				w.post = nil
-				w.sealed = true
-				w.sawFailure = true
-				w.failureMsg = fmt.Sprintf("upstream frame exceeded %d bytes after the commit", postCommitFrameLimit)
+				w.sealFrameOverflowLocked(len(w.post))
 				return nil
 			}
 		}
 	}
 	if final && len(w.post) > 0 {
+		tail := w.post
+		w.post = nil
+		if w.upstreamBodyErr != nil {
+			// The body was CUT, not ended: the missing blank line is evidence of a
+			// truncation, not of an upstream that simply omitted its terminator. A
+			// terminal that never reached its own frame boundary is not promoted into
+			// a success here — the stream is sealed so Finish closes it with ONE native
+			// failure terminal.
+			w.sealTruncatedTailLocked()
+			return nil
+		}
 		// The stream ended inside its last frame. A terminal that arrived without
 		// its trailing blank line is still the terminal: it goes through the same
 		// gate, so it is forwarded at most once and never followed by a second
@@ -503,8 +527,6 @@ func (w *stagedAttemptWriter) emitLocked(p []byte, final bool) error {
 		// acts on an event when the blank line ends it, so forwarding the raw tail
 		// would leave the consumer with an invisible terminal and a stream that
 		// looks truncated.
-		tail := w.post
-		w.post = nil
 		if out, forward := w.gateFrameLocked(tail); forward {
 			return w.writeRawLocked(terminateSSEFrame(out))
 		}
@@ -809,6 +831,15 @@ func (w *stagedAttemptWriter) finishLocked() stageOutcome {
 			return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
 				Message: "upstream returned a truncated or invalid JSON body"}}
 		}
+		if message := validateCollectedResponsesBody(w.pending); message != "" {
+			// Complete JSON is not yet a Response object. A 200 carrying an error
+			// envelope, a failed status, a bare array or null committed as if it were an
+			// answer, so the consumer received a "success" it cannot decode and the
+			// fallback window was spent. Nothing reached the client yet: the failure is
+			// transient and a sibling member may serve.
+			return stageOutcome{Failure: &attemptFailure{Kind: failureTransient, Status: status,
+				Message: "upstream returned HTTP 200 with " + message + " instead of a native Response object"}}
+		}
 	}
 	if status == 0 || (status >= 200 && status < 300) {
 		// A successful empty response is eligible to commit.
@@ -821,6 +852,77 @@ func (w *stagedAttemptWriter) finishLocked() stageOutcome {
 		Message: fmt.Sprintf("upstream returned HTTP %d without a body", status)}}
 }
 
+// validateCollectedResponsesBody reports why a collected 2xx body is not the
+// native Response object a Responses client can decode, or "" when it is.
+//
+// The collected wire has exactly one shape: a Response object with the response
+// id, the "response" object type, a SUCCESSFUL terminal status, an output array
+// and no error. Anything else — an `{"error":…}` envelope, `"status":"failed"`,
+// a bare `[]` or `null` — is a body the consumer would have to reject, so it must
+// never commit as this attempt's answer.
+func validateCollectedResponsesBody(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "an empty body"
+	}
+	if trimmed[0] != '{' {
+		return "a body that is not a JSON object"
+	}
+	var probe struct {
+		ID     json.RawMessage `json:"id"`
+		Object string          `json:"object"`
+		Status string          `json:"status"`
+		Output json.RawMessage `json:"output"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return "a body that is not a JSON object"
+	}
+	if errorText := bytes.TrimSpace(probe.Error); len(errorText) > 0 && string(errorText) != "null" {
+		return "an error envelope"
+	}
+	if probe.Object != "response" {
+		return fmt.Sprintf("object %q instead of \"response\"", probe.Object)
+	}
+	switch probe.Status {
+	case "completed", "incomplete":
+	default:
+		if probe.Status == "" {
+			return "a Response object with no status"
+		}
+		return fmt.Sprintf("status %q instead of a successful terminal", probe.Status)
+	}
+	if id := bytes.TrimSpace(probe.ID); len(id) == 0 || string(id) == "null" || string(id) == `""` {
+		return "a Response object with no id"
+	}
+	if output := bytes.TrimSpace(probe.Output); len(output) == 0 || output[0] != '[' {
+		return "a Response object with no output array"
+	}
+	return ""
+}
+
+// sealFrameOverflowLocked marks the committed stream as a failure because one
+// frame cannot be classified inside the bounded frame limit. The caller holds the
+// lock.
+func (w *stagedAttemptWriter) sealFrameOverflowLocked(size int) {
+	w.post = nil
+	w.sealed = true
+	w.sawFailure = true
+	w.failureMsg = fmt.Sprintf("upstream frame of %d bytes exceeds the %d-byte frame bound", size, postCommitFrameLimit)
+}
+
+// sealTruncatedTailLocked marks the stream as a failure because it ended inside a
+// frame after the upstream body was cut short. The caller holds the lock.
+func (w *stagedAttemptWriter) sealTruncatedTailLocked() {
+	w.sealed = true
+	w.sawFailure = true
+	message := "upstream stream ended inside a frame after the body was cut short"
+	if w.upstreamBodyErr != nil {
+		message += ": " + w.upstreamBodyErr.Error()
+	}
+	w.failureMsg = message
+}
+
 // classifyFinalTailLocked classifies the trailing partial frame of a stream that
 // ended without its blank line, and commits the attempt when the tail decides it.
 // The caller holds the lock.
@@ -828,6 +930,13 @@ func (w *stagedAttemptWriter) classifyFinalTailLocked() {
 	if w.aborted {
 		// A failure frame already decided the attempt: the buffered lifecycle
 		// frames must not be re-read as one unterminated tail.
+		return
+	}
+	if w.upstreamBodyErr != nil {
+		// A body that was CUT short cannot prove a terminal: the unterminated frame
+		// IS the truncation (a terminal whose closing brace never arrived), so it is
+		// never promoted into a success. Finish reports the truncated stream as the
+		// transient failure it is, and the fallback window stays open.
 		return
 	}
 	offset := 0

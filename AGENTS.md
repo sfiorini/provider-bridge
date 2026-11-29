@@ -344,39 +344,72 @@ must keep (each has a regression in `ordered_integration_repair_test.go`,
    exactly one `outcome` line per `attempt_id`; the gate never counts a
    start-only (in-flight) attempt as a generation, counts an attempt-only-if-settled
    zero-egress claim as unproven, and treats a 2xx that produced no answer as not
-   served — an empty body, an SSE stream with no answer events, an upstream SSE
-   error envelope, a `response.failed` event, or a JSON error object. A request
-   body above the inspection bound is forwarded WHOLE (never truncated to it) and
-   recorded unattributed with the reason.
+   served. "No answer" is decided from the BODY, not the status: an empty body, an
+   SSE body with no data, an SSE body whose events are only lifecycle bookkeeping
+   (`message_start`, an `in_progress` snapshot), an SSE body that ends without its
+   wire's success terminal (Responses `completed`/`incomplete`, Anthropic
+   `message_stop`, Chat `finish_reason`/`[DONE]`), an upstream SSE error envelope,
+   a `response.failed` event, or a JSON error object. A collected body above the
+   bounded inspection window CANNOT be classified, so it fails closed instead of
+   being certified. A request body above the inspection bound is forwarded WHOLE
+   (never truncated to it) and recorded unattributed with the reason in the
+   `attribution` field — never in `error`, which is the outcome's field: a served
+   outcome carrying a start-line note would contradict its own evidence.
 12. **A collected body is validated before it commits.** A non-streaming
-   Responses body commits only when the whole JSON body arrived and parses; a
-   truncated body, an empty 2xx and a body whose read failed (`io.Copy` error
-   passed to the stage) are transient attempt failures, so the next member may
+   Responses body commits only when the whole JSON body arrived, parses, AND is
+   a native Response object: a Response `id`, `object: "response"`, a
+   SUCCESSFUL terminal `status` (`completed`/`incomplete`), an `output` array and
+   no `error`. A truncated body, an empty 2xx, a body whose read failed
+   (`io.Copy` error passed to the stage), an error envelope, `"status":"failed"`,
+   a bare `[]` or `null` are transient attempt failures, so the next member may
    still serve. A stream that already DELIVERED its validated terminal stays a
    success even if the body breaks immediately afterwards.
-13. **A synchronous verdict lands while the attempt still owns its probe.** The
+13. **Health and accounting settle AFTER a collected body reaches the consumer.**
+   A committed collected body is not an outcome: the Core (Messages/Chat) and
+   ACP Responses handlers mark health deferred, encode the payload, write it,
+   and only then settle. A write that fails is a DOWNSTREAM DISCONNECT — the
+   probe is abandoned, nothing is cooled and nothing is billed; the payload is
+   marshaled before the status is written so a rendering failure never leaves a
+   200 with no body.
+14. **A synchronous verdict lands while the attempt still owns its probe.** The
    half-open lease taken at admission is released AFTER the success/failure report
    (not before): releasing first let a competing request take the probe in the
    window, so the attempt's own report was ignored as a non-owner's and a
    successful probe never cleared the scope.
-14. **A managed stream is bounded.** A managed raw passthrough never captures the
+15. **A managed stream is bounded.** A managed raw passthrough never captures the
    body for usage (the delivered terminal's frozen usage is the bill; only tracing
    copies the wire), bytes arriving after the frozen verdict are discarded without
-   being buffered, and one post-commit frame that never ends is capped
-   (`postCommitFrameLimit`) and sealed as a failure instead of growing without
-   limit. `replayCoreEvents`/`teeCoreUsage` honour `ctx` on every send and stop at
-   the terminal, draining the source so no producer or relay leaks.
-15. **A stream error envelope is decodable whatever its `code` type is.** A Chat
+   being buffered, and the post-commit frame bound (`postCommitFrameLimit`) is
+   enforced on EVERY frame — one that is already complete inside a single write as
+   well as one still being reassembled — so the verdict never depends on where the
+   upstream's write boundaries fall. An oversized frame is never forwarded; the
+   stream is sealed as a failure. `replayCoreEvents`/`teeCoreUsage` honour `ctx`
+   on every send and stop at the terminal, draining the source so no producer or
+   relay leaks.
+16. **A stream error envelope is decodable whatever its `code` type is.** A Chat
    SSE `{"error":{…}}` with a numeric (or null) `code` is normalized, never
    dropped as an unparseable keep-alive line: a dropped envelope used to turn an
    upstream rejection into a completed turn.
+17. **An unterminated tail is a terminal only when the body ENDED.** A terminal
+   that never reached its frame boundary is dispatched (with the missing blank
+   line) on a clean EOF — an SSE client only acts on a terminated event. When the
+   upstream body was CUT (`upstreamBodyErr`, e.g. `io.ErrUnexpectedEOF`), the
+   missing boundary is the truncation itself: the tail is never promoted into a
+   success, and a committed stream is sealed so `Finish` emits one native failure
+   terminal.
 
 The ACP qualification gate (`internal/e2e/acpqualification`, `-tags=e2e`) is
 opt-in and fails closed. Its independent upstream evidence is produced by the
 shipped `upstreamcapture` proxy, correlated end to end by a `qual-<16 hex>` marker
 the gate embeds in the prompt — never by the bridge log. One gate request may
 generate several times (a tool round trip); the MCP fixture requires at least
-two.
+two. A served Responses/Chat answer must also report MEASURED output tokens
+within `qualificationOutputCap` (8): the profile has no verified per-turn ceiling,
+so the gate proves the delivered answer was short rather than trusting it, and an
+unmeasured answer fails closed. A request that carries an explicit cap the
+profile cannot enforce (`max_output_tokens`, `max_completion_tokens`,
+`max_tokens`) must be refused with the native error envelope naming that field,
+with zero turns and zero upstream attempts.
 
 ---
 

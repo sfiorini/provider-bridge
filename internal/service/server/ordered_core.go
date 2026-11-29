@@ -28,11 +28,12 @@ import (
 // and Chat inbounds. It returns either a committed Core result (complete
 // response or event stream) or an aggregate terminal error.
 //
-// A committed STREAM also returns a healthSettlement: the commit is not the
-// outcome, so the renderer that owns the consumer wire settles health exactly
-// once, after it knows whether a terminal was actually delivered. The settlement
-// holds the attempt's half-open probe lease until then (or until a disconnect
-// abandons it).
+// EVERY committed attempt returns a healthSettlement: the commit is not the
+// outcome. A Core STREAM still has to render its terminal, and a collected Core
+// result still has to be encoded and written, so the renderer that owns the
+// consumer wire settles health exactly once after it knows what was actually
+// delivered. The settlement holds the attempt's half-open probe lease until then
+// (or until a disconnect abandons it).
 func (s *Server) executeOrderedCoreUpstream(
 	ctx context.Context,
 	snap *runtime.ConfigSnapshot,
@@ -77,12 +78,15 @@ func (s *Server) executeOrderedCoreUpstream(
 		// against, never a revision that landed while the turn was running.
 		outcome.PricingMgr = plan.snapshotManager()
 		committedNow, failure := s.stageCoreOutcome(attemptCtx, outcome, rt, &committed)
-		if committedNow && failure == nil && outcome.CoreEvents != nil {
-			// The attempt committed a Core STREAM: the consumer's terminal has not
-			// been rendered yet, so the renderer that owns that wire settles health
-			// exactly once after it knows what was actually delivered. Reporting
-			// success at the commit would clear a cooldown (and bill a completion)
-			// for a turn that may still die unterminated.
+		if committedNow && failure == nil {
+			// The attempt committed output whose TERMINAL the consumer has not
+			// received yet: a Core stream's terminal is still being rendered, and a
+			// collected Core result still has to be encoded and WRITTEN. Either way
+			// the renderer that owns the consumer wire settles health exactly once
+			// after it knows what was actually delivered. Reporting success at the
+			// commit would clear a cooldown (and bill a completion) for a body the
+			// consumer may never receive — a write that fails is a downstream
+			// disconnect, which is not evidence about the upstream.
 			markAttemptHealthDeferred(attemptCtx)
 		}
 		return committedNow, failure
@@ -120,10 +124,12 @@ func (s *Server) executeCoreMember(
 // stageCoreOutcome drives one Core-level attempt through the commit boundary.
 //
 // A complete Core response is buffered: nothing reached the client, so committing
-// it here is safe and — before the commit — the next member may still serve. A
-// Core stream is staged event by event until it produces semantic content or a
-// validated terminal success; from that point the remaining events flow to the
-// caller's adapters under the attempt's still-live cancellation scope.
+// it here is safe and — before the commit — the next member may still serve. What
+// the commit does NOT do is settle the attempt: the body still has to be rendered
+// and written to the consumer, so the caller marks health deferred. A Core stream
+// is staged event by event until it produces semantic content or a validated
+// terminal success; from that point the remaining events flow to the caller's
+// adapters under the attempt's still-live cancellation scope.
 func (s *Server) stageCoreOutcome(attemptCtx context.Context, outcome *coreUpstreamOutcome, rt *orderedRuntime, committed **coreUpstreamOutcome) (bool, *attemptFailure) {
 	if outcome == nil {
 		return false, &attemptFailure{Kind: failureInternal, Message: "upstream executor returned no result"}

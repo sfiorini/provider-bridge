@@ -226,8 +226,13 @@ func TestCaptureRecordsUnattributableAttempts(t *testing.T) {
 		if line.Attributed {
 			t.Fatalf("line %+v claims an attribution it does not have", line)
 		}
-		if line.Error == "" {
+		if line.Attribution == "" {
 			t.Fatalf("line %+v carries no reason for being unattributed", line)
+		}
+		if line.Error != "" {
+			// The attribution note is NOT an outcome error: a served attempt that
+			// carried it would contradict its own evidence.
+			t.Fatalf("line %+v carries an outcome error beside its attribution note", line)
 		}
 	}
 	if lines[0].Model != "glm-5" || lines[0].RequestID != "" {
@@ -461,10 +466,14 @@ func TestCaptureKeepsEveryReasonOnAFailedUnattributedAttempt(t *testing.T) {
 	if line.Served || line.Status != http.StatusTooManyRequests {
 		t.Fatalf("unattributed attempt = %+v, want served=false and the upstream 429", line)
 	}
-	for _, want := range []string{"no correlation marker", "429"} {
-		if !strings.Contains(line.Error, want) {
-			t.Fatalf("unattributed rejected attempt lost %q: %+v", want, line)
-		}
+	// The two reasons are NOT collapsed: the attribution note explains why the
+	// evidence cannot be tied to a request, while the outcome error carries what
+	// the upstream answered.
+	if !strings.Contains(line.Attribution, "no correlation marker") {
+		t.Fatalf("unattributed rejected attempt lost its attribution reason: %+v", line)
+	}
+	if !strings.Contains(line.Error, "429") {
+		t.Fatalf("unattributed rejected attempt lost the upstream status: %+v", line)
 	}
 }
 
@@ -741,7 +750,7 @@ func TestCaptureRecordsA200StreamAsServed(t *testing.T) {
 // a multi-megabyte body of ordinary deltas is scanned with bounded memory and left
 // served.
 func TestCaptureSSESnifferIsBounded(t *testing.T) {
-	var sniffer sseErrorSniffer
+	var sniffer sseOutcomeSniffer
 	chunk := []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("x", 512) + "\"}}]}\n\n")
 	for i := 0; i < 4096; i++ {
 		if message, found := sniffer.feed(chunk); found {
@@ -750,6 +759,9 @@ func TestCaptureSSESnifferIsBounded(t *testing.T) {
 	}
 	if len(sniffer.line) > maxSniffedLine {
 		t.Fatalf("the sniffer retained %d bytes, want at most %d", len(sniffer.line), maxSniffedLine)
+	}
+	if !sniffer.sawSemantic {
+		t.Fatal("the sniffer lost the answer content it scanned")
 	}
 }
 
@@ -944,10 +956,237 @@ func TestCaptureForwardsAnOversizedRequestUnchanged(t *testing.T) {
 	if attempts[0].Attributed {
 		t.Fatalf("an oversized (uninspectable) request was recorded as attributed: %+v", attempts[0])
 	}
-	if !strings.Contains(attempts[0].Error, "inspection bound") {
-		t.Fatalf("error = %q, want it to name the inspection bound", attempts[0].Error)
+	if !strings.Contains(attempts[0].Attribution, "inspection bound") {
+		t.Fatalf("attribution = %q, want it to name the inspection bound", attempts[0].Attribution)
+	}
+	if attempts[0].Error != "" {
+		// A served attempt must not carry an outcome error: the start line's
+		// attribution note is deliberately a separate field.
+		t.Fatalf("a served oversized attempt carried an outcome error: %+v", attempts[0])
 	}
 	if !attempts[0].Served {
 		t.Fatalf("a 2xx answer to an oversized request was recorded as unserved: %+v", attempts[0])
+	}
+}
+
+// ============================================================================
+// Bounded classification and the semantic+terminal rule
+// ============================================================================
+
+// TestCaptureDoesNotCertifyAnUnclassifiableJSONBody proves the collected-body
+// verdict fails CLOSED: a 2xx body larger than the bounded inspection window
+// cannot be classified, so it is never certified as a generation.
+//
+// The defect this closes: the check parsed a truncated PREFIX with
+// json.Unmarshal, which fails, which was read as "not an error envelope" — so a
+// large JSON error (or any large body) was recorded served=true on the strength of
+// a parse that never saw its end.
+func TestCaptureDoesNotCertifyAnUnclassifiableJSONBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "a large JSON error envelope",
+			// The error object sits at the START, exactly the shape a prefix can
+			// see; the point is that the body cannot be read to its end, so no
+			// verdict about it may be trusted either way.
+			body: `{"error":{"message":"` + strings.Repeat("e", maxJSONInspected) + `"}}`,
+		},
+		{
+			name: "a large JSON answer",
+			body: `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"` +
+				strings.Repeat("x", maxJSONInspected) + `"}}]}`,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(upstream.Close)
+			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+			response, err := http.Post(proxyURL+"/v1/chat/completions", "application/json",
+				strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+			if err != nil {
+				t.Fatalf("proxy request: %v", err)
+			}
+			forwarded, _ := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if string(forwarded) != tc.body {
+				t.Fatalf("the proxy altered the forwarded body (%d bytes, want %d)", len(forwarded), len(tc.body))
+			}
+
+			attempts := resolvedAttempts(readCapture(t, capturePath))
+			if len(attempts) != 1 || attempts[0].Phase != phaseOutcome {
+				t.Fatalf("attempts = %+v, want one settled outcome", attempts)
+			}
+			if attempts[0].Served {
+				t.Fatalf("a body above the %d-byte classification bound was certified as a generation: %+v",
+					maxJSONInspected, attempts[0])
+			}
+			if !strings.Contains(attempts[0].Error, "classification bound") {
+				t.Fatalf("error = %q, want it to name the classification bound", attempts[0].Error)
+			}
+		})
+	}
+}
+
+// TestSSEOutcomeSnifferRequiresContentAndTerminal pins the sniffer's rule: a data
+// payload is NOT an answer. Only content PLUS the wire's own success terminal
+// proves a generation, so a stream that carried lifecycle bookkeeping (or content
+// without an end) is never certified.
+func TestSSEOutcomeSnifferRequiresContentAndTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		frames       []string
+		wantSemantic bool
+		wantTerminal bool
+	}{
+		{
+			name:   "message_start only",
+			frames: []string{`{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":3}}}`},
+		},
+		{
+			name:   "a Responses in_progress snapshot only",
+			frames: []string{`{"type":"response.in_progress","response":{"id":"r1","status":"in_progress"}}`},
+		},
+		{
+			name: "content without a terminal",
+			frames: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}`,
+			},
+			wantSemantic: true,
+		},
+		{
+			name:         "a terminal without content",
+			frames:       []string{`{"type":"message_stop"}`},
+			wantTerminal: true,
+		},
+		{
+			name: "content and the Anthropic terminal",
+			frames: []string{
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+				`{"type":"message_stop"}`,
+			},
+			wantSemantic: true,
+			wantTerminal: true,
+		},
+		{
+			name: "a tool call is content",
+			frames: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\""}}`,
+				`{"type":"message_stop"}`,
+			},
+			wantSemantic: true,
+			wantTerminal: true,
+		},
+		{
+			name:         "chat content and finish",
+			frames:       []string{`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`},
+			wantSemantic: true,
+			wantTerminal: true,
+		},
+		{
+			name:         "chat [DONE] alone",
+			frames:       []string{`[DONE]`},
+			wantTerminal: true,
+		},
+		{
+			name: "responses content and completed snapshot",
+			frames: []string{
+				`{"type":"response.output_text.delta","delta":"OK"}`,
+				`{"type":"response.completed","response":{"id":"r1","status":"completed"}}`,
+			},
+			wantSemantic: true,
+			wantTerminal: true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var sniffer sseOutcomeSniffer
+			for _, frame := range tc.frames {
+				if message, found := sniffer.feed([]byte("data: " + frame + "\n\n")); found {
+					t.Fatalf("a clean frame was read as an error: %q", message)
+				}
+			}
+			if !sniffer.sawData {
+				t.Fatal("the sniffer lost the data payloads it scanned")
+			}
+			if sniffer.sawSemantic != tc.wantSemantic {
+				t.Fatalf("sawSemantic = %v, want %v (%s)", sniffer.sawSemantic, tc.wantSemantic, tc.name)
+			}
+			if sniffer.sawTerminal != tc.wantTerminal {
+				t.Fatalf("sawTerminal = %v, want %v (%s)", sniffer.sawTerminal, tc.wantTerminal, tc.name)
+			}
+		})
+	}
+}
+
+// TestCaptureDoesNotCertifyALifecycleOnlyOrTruncatedStream proves the rule end to
+// end through the real proxy: a 200 SSE body that carried bookkeeping, or content
+// without its terminal, is recorded served=false with the reason, while the
+// positive control (content plus terminal) is served.
+func TestCaptureDoesNotCertifyALifecycleOnlyOrTruncatedStream(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		served   bool
+		reasonIn string
+	}{
+		{
+			name:     "message_start only",
+			body:     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n",
+			reasonIn: "no answer content",
+		},
+		{
+			name:     "content without a terminal",
+			body:     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+			reasonIn: "without a validated success terminal",
+		},
+		{
+			name: "content and the terminal",
+			body: "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			served: true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(upstream.Close)
+			proxyURL, capturePath := startCaptureProxy(t, upstream.URL)
+
+			response, err := http.Post(proxyURL+"/v1/messages", "application/json",
+				strings.NewReader(`{"model":"glm-5","messages":[{"role":"user","content":"hello qual-0123456789abcdef"}]}`))
+			if err != nil {
+				t.Fatalf("proxy request: %v", err)
+			}
+			forwarded, _ := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if string(forwarded) != tc.body {
+				t.Fatalf("the proxy altered the forwarded body: %q", forwarded)
+			}
+			attempts := resolvedAttempts(readCapture(t, capturePath))
+			if len(attempts) != 1 || attempts[0].Phase != phaseOutcome {
+				t.Fatalf("attempts = %+v, want one settled outcome", attempts)
+			}
+			if attempts[0].Served != tc.served {
+				t.Fatalf("served = %v, want %v (%+v)", attempts[0].Served, tc.served, attempts[0])
+			}
+			if tc.reasonIn != "" && !strings.Contains(attempts[0].Error, tc.reasonIn) {
+				t.Fatalf("error = %q, want it to mention %q", attempts[0].Error, tc.reasonIn)
+			}
+		})
 	}
 }

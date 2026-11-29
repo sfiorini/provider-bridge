@@ -1237,3 +1237,123 @@ func TestWireGateTruncationRequiresANativeTerminal(t *testing.T) {
 	h.expectFailureContaining("a truncation above the caller's cap", "under a",
 		func(n *acpWireHarness) { n.requireMessagesTruncation(overCap, "qualified", false) })
 }
+
+// TestWireGateOutputCapIsEnforced proves the served-answer bound FAILS in both
+// directions: an answer above the bound is rejected, and an answer whose output
+// count the wire never reported is rejected instead of being trusted.
+func TestWireGateOutputCapIsEnforced(t *testing.T) {
+	h := &acpWireHarness{t: t}
+
+	within := `{"id":"resp_1","object":"response","status":"completed","model":"qualified","output_text":"OK","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":9,"output_tokens":2}}`
+	record := acpWireCase{Name: "responses/within", Endpoint: "/v1/responses", Model: "qualified", Body: within}
+	h.requireMeasuredOutputCap(record, measuredResponsesUsage(record))
+
+	over := strings.Replace(within, `"output_tokens":2`, fmt.Sprintf(`"output_tokens":%d`, qualificationOutputCap+1), 1)
+	overRecord := acpWireCase{Name: "responses/over", Endpoint: "/v1/responses", Model: "qualified", Body: over}
+	h.expectFailureContaining("a served answer above the bound", "want at most",
+		func(n *acpWireHarness) { n.requireMeasuredOutputCap(overRecord, measuredResponsesUsage(overRecord)) })
+	// The shared wire assertion refuses it as well, so no served case can skip it.
+	h.expectFailureContaining("a shared assertion that ignores the bound", "want at most",
+		func(n *acpWireHarness) { n.requireCompletedResponse(overRecord, "qualified") })
+
+	unmeasured := strings.Replace(within, `,"usage":{"input_tokens":9,"output_tokens":2}`, "", 1)
+	unmeasuredRecord := acpWireCase{Name: "responses/unmeasured", Endpoint: "/v1/responses", Model: "qualified", Body: unmeasured}
+	h.expectFailureContaining("an unmeasured served answer", "reported NO measured output tokens",
+		func(n *acpWireHarness) {
+			n.requireMeasuredOutputCap(unmeasuredRecord, measuredResponsesUsage(unmeasuredRecord))
+		})
+	// ... but the shared assertion tolerates it: absence is not a lie, it is an
+	// absent measurement, and only the cap-proof call decides it is insufficient.
+	h.requireCompletedResponse(unmeasuredRecord, "qualified")
+
+	// The Chat wire is measured from the chunk the consumer reads.
+	chatStream := strings.Join([]string{
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+		fmt.Sprintf("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qualified\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":%d,\"total_tokens\":13}}\n\n", qualificationOutputCap+3),
+		"data: [DONE]\n\n",
+	}, "")
+	chatRecord := acpWireCase{Name: "chat/over", Endpoint: "/v1/chat/completions", Streaming: true, Model: "qualified", Body: chatStream}
+	h.expectFailureContaining("a Chat stream above the bound", "want at most",
+		func(n *acpWireHarness) { n.requireChatStream(chatRecord, "qualified") })
+}
+
+// TestWireGateNativeErrorEnvelope proves a rejection must BE the protocol's error
+// envelope: the same sentence in an arbitrary body is not a rejection a client can
+// parse.
+func TestWireGateNativeErrorEnvelope(t *testing.T) {
+	h := &acpWireHarness{t: t}
+	for _, body := range []string{
+		`{"error":{"message":"max_output_tokens is not supported","type":"invalid_request_error","code":"unsupported_request"}}`,
+		`{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is not verified"}}`,
+	} {
+		h.requireNativeErrorEnvelope(acpWireCase{Name: "rejection", Endpoint: "/v1/responses", Model: "qualified", Body: body})
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"a bare message", `{"message":"max_tokens is not supported"}`},
+		{"the field name alone", `max_output_tokens`},
+		{"an envelope with no message", `{"error":{"type":"invalid_request_error"}}`},
+		{"an envelope with no type", `{"error":{"message":"nope"}}`},
+		{"a success body", `{"id":"resp_1","object":"response","status":"completed","output":[]}`},
+	} {
+		tc := tc
+		h.expectFailure("a non-envelope rejection ("+tc.name+")", func(n *acpWireHarness) {
+			n.requireNativeErrorEnvelope(acpWireCase{Name: "rejection", Endpoint: "/v1/responses", Model: "qualified", Body: tc.body})
+		})
+	}
+}
+
+// TestWireGateExplicitCapRejectionsAreFixtures proves the explicit-cap rejection
+// bodies the live gate sends are the documented requests: a cap the profile cannot
+// enforce must be sent BY NAME, as an integer, so the refusal can be traced to that
+// field instead of to a vague "unsupported".
+func TestWireGateExplicitCapRejectionsAreFixtures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		endpoint string
+		field    string
+	}{
+		{
+			name:     "responses max_output_tokens",
+			endpoint: "/v1/responses",
+			field:    "max_output_tokens",
+			body:     `{"model":"qualified","store":false,"input":"Reply OK","max_output_tokens":8}`,
+		},
+		{
+			name:     "chat max_completion_tokens",
+			endpoint: "/v1/chat/completions",
+			field:    "max_completion_tokens",
+			body:     `{"model":"qualified","messages":[{"role":"user","content":"Reply OK"}],"max_completion_tokens":8}`,
+		},
+		{
+			name:     "chat max_tokens",
+			endpoint: "/v1/chat/completions",
+			field:    "max_tokens",
+			body:     `{"model":"qualified","messages":[{"role":"user","content":"Reply OK"}],"max_tokens":8}`,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			record := acpWireCase{
+				Name: tc.name, Endpoint: tc.endpoint, Model: "qualified", RequestID: "qual-1",
+				Status: http.StatusBadRequest, ExpectNoTurn: true, Request: json.RawMessage(tc.body),
+			}
+			// A rejection fixture is validated like any other: the recorded request
+			// must be the one the case claims, and the marker must be present so the
+			// zero-turn/zero-egress half of the gate can correlate it.
+			if reason := validateWireFixture(record); reason != "" {
+				t.Fatalf("the %s rejection fixture was rejected: %s", tc.name, reason)
+			}
+			if !strings.Contains(string(record.Request), `"`+tc.field+`":8`) {
+				t.Fatalf("the %s fixture does not send the cap by name as an integer: %s", tc.name, record.Request)
+			}
+			// A rejection recorded with an accepted status is not a rejection, and the
+			// gate refuses to treat it as one.
+			record.Status = http.StatusOK
+			if reason := validateWireFixture(record); !strings.Contains(reason, "rejection") {
+				t.Fatalf("the %s fixture was accepted as a served case: %q", tc.name, reason)
+			}
+		})
+	}
+}

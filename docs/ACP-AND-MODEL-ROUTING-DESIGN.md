@@ -1,6 +1,6 @@
 # ACP providers and ordered model routing
 
-**Design approved, implemented, and reconciled below with the as-built semantics** (integration-audit repair on `23eb2d2`). The first part is the approved design of record; "As built" records what the code does now, including the settlement and evidence rules the audit tightened. A consumer can request a stable model ID such as `coding` through any existing model endpoint. The administrator defines it as an ordered list, for example `agent-a/fast`, then `hosted/balanced`. Each request starts at the first healthy member that can honor the complete request. An ordinary single-provider slug continues to select exactly one offer. ACP supplies an agent runtime behind this interface. MCP supplies explicitly authorized tools to that runtime.
+**Design approved, implemented, and reconciled below with the as-built semantics** (integration-audit repairs on `23eb2d2` and `937235b`). The first part is the approved design of record; "As built" records what the code does now, including the settlement and evidence rules the audit tightened. A consumer can request a stable model ID such as `coding` through any existing model endpoint. The administrator defines it as an ordered list, for example `agent-a/fast`, then `hosted/balanced`. Each request starts at the first healthy member that can honor the complete request. An ordinary single-provider slug continues to select exactly one offer. ACP supplies an agent runtime behind this interface. MCP supplies explicitly authorized tools to that runtime.
 
 ## Architecture and alternatives
 
@@ -124,7 +124,7 @@ For qualified Messages verify output-limit enforcement and native truncation wit
 # As built
 
 This appendix records the design as implemented, including the rules added by the
-integration audit on `23eb2d2`. It is normative for behaviour; the approved design
+integration audits on `23eb2d2` and `937235b`. It is normative for behaviour; the approved design
 above is normative for intent. Where the two differ, this appendix is what the
 binary does and the difference is called out as a limitation.
 
@@ -287,8 +287,12 @@ The renderer that owns the consumer wire settles exactly once:
 
 The same verdict drives completion accounting: a stream that did not deliver a
 terminal is recorded as an **error**, never as a success, and its usage is not
-billed. A buffered (non-streaming) attempt settles at its commit: the whole body
-was validated before it was rendered.
+billed. A buffered (non-streaming) attempt settles **after its write**, not at
+its commit: the whole body was validated before it was rendered, but it still has
+to reach the consumer, and a failed write is a disconnect (`Abandon()`), not
+evidence about the upstream. The raw Responses passthrough writes its collected
+body inside the commit, so a rejected write there is already reported as a
+client-gone attempt.
 
 A **synchronous** verdict (a buffered body, or a stream whose terminal is already
 known) is reported while the attempt still OWNS its half-open probe lease, and the
@@ -353,7 +357,12 @@ and bytes until the attempt commits:
 - **SSE framing.** Frames are split on `\n\n` **or** `\r\n\r\n`. A terminal that
   arrives without its blank line is still the terminal and is
   **dispatched with the missing blank line**; forwarding a raw tail would leave
-  the consumer with an invisible terminal and a stream that looks truncated.
+  the consumer with an invisible terminal and a stream that looks truncated. The
+  rule holds only when the body ENDED: when the upstream body was CUT
+  (`upstreamBodyErr`, e.g. `io.ErrUnexpectedEOF`), the missing boundary IS the
+  truncation, so the tail is never promoted — a cut terminal whose closing brace
+  never arrived is not an answer, and a committed stream is sealed so `Finish`
+  emits one native failure terminal.
 - **`[DONE]` is not a Responses terminal.** It is the Chat Completions marker;
   on a Responses wire it is a protocol violation that ends the attempt.
 - **One SSE reader.** Terminal classification and the public-model rewrite share
@@ -362,11 +371,17 @@ and bytes until the attempt commits:
 - **Content-Length.** Removed whenever the body is rewritten or re-framed: the
   writer may drop a terminal, append one, or rewrite identities.
 - **A collected body is validated before it commits.** A non-streaming Responses
-  body commits only when the whole body arrived and is complete JSON. A read that
-  failed (`io.Copy`'s error is handed to the stage), an empty 2xx body and a
-  truncated JSON object are transient attempt failures, so a sibling member may
-  still serve: nothing reached the consumer. A stream whose validated terminal was
-  already DELIVERED stays a delivered success however the body ends afterwards.
+  body commits only when the whole body arrived, parses, AND is the native
+  Response object the wire promises: a Response `id`, `"object":"response"`, a
+  SUCCESSFUL terminal `status` (`completed`/`incomplete`), an `output` array and
+  no `error`. A read that failed (`io.Copy`'s error is handed to the stage), an
+  empty 2xx body, a truncated JSON object, an `{"error":…}` envelope,
+  `"status":"failed"`, a bare `[]` or `null` are transient attempt failures, so
+  a sibling member may still serve: nothing reached the consumer. Complete JSON
+  was not enough — a 200 carrying an error envelope committed as the answer, so
+  the consumer received a "success" it had to reject and the fallback window was
+  spent. A stream whose validated terminal was already DELIVERED stays a
+  delivered success however the body ends afterwards.
 
 ### 5.2 Staged Core events (Messages / Chat)
 
@@ -376,6 +391,22 @@ commit it replays the staged events and continues with the live remainder under
 the attempt's still-live cancellation scope. A Core stream that ends without a
 terminal is closed with a `core.failed` event so the client adapter renders the
 protocol-native error.
+
+**A collected Core result is not an outcome either.** Committing the buffered
+result only proves nothing reached the consumer yet; the body still has to be
+encoded and written. The Core (Messages/Chat) and ACP Responses handlers
+therefore mark health deferred, marshal the payload BEFORE the status is written
+(so a rendering failure never leaves a 200 with no body), write it, and settle
+exactly once afterwards:
+
+| What happened | Settlement |
+|---|---|
+| whole body written | `Success()` → clear the scopes, bill the measured usage |
+| the write failed | `Abandon()` → release the probe, cool nothing, bill nothing |
+
+A downstream write failure is a DISCONNECT, not evidence about the upstream:
+settling success at the commit used to clear a cooldown (and bill a turn) for a
+body the consumer never received.
 
 - **The replay honours `ctx` and stops at the terminal.** `replayCoreEvents`
   selects on the attempt's context for every send, and once the terminal is
@@ -395,10 +426,13 @@ A managed answer is never held wholesale:
   never a billing source.
 - **Bytes after the frozen verdict are discarded.** Once the one terminal
   reached the consumer, later bytes are neither forwarded nor buffered.
-- **One post-commit frame is capped.** A frame that never ends cannot be
-  classified within bounded memory, so it is bounded by `postCommitFrameLimit`
-  and the stream is sealed as a failure (one native failure terminal) instead of
-  growing without limit.
+- **One post-commit frame is capped.** A frame that cannot be classified within
+  bounded memory — one that never ends, or a COMPLETE frame above
+  `postCommitFrameLimit` — bounds the stream: nothing of it is forwarded and the
+  stream is sealed as a failure (one native failure terminal) instead of growing
+  without limit. The bound applies per FRAME, not per write, so the verdict never
+  depends on where the upstream's write boundaries fall: the same oversized frame
+  is refused whether it arrived in one write or sixteen.
 
 ## 6. Rendering and wire contracts
 
@@ -520,15 +554,26 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    exactly one `phase:"outcome"` line when the answer is known. A start line with
    no outcome is an **unresolved** attempt (still in flight, or killed): it is
    never a generation, and it can never be excluded from a case that claims zero
-   egress. `served` is true only for a 2xx that produced an answer: an empty
-   body, an SSE stream with no answer events, an SSE error envelope, a
+   egress. `served` is true only for a 2xx that produced an ANSWER, decided from
+   the body rather than the status: the stream must have carried real content
+   (text, reasoning, a tool call or its arguments) **and** the wire's own success
+   terminal (Responses `completed`/`incomplete`, Anthropic `message_stop`, Chat
+   `finish_reason`/`[DONE]`). An empty body, an SSE stream with no data, a stream
+   carrying only lifecycle bookkeeping (`message_start`, an `in_progress`
+   snapshot), a stream that ended without its terminal, an SSE error envelope, a
    `response.failed` event and a JSON error object are all recorded as
-   `served:false` with the reason (the bytes are still forwarded unchanged). The
-   producer FAILS CLOSED (503, nothing forwarded) when it cannot write the start
-   line, and a request body above the inspection bound is forwarded WHOLE and
-   recorded unattributed. Unattributed lines are never evidence for a request,
-   and the gate rejects a capture that contains attempts for a request this run
-   never made — evidence must be run-scoped.
+   `served:false` with the reason (the bytes are still forwarded unchanged). A
+   collected body larger than the bounded inspection window cannot be classified
+   at all, so it fails CLOSED (`served:false`) instead of being certified — the
+   old check parsed a truncated prefix, which "failed to parse" and was therefore
+   read as "no error envelope". The producer FAILS CLOSED (503, nothing
+   forwarded) when it cannot write the start line; a request body above the
+   inspection bound is forwarded WHOLE and recorded unattributed with its reason
+   in the `attribution` field, deliberately SEPARATE from `error` (the outcome's
+   field) so a served outcome can never carry a start-line note that contradicts
+   it. Unattributed lines are never evidence for a request, and the gate rejects a
+   capture that contains attempts for a request this run never made — evidence
+   must be run-scoped.
 4. **Fixture validation** before any evidence is trusted: exact JSON types
    (`store` boolean and explicitly `false` for a served Responses fixture,
    integer `max_tokens` equal to the documented fixture cap, boolean `stream`),
@@ -537,7 +582,19 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
    wire assertions a served Messages request must pass) with `stop_reason:
    max_tokens` and output tokens within the caller's cap — a body that merely
    contains the text `max_tokens` proves nothing.
-5. **Exact-zero assertions**: a request that must not dispatch proves both
+5. **The served answer is bounded and MEASURED.** Because the pinned profile has
+   no verified per-turn output ceiling (the reason Messages is gated), a served
+   Responses/Chat fixture must report its output tokens in both modes and stay
+   within `qualificationOutputCap` (8). The bound is read from the consumer wire
+   (`usage.output_tokens` / `usage.completion_tokens`, or the terminal snapshot /
+   usage-only chunk on a stream) and an UNMEASURED answer fails closed: the gate
+   will not certify a bounded turn it cannot measure. A request that carries an
+   explicit cap (`max_output_tokens` on Responses, `max_completion_tokens` or
+   `max_tokens` on Chat) must be refused with the protocol's NATIVE error
+   envelope naming that field, with zero turns and zero upstream attempts —
+   silently ignoring the field would answer a different request than the caller
+   sent. Rejection bodies are decoded as envelopes, never substring-matched.
+6. **Exact-zero assertions**: a request that must not dispatch proves both
    halves — no correlated turn *and* no upstream attempt, where an attempt the
    capture could not attribute (no request id at all) also fails the case: it
    cannot be excluded from this request, so a zero-egress claim is unproven. An
@@ -554,9 +611,11 @@ The release gate (`internal/e2e/acpqualification`) proves the routing from
 
 What it still does not prove is recorded in the gate's `limitations` block: an
 MCP round trip is corroborated but not proven by capture lines (only the
-fixture nonce in decoded assistant content proves a tool ran), and per-request
-turn correlation depends on the caller-supplied request id reaching the bridge
-log.
+fixture nonce in decoded assistant content proves a tool ran), per-request turn
+correlation depends on the caller-supplied request id reaching the bridge log,
+and the ≤8 output bound is asserted from usage the wire REPORTS — an upstream
+that measures nothing leaves the bound unprovable, which the gate reports as a
+failure rather than as headroom.
 
 ## 10. Alternatives considered
 
@@ -573,7 +632,22 @@ log.
   request would use a rotated credential's client. The cache is tagged with the
   manager (immutable revision identity) it was built from.
 - **Settling health at the commit.** Rejected by the audit that produced this
-  repair: a commit is a promise, not an outcome.
+  repair: a commit is a promise, not an outcome. A collected Core body settles
+  after its write, not at its commit.
+- **Complete JSON is a Response object.** Rejected by the audit on `937235b`:
+  validity says the bytes are parseable, never that they are the answer. A 200
+  error envelope, a failed status, `[]` and `null` all have to be refused before
+  the commit or the fallback window is spent on a body the consumer cannot use.
+- **Certifying a large body as an answer.** Rejected: a collected body above the
+  bounded inspection window cannot be classified, and the old prefix parse
+  reported "not an error" precisely because it could not see the end. The capture
+  fails closed instead.
+- **A data event is an answer.** Rejected: an SSE body that carried only
+  lifecycle bookkeeping (`message_start`, `in_progress`) produced no generation,
+  so the capture requires BOTH content and the wire's own success terminal.
+- **Promoting an undelimited terminal after a cut body.** Rejected: when the
+  upstream body ended in `io.ErrUnexpectedEOF` the missing frame boundary IS the
+  truncation, so the tail is dropped and the stream is sealed as a failure.
 - **Starting lease renewal at the commit.** Rejected by the same audit: an
   attempt can spend its whole lease TTL before its first byte (stalled headers, a
   buffered body), so renewal starts at admission and is handed to the settlement.
@@ -609,8 +683,28 @@ log.
   diagnostic evidence: with tracing disabled a managed stream is not retained.
 - The capture's 200-error detection scans SSE `data:` payloads line by line, so
   it recognizes the error envelopes the supported providers send. A NON-SSE 2xx
-  body that carries an error object is recorded as served; the gate's evidence
-  for such a member is the bridge-side turn, not the capture.
+  body is classified from a bounded prefix (256 KiB): a body that fits is checked
+  for an error object, and a LARGER one cannot be classified at all, so it is
+  recorded `served:false` with the reason instead of being certified. The same
+  bound applies to a large legitimate answer — the qualification fixtures are
+  tiny, so failing closed costs nothing there and never turns an unreadable body
+  into evidence.
+- The ≤8 output bound is asserted from the usage the consumer wire REPORTS. A
+  profile that measures nothing leaves the bound unprovable, and the gate fails
+  closed ("reported NO measured output tokens") rather than crediting the case.
+  It therefore cannot certify a bounded answer for an upstream that omits usage;
+  that is a deliberate limit of what the wire can prove, not a passing check.
+- A non-streaming Responses body is validated as a Response object (id, object,
+  successful status, `output` array, no error). It does not validate nested item
+  shapes: a body whose top level is right but whose items are malformed is
+  forwarded, and the consumer's own decoder is the only check on them. A body
+  whose `output` is JSON `null` (what the Core adapter renders for an EMPTY
+  completion, since `Output` is a nil slice) is refused rather than rewritten, so
+  a managed collected request with an empty answer falls through to the next
+  member instead of delivering a schema-invalid body.
+- Re-ordering or re-framing a Responses stream removes `Content-Length`; a
+  collected body keeps exact length semantics only because it is written in one
+  piece.
 - The gate treats an attempt with only a start line as unresolved, so a capture
   read while a genuine generation is still in flight cannot satisfy a served
   requirement (the gate reports the in-flight attempt instead of guessing).

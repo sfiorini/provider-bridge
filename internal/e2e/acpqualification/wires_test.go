@@ -87,6 +87,13 @@ const (
 // qualificationCapTokens is the Messages max_tokens of the documented fixture.
 const qualificationCapTokens = 8
 
+// qualificationOutputCap bounds the output tokens a SERVED Responses or Chat
+// answer may report. An ACP profile has no verified per-turn ceiling (the reason
+// Messages is gated), so the gate proves the delivered answer was small instead of
+// trusting it: a fixture prompt asks for "Reply OK", and an answer above this bound
+// means the gate cannot claim a bounded turn.
+const qualificationOutputCap = qualificationCapTokens
+
 // wiresEnv is the validated deployment and correlation configuration.
 type wiresEnv struct {
 	BaseURL          string
@@ -148,6 +155,9 @@ func TestRealAgentWires(t *testing.T) {
 			} else {
 				harness.requireCompletedResponse(record, target.model)
 			}
+			// The profile has no verified per-turn ceiling, so the gate proves the
+			// ANSWER the consumer received stayed inside the qualification bound.
+			harness.requireMeasuredOutputCap(record, measuredResponsesUsage(record))
 		}
 	}
 
@@ -178,6 +188,9 @@ func TestRealAgentWires(t *testing.T) {
 			} else {
 				harness.requireChatCompletion(record, target.model)
 			}
+			// Same rule on the Chat wire: the delivered completion tokens are
+			// measured and inside the qualification bound.
+			harness.requireMeasuredOutputCap(record, measuredChatUsage(record))
 		}
 	}
 
@@ -299,6 +312,27 @@ func TestRealAgentWires(t *testing.T) {
 				map[string]any{"role": "tool", "tool_call_id": "call_1", "content": "42"},
 			}},
 		},
+		{
+			// An explicit output ceiling is a per-turn token cap. The pinned profile
+			// has no verified enforcement of one, so the field must be REFUSED by
+			// name before any agent turn — never silently ignored, because ignoring
+			// it would answer a different request than the caller sent.
+			name: "responses-max-output-tokens", endpoint: "/v1/responses", want: "max_output_tokens",
+			body: map[string]any{"model": cfg.Wrapper, "store": false, "input": "Reply OK",
+				"max_output_tokens": qualificationOutputCap},
+		},
+		{
+			name: "chat-max-completion-tokens", endpoint: "/v1/chat/completions", want: "max_completion_tokens",
+			body: map[string]any{"model": cfg.Wrapper,
+				"messages":              []any{map[string]any{"role": "user", "content": "Reply OK"}},
+				"max_completion_tokens": qualificationOutputCap},
+		},
+		{
+			name: "chat-max-tokens", endpoint: "/v1/chat/completions", want: "max_tokens",
+			body: map[string]any{"model": cfg.Wrapper,
+				"messages":   []any{map[string]any{"role": "user", "content": "Reply OK"}},
+				"max_tokens": qualificationOutputCap},
+		},
 	}
 	for _, rejection := range rejections {
 		encoded, err := json.Marshal(rejection.body)
@@ -315,6 +349,9 @@ func TestRealAgentWires(t *testing.T) {
 		if !strings.Contains(strings.ToLower(record.Body), rejection.want) {
 			t.Fatalf("%s rejection must name %q (body=%s)", rejection.name, rejection.want, record.Body)
 		}
+		// Naming the field is not enough: the consumer must receive ITS protocol's
+		// error envelope, the only shape it can parse as a rejection.
+		harness.requireNativeErrorEnvelope(record)
 	}
 
 	// --- count_tokens never starts an agent turn ------------------------------
@@ -697,6 +734,10 @@ func (h *acpWireHarness) requireCompletedResponse(record acpWireCase, model stri
 	if response.OutputText != text {
 		h.t.Fatalf("%s output_text = %q, want the concatenated parts %q", record.Name, response.OutputText, text)
 	}
+	// A usage object the wire actually carried must stay inside the qualification
+	// bound; an ABSENT one is reported by requireMeasuredOutputCap, which the live
+	// gate calls for the cases whose answer must be bounded.
+	h.requireOutputWithinCap(record, "collected usage.output_tokens", measuredResponsesUsage(record))
 }
 
 // sseFrame is one parsed SSE frame.
@@ -1014,6 +1055,7 @@ func (h *acpWireHarness) requireResponsesStream(record acpWireCase, model string
 	if terminalIndex != len(frames)-1 {
 		h.t.Fatalf("%s emitted frames after the terminal: %v", record.Name, order[terminalIndex+1:])
 	}
+	h.requireOutputWithinCap(record, "terminal response.usage.output_tokens", measuredResponsesUsage(record))
 }
 
 // contentPartFrame is the part carried by a content_part event.
@@ -1074,6 +1116,7 @@ func (h *acpWireHarness) requireChatCompletion(record acpWireCase, model string)
 	if len(choice.Message.ToolCalls) > 0 {
 		h.t.Fatalf("%s leaked agent tool calls as consumer tool_calls", record.Name)
 	}
+	h.requireOutputWithinCap(record, "collected usage.completion_tokens", measuredChatUsage(record))
 }
 
 // requireChatStream asserts the exact Chat chunk sequence: one role chunk, stable
@@ -1142,6 +1185,7 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 					h.t.Fatalf("%s usage-only chunk has no numeric %s (usage=%v)", record.Name, field, usage)
 				}
 			}
+			h.requireOutputWithinCap(record, "usage-only chunk completion_tokens", measuredChatUsage(record))
 			usageChunks++
 			usageAt = index
 			continue
@@ -1203,6 +1247,185 @@ func (h *acpWireHarness) requireChatStream(record acpWireCase, model string) {
 	if doneAt != len(frames)-1 {
 		h.t.Fatalf("%s [DONE] is not the last frame (index %d of %d)", record.Name, doneAt, len(frames)-1)
 	}
+}
+
+// measuredUsage is the output-token count one recorded wire reported, and whether
+// it reported one at all. "0 measured" and "not measured" are different facts: an
+// absent report is never read as a zero, and a zero is a real measurement.
+//
+// Inspected says the recorded body could be read as the wire the case claims at
+// all; it separates "the wire reported nothing" from "the evidence is not the wire
+// this case names".
+type measuredUsage struct {
+	Tokens    int
+	Measured  bool
+	Inspected bool
+}
+
+// measuredResponsesUsage extracts the output tokens a Responses wire reported: the
+// top-level usage of a collected Response, or the usage the terminal event's
+// snapshot carries on a stream.
+func measuredResponsesUsage(record acpWireCase) measuredUsage {
+	if !record.Streaming {
+		var body struct {
+			Usage *struct {
+				OutputTokens *float64 `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(record.Body), &body); err != nil {
+			return measuredUsage{}
+		}
+		if body.Usage == nil || body.Usage.OutputTokens == nil {
+			return measuredUsage{Inspected: true}
+		}
+		return measuredUsage{Tokens: int(*body.Usage.OutputTokens), Measured: true, Inspected: true}
+	}
+	frames := parseSSE(&silentGateT{}, record.Body)
+	for index := len(frames) - 1; index >= 0; index-- {
+		payload := decodeFrameQuiet(frames[index])
+		if payload == nil {
+			continue
+		}
+		event, _ := payload["type"].(string)
+		if event != "response.completed" && event != "response.incomplete" {
+			continue
+		}
+		response, _ := payload["response"].(map[string]any)
+		usage, _ := response["usage"].(map[string]any)
+		tokens, ok := usage["output_tokens"].(float64)
+		if !ok {
+			return measuredUsage{Inspected: true}
+		}
+		return measuredUsage{Tokens: int(tokens), Measured: true, Inspected: true}
+	}
+	// No terminal snapshot at all: the stream assertions own that verdict, so the
+	// cap cannot be read from this evidence.
+	return measuredUsage{}
+}
+
+// measuredChatUsage extracts the completion tokens a Chat wire reported: the
+// top-level usage of a chat.completion, or the usage-only chunk of a stream.
+func measuredChatUsage(record acpWireCase) measuredUsage {
+	if !record.Streaming {
+		var body struct {
+			Usage *struct {
+				CompletionTokens *float64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(record.Body), &body); err != nil {
+			return measuredUsage{}
+		}
+		if body.Usage == nil || body.Usage.CompletionTokens == nil {
+			return measuredUsage{Inspected: true}
+		}
+		return measuredUsage{Tokens: int(*body.Usage.CompletionTokens), Measured: true, Inspected: true}
+	}
+	for _, frame := range parseSSE(&silentGateT{}, record.Body) {
+		payload := decodeFrameQuiet(frame)
+		if payload == nil {
+			continue
+		}
+		if choices, _ := payload["choices"].([]any); len(choices) != 0 {
+			continue
+		}
+		usage, _ := payload["usage"].(map[string]any)
+		tokens, ok := usage["completion_tokens"].(float64)
+		if !ok {
+			continue
+		}
+		return measuredUsage{Tokens: int(tokens), Measured: true, Inspected: true}
+	}
+	return measuredUsage{}
+}
+
+// silentGateT is a gateT that records nothing: the extraction helpers read a
+// recorded wire they must never fail on, so a malformed frame is simply not a
+// measurement.
+type silentGateT struct{}
+
+func (*silentGateT) Helper()                        {}
+func (*silentGateT) Fatalf(format string, a ...any) {}
+func (*silentGateT) Logf(format string, a ...any)   {}
+
+// decodeFrameQuiet decodes one frame's JSON payload, reporting nil when it is not
+// JSON (or is the [DONE] marker).
+func decodeFrameQuiet(frame sseFrame) map[string]any {
+	if frame.Data == "" || frame.Data == "[DONE]" {
+		return nil
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(frame.Data), &payload); err != nil {
+		return nil
+	}
+	return payload
+}
+
+// requireOutputWithinCap asserts a measured output count stays inside the
+// qualification bound. It is a no-op when the wire reported nothing: whether an
+// absent report is acceptable depends on the case, and requireMeasuredOutputCap
+// makes that call.
+func (h *acpWireHarness) requireOutputWithinCap(record acpWireCase, where string, usage measuredUsage) {
+	h.t.Helper()
+	if !usage.Measured {
+		return
+	}
+	if usage.Tokens > qualificationOutputCap {
+		h.t.Fatalf("%s reported %d output tokens in %s, want at most %d: the qualification cannot claim a bounded answer",
+			record.Name, usage.Tokens, where, qualificationOutputCap)
+	}
+}
+
+// requireMeasuredOutputCap asserts the SERVED answer was bounded AND measured: the
+// gate proves the ≤8 bound from the consumer wire, so a wire that reports no output
+// count cannot satisfy it. Failing closed here is deliberate — certifying an
+// unmeasured turn would let an unbounded answer pass as a bounded one.
+func (h *acpWireHarness) requireMeasuredOutputCap(record acpWireCase, usage measuredUsage) {
+	h.t.Helper()
+	if !usage.Inspected {
+		h.t.Fatalf("%s is not a %s wire the gate can inspect for its output count (body=%s)",
+			record.Name, record.Endpoint, record.Body)
+	}
+	if !usage.Measured {
+		h.t.Fatalf("%s reported NO measured output tokens: the gate cannot prove the ≤%d bound for a served answer "+
+			"and must not certify an unmeasured one (body=%s)", record.Name, qualificationOutputCap, record.Body)
+	}
+	if usage.Tokens > qualificationOutputCap {
+		h.t.Fatalf("%s reported %d output tokens, want at most %d", record.Name, usage.Tokens, qualificationOutputCap)
+	}
+}
+
+// requireNativeErrorEnvelope asserts a rejection is the protocol's OWN error
+// envelope, not an arbitrary body that happens to contain the field name. A
+// substring match accepted `{"message":"…max_tokens…"}` — a shape no client can
+// parse as an error.
+//
+//   - OpenAI (Responses / Chat): {"error":{"message":…,"type":…}}
+//   - Anthropic (Messages):      {"type":"error","error":{"type":…,"message":…}}
+func (h *acpWireHarness) requireNativeErrorEnvelope(record acpWireCase) {
+	h.t.Helper()
+	var openai struct {
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(record.Body), &openai); err == nil && openai.Error != nil &&
+		strings.TrimSpace(openai.Error.Message) != "" && openai.Error.Type != "" {
+		return
+	}
+	var anthropic struct {
+		Type  string `json:"type"`
+		Error *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(record.Body), &anthropic); err == nil && anthropic.Type == "error" &&
+		anthropic.Error != nil && strings.TrimSpace(anthropic.Error.Message) != "" {
+		return
+	}
+	h.t.Fatalf("%s rejection is not the native error envelope of %s (body=%s)",
+		record.Name, record.Endpoint, record.Body)
 }
 
 // requireMessagesCapRejection asserts the approved release branch: a native 400

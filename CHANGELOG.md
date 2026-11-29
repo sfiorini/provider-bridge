@@ -88,6 +88,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A collected (non-streaming) Responses body must BE the native Response object
+  before it commits: complete JSON was not enough, so a `200` carrying an
+  `{"error":…}` envelope, `"status":"failed"`, a bare `[]` or `null` committed as
+  the attempt's answer, the consumer received a "success" it had to reject, and
+  the fallback window was spent. The body must carry a Response `id`,
+  `"object":"response"`, a successful terminal status (`completed`/`incomplete`),
+  an `output` array and no `error`; anything else is a transient attempt failure.
+- A collected Core (Messages / Chat) and collected ACP Responses attempt settles
+  health and accounting only AFTER its body reached the consumer. Settling at the
+  commit cleared a cooldown (and billed a turn) for a body the consumer never
+  received; a failed write is now a downstream disconnect — the half-open probe
+  is abandoned, nothing is cooled and nothing is billed. The payload is also
+  marshaled BEFORE the status is written, so a rendering failure can no longer
+  leave the consumer with a `200` and no body.
+- The post-commit frame bound is enforced per FRAME instead of per residue: a
+  COMPLETE frame above `postCommitFrameLimit` was forwarded whole (and buffered)
+  when the upstream happened to end it inside one write, so the bound depended on
+  write boundaries. An oversized frame is now never forwarded, and the stream is
+  sealed as a failure either way.
+- An undelimited terminal is no longer promoted into a success after the upstream
+  body was CUT (`io.ErrUnexpectedEOF` and any other body-read error): the missing
+  frame boundary IS the truncation, so the tail is dropped and a committed stream
+  is sealed with one native failure terminal. A clean EOF still dispatches the
+  tail, terminated, exactly once.
+- The independent capture no longer certifies an unanswerable `2xx`: an SSE body
+  must carry real content AND the wire's own success terminal (a stream with only
+  `message_start`/`in_progress` bookkeeping is not a generation), and a collected
+  body above the bounded inspection window fails CLOSED instead of being trusted
+  from a truncated prefix that could never see an error object at its end. The
+  producer's start-line attribution note moved to its own `attribution` field, so
+  a served outcome can no longer carry an `error` that contradicts it.
+- The live ACP wire gate enforces the output-token bound and the explicit-cap
+  refusals: a served Responses/Chat answer must report MEASURED output tokens
+  within 8 (an unmeasured answer fails closed), and a request that carries
+  `max_output_tokens`, `max_completion_tokens` or `max_tokens` must be refused
+  with the protocol's native error envelope naming that field, with zero turns
+  and zero upstream attempts. Rejections are decoded as envelopes, never
+  substring-matched.
 - A collected (non-streaming) Responses body is validated before it commits: a
   `200` whose body was cut short (`io.Copy`'s error is now handed to the staged
   writer), an empty `2xx` body, and a body that is not complete JSON are

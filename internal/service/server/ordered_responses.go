@@ -119,9 +119,11 @@ func (s *Server) serveOrderedResponses(
 			// is billed against the revision that resolved it.
 			outcome.PricingMgr = plan.snapshotManager()
 			committed, failure := s.stageCoreOutcome(ctx, outcome, rt, &coreOutcome)
-			if committed && failure == nil && coreOutcome != nil && coreOutcome.CoreEvents != nil {
-				// The attempt committed a STREAM: the terminal has not been
-				// rendered yet, so health is settled by the renderer that owns it.
+			if committed && failure == nil {
+				// The attempt committed output the consumer has not received yet: a
+				// Core stream still has to render its terminal, and a collected Core
+				// result still has to be encoded and written. Health settles after that,
+				// from what was actually delivered.
 				markAttemptHealthDeferred(ctx)
 			}
 			return committed, failure
@@ -392,10 +394,17 @@ func (s *Server) renderACPResponsesCollection(
 	}
 	record.OpenAIResponse = rendered
 	s.writeTrace(record)
-	writeJSON(w, http.StatusOK, rendered)
-	// A buffered attempt settles once its body reached the writer (the whole body
-	// was validated before rendering); the call is a no-op when no settlement is
-	// outstanding.
+	if writeErr := writeCollectedJSON(w, http.StatusOK, rendered); writeErr != nil {
+		// The consumer never received the body: a downstream write failure is not
+		// evidence about the upstream, so the probe is abandoned and nothing is
+		// billed.
+		settlement.Abandon()
+		s.onRequestCompletedFor(ctx, req.Model, outcome.Preferred.UpstreamModel, outcome.Preferred.ProviderKey,
+			requestStart, zeroUsage(config.ProtocolACP, "none"), 0, "error",
+			"client disconnected before the collected body was delivered: "+writeErr.Error())
+		return
+	}
+	// A buffered attempt settles only once its WHOLE body reached the consumer.
 	settlement.Success()
 	usage, reported := outcome.ReportedUsage()
 	s.recordACPCompletion(req.Model, outcome, usage, reported, requestStart)

@@ -8,6 +8,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -197,6 +198,39 @@ func (s *Server) settleInboundStream(
 	}
 }
 
+// settleInboundCollection settles one COLLECTED (buffered) Core attempt exactly
+// once, from the only evidence that exists: the body the consumer received.
+//
+// Nothing reached the consumer before the write, so the settlement stays deferred
+// until it succeeds. A write that failed is a DOWNSTREAM DISCONNECT: the probe
+// lease is released, health is untouched and nothing is billed, because a client
+// that went away is not evidence about the upstream. Only a body the consumer
+// received whole settles success and bills its measured usage.
+func (s *Server) settleInboundCollection(
+	modelAlias string,
+	outcome *coreUpstreamOutcome,
+	settlement *healthSettlement,
+	usage format.CoreUsage,
+	reported bool,
+	requestStart time.Time,
+	writeErr error,
+) {
+	if writeErr != nil {
+		if errors.Is(writeErr, errCollectedEncode) {
+			// Nothing reached the wire: the body could not be rendered. Health is
+			// still not penalized (the upstream answered correctly), but the failure
+			// is a bridge bug and is logged as one.
+			slog.Error("collected response could not be encoded", "model", modelAlias, "error", writeErr)
+		}
+		settlement.Abandon()
+		s.inboundStreamFailureCompletion(modelAlias, outcome, requestStart,
+			"the collected body was not delivered: "+writeErr.Error())
+		return
+	}
+	settlement.Success()
+	s.recordInboundCompletion(modelAlias, outcome, usage, reported, requestStart, false)
+}
+
 // inboundStreamFailureCompletion records a streamed turn the consumer saw fail.
 // Its usage is never billed: a turn that never delivered a validated terminal is
 // not a completion, so its counts cannot be attributed to a delivered answer.
@@ -374,7 +408,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	record.UpstreamRequest = msgResp
-	writeJSON(w, http.StatusOK, msgResp)
+	writeErr := writeCollectedJSON(w, http.StatusOK, msgResp)
 	// Usage presence comes from the Core response the adapter produced from the
 	// upstream wire: an upstream that omitted usage reported nothing, and that
 	// absence is never recorded as a measured zero.
@@ -384,10 +418,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		usage = outcome.CoreResp.Usage
 		reported = usage.Present()
 	}
-	// A buffered (non-streaming) attempt settles health at its commit: the whole
-	// body was validated before it was rendered.
-	settlement.Success()
-	s.recordInboundCompletion(modelAlias, outcome, usage, reported && !outcome.OmitUsage, requestStart, false)
+	// A buffered (non-streaming) attempt settles health and accounting only once
+	// the whole body reached the consumer. A failed write is a disconnect: the
+	// probe is abandoned and nothing is billed.
+	s.settleInboundCollection(modelAlias, outcome, settlement, usage, reported && !outcome.OmitUsage, requestStart, writeErr)
 }
 
 // handleAnthropicCountTokens serves POST /v1/messages/count_tokens with a
@@ -734,7 +768,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	record.ChatResponse = chatResp
-	writeJSON(w, http.StatusOK, chatResp)
+	writeErr := writeCollectedJSON(w, http.StatusOK, chatResp)
 
 	// Presence, not magnitude: an included usage object is a measurement even
 	// when every count is zero, and an omitted one is absent.
@@ -742,10 +776,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if chatResp.Usage != nil {
 		usage = chatUsageToCore(chatResp.Usage)
 	}
-	// A buffered (non-streaming) attempt settles health at its commit: the whole
-	// body was validated before it was rendered.
-	settlement.Success()
-	s.recordInboundCompletion(modelAlias, outcome, usage, chatResp.Usage != nil, requestStart, false)
+	// A buffered (non-streaming) attempt settles health and accounting only once
+	// the whole body reached the consumer: a failed write is a downstream
+	// disconnect, so the probe is abandoned and nothing is billed.
+	s.settleInboundCollection(modelAlias, outcome, settlement, usage, chatResp.Usage != nil, requestStart, writeErr)
 }
 
 // chatUsageToCore maps the Chat wire usage shape onto Core usage. The counts are

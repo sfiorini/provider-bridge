@@ -120,9 +120,11 @@ func TestOrderedCollectedResponsesDoesNotCommitATruncatedBody(t *testing.T) {
 	}
 }
 
-// TestStagedCollectedBodyValidation pins the writer's collected-body verdicts.
+// TestStagedCollectedBodyValidation pins the writer's collected-body verdicts:
+// complete JSON is not enough, the body must BE the native Response object a
+// Responses client can decode before it commits.
 func TestStagedCollectedBodyValidation(t *testing.T) {
-	valid := `{"id":"resp_1","object":"response","status":"completed"}`
+	valid := `{"id":"resp_1","object":"response","status":"completed","output":[]}`
 	for _, tc := range []struct {
 		name       string
 		body       string
@@ -131,9 +133,40 @@ func TestStagedCollectedBodyValidation(t *testing.T) {
 		wantIn     string
 	}{
 		{name: "complete JSON commits", body: valid, wantCommit: true},
+		{name: "incomplete terminal commits", body: `{"id":"resp_1","object":"response","status":"incomplete","output":[]}`, wantCommit: true},
 		{name: "truncated JSON never commits", body: `{"id":"resp_1","object":"respo`, wantIn: "truncated or invalid JSON"},
 		{name: "empty body never commits", body: "", wantIn: "empty body"},
 		{name: "cut-short read never commits", body: valid, cutShort: fmt.Errorf("unexpected EOF"), wantIn: "cut short"},
+		{
+			// A 200 that carries an upstream ERROR is not an answer, however
+			// well-formed its JSON is.
+			name:   "error envelope never commits",
+			body:   `{"error":{"message":"overloaded","type":"server_error"}}`,
+			wantIn: "error envelope",
+		},
+		{
+			name:   "a Response object carrying an error never commits",
+			body:   `{"id":"resp_1","object":"response","status":"completed","output":[],"error":{"message":"upstream exploded"}}`,
+			wantIn: "error envelope",
+		},
+		{
+			name:   "failed status never commits",
+			body:   `{"id":"resp_1","object":"response","status":"failed","output":[],"error":{"message":"x","code":"upstream_error"}}`,
+			wantIn: "error envelope",
+		},
+		{
+			name:   "in-progress status never commits",
+			body:   `{"id":"resp_1","object":"response","status":"in_progress","output":[]}`,
+			wantIn: "status \"in_progress\" instead of a successful terminal",
+		},
+		{name: "a bare JSON array never commits", body: `[]`, wantIn: "not a JSON object"},
+		{name: "null never commits", body: `null`, wantIn: "not a JSON object"},
+		{name: "a JSON string never commits", body: `"completed"`, wantIn: "not a JSON object"},
+		{name: "a foreign object never commits", body: `{"choices":[]}`, wantIn: "instead of \"response\""},
+		{name: "a Response with no id never commits", body: `{"object":"response","status":"completed","output":[]}`, wantIn: "with no id"},
+		{name: "a Response with no output never commits", body: `{"id":"resp_1","object":"response","status":"completed"}`, wantIn: "no output array"},
+		{name: "a Response with a non-array output never commits", body: `{"id":"resp_1","object":"response","status":"completed","output":null}`, wantIn: "no output array"},
+		{name: "a Response with no status never commits", body: `{"id":"resp_1","object":"response","output":[]}`, wantIn: "no status"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,8 +186,8 @@ func TestStagedCollectedBodyValidation(t *testing.T) {
 				if !outcome.Committed || outcome.Failure != nil {
 					t.Fatalf("outcome = %+v, want a committed success", outcome)
 				}
-				if got := recorder.Body.String(); got != valid {
-					t.Fatalf("committed body = %q, want %q", got, valid)
+				if got := recorder.Body.String(); got != tc.body {
+					t.Fatalf("committed body = %q, want %q", got, tc.body)
 				}
 				return
 			}

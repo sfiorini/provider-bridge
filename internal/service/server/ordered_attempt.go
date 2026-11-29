@@ -1855,12 +1855,14 @@ func (s *Server) coordinate(ctx context.Context, plan *attemptPlan, attempt atte
 				return &orderedOutcome{Member: member, Committed: true, Failed: true, Failure: failure}, nil
 			}
 			if state.healthDeferred {
-				// The attempt committed output but has not reached its terminal:
-				// the renderer settles health once it knows what the consumer
-				// actually received. Reporting success here would clear a cooldown
-				// for a turn that may still die untermintated.
+				// The attempt committed output the consumer has not received yet: a
+				// stream still has to render its terminal, and a collected body still
+				// has to be encoded and written. The renderer settles health once it
+				// knows what was actually delivered; reporting success here would clear
+				// a cooldown for a turn that may still die unterminated (or never be
+				// written at all).
 				state.flushCompletion(s)
-				slog.Default().Info("ordered attempt committed; health settles after the terminal",
+				slog.Default().Info("ordered attempt committed; health settles after delivery",
 					"model", plan.Model, "provider", candidate.ProviderKey,
 					"model_slug", candidate.ModelSlug, "ordinal", member.Ordinal)
 				return &orderedOutcome{Member: member, Committed: true,
