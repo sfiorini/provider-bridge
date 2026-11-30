@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+ACP live vendor qualification, runner isolation, and the live consumer matrix
+remain unverified. ACP Messages remains gated until token-cap enforcement is
+qualified on the shipping runner artifact.
+
 ### Added
 
 - Ordered model routing (config graph, storage and resolution): a route may now
