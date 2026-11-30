@@ -354,6 +354,7 @@ func TestACPManagementFailsClosedWithoutToken(t *testing.T) {
 		{http.MethodGet, "/acp/runners/runner-1/health"},
 		{http.MethodGet, "/acp/runners/runner-1/profiles"},
 		{http.MethodPost, "/acp/runners/runner-1/probe"},
+		{http.MethodPost, "/acp/providers/acp/probe"},
 		{http.MethodPost, "/acp/runners/runner-1/reconcile"},
 		{http.MethodGet, "/acp/providers/acp/credential"},
 		{http.MethodPost, "/acp/providers/acp/enroll"},
@@ -398,6 +399,7 @@ func TestACPManagementRequiresAuthentication(t *testing.T) {
 		{http.MethodGet, "/acp/runners/runner-1/profiles"},
 		{http.MethodPost, "/acp/runners/runner-1/probe"},
 		{http.MethodPost, "/acp/runners/runner-1/reconcile"},
+		{http.MethodPost, "/acp/providers/acp/probe"},
 		{http.MethodGet, "/acp/providers/acp/credential"},
 		{http.MethodPost, "/acp/providers/acp/enroll"},
 		{http.MethodPost, "/acp/providers/acp/bind"},
@@ -608,6 +610,38 @@ func TestACPProbeUsesCommittedReferenceAndMapsErrors(t *testing.T) {
 		if resp.Code != tc.want {
 			t.Fatalf("probe error %v = %d, want %d: %s", tc.err, resp.Code, tc.want, resp.Body.String())
 		}
+	}
+}
+
+func TestACPProviderProbeUsesSelectedTransportAndCredential(t *testing.T) {
+	fake := newFakeACPRunner()
+	var dialed config.ACPProviderConfig
+	f := newFixtureWithOptions(t, fixtureOptions{
+		mutateConfig: func(cfg *config.Config) {
+			cfg.AuthToken = acpTestToken
+			for _, key := range []string{"a", "b"} {
+				cfg.ProviderDefs[key] = config.ProviderDef{Protocol: config.ProtocolACP, ACP: &config.ACPProviderConfig{
+					RunnerID: "shared", Address: key + ":1234", ProfileID: "profile-" + key,
+					CredentialInstance: "instance-" + key, CredentialVersion: 1, CredentialRevision: 1, StoreID: fake.storeID, TrustAnchor: fake.anchor,
+				}}
+			}
+		},
+		routerOptions: []RouterOption{WithACPRunnerFactory(func(_ context.Context, acp config.ACPProviderConfig) (ACPRunner, error) {
+			dialed = acp
+			return fake, nil
+		})},
+	})
+	resp := f.authRequest(http.MethodPost, "/acp/providers/b/probe", map[string]any{"prompt": "hello"}, acpAuthHeader)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("probe: %d %s", resp.Code, resp.Body.String())
+	}
+	probes := fake.probeRequests()
+	if dialed.Address != "b:1234" || len(probes) != 1 || probes[0].InstanceID != "instance-b" || probes[0].ProfileID != "profile-b" || probes[0].CredentialVersion != 1 {
+		t.Fatalf("wrong transport or credential: %+v %+v", dialed, probes)
+	}
+	resp = f.authRequest(http.MethodPost, "/acp/providers/b/probe", map[string]any{"instanceId": "instance-a"}, acpAuthHeader)
+	if resp.Code != http.StatusBadRequest || len(fake.probeRequests()) != 1 {
+		t.Fatalf("credential override accepted: %d %s", resp.Code, resp.Body.String())
 	}
 }
 

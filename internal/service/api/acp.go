@@ -479,6 +479,40 @@ func (r *Router) handleACPRunnerProfiles(w http.ResponseWriter, req *http.Reques
 	respondJSON(w, http.StatusOK, map[string]any{"provider": key, "runner": acp.RunnerID, "profiles": profiles})
 }
 
+// handleACPProviderProbe selects the complete credential and transport from a
+// single provider. Callers cannot substitute another instance or profile.
+func (r *Router) handleACPProviderProbe(w http.ResponseWriter, req *http.Request) {
+	key := req.PathValue("key")
+	cfg, acp, err := r.loadACPConfig(key)
+	if err != nil {
+		respondACPProviderError(w, err)
+		return
+	}
+	var body struct {
+		Prompt string `json:"prompt,omitempty"`
+	}
+	if err := decodeStrictJSON(req, &body); err != nil {
+		respondError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if acp.CredentialInstance == "" || acp.ProfileID == "" || acp.CredentialVersion == 0 || acp.StoreID == "" || acp.TrustAnchor == "" {
+		respondError(w, http.StatusConflict, "acp_unbound", "provider requires a verified credential before probing")
+		return
+	}
+	runner, err := r.acpRunner(req.Context(), acp)
+	if err != nil {
+		respondACPError(w, err)
+		return
+	}
+	defer runner.Close()
+	result, err := runner.Probe(req.Context(), acprunner.ProbeRequest{InstanceID: acp.CredentialInstance, ProfileID: acp.ProfileID, CredentialVersion: acp.CredentialVersion, Prompt: body.Prompt})
+	if err != nil {
+		respondACPError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"provider": key, "runner": acp.RunnerID, "probe": result, "disappeared": disappearedOffers(*cfg, key, result)})
+}
+
 func (r *Router) handleACPRunnerProbe(w http.ResponseWriter, req *http.Request) {
 	cfg, acp, key, err := r.acpProviderByRunner(req.PathValue("runner"))
 	if err != nil {

@@ -69,8 +69,7 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   });
   const probe = () => run(async () => {
     if (!bound) { setMessage("Enroll a credential before testing this provider."); return; }
-    if (providers.filter(p => (p.value.acp as Record<string, unknown> | undefined)?.runner_id === runner).length > 1) { setMessage("Cannot safely test providers sharing a runner until provider-scoped discovery is available."); return; }
-    const result = await apiFetch<Discovery>(`/acp/runners/${encodeURIComponent(runner)}/probe`, { method: "POST", body: { instanceId: acp?.credential_instance || "", profileId: acp?.profile_id || "", credentialVersion: acp?.credential_version || 0, prompt: "Reply with exactly: OK" } });
+    const result = await apiFetch<Discovery>(`/acp/providers/${encodeURIComponent(provider)}/probe`, { method: "POST", body: { prompt: "Reply with exactly: OK" } });
     setDiscovery(result);
     setMessage(result.probe.prompt?.outcome === "success" ? "Authentication test succeeded." : `Authentication test: ${result.probe.prompt?.error?.message || result.probe.prompt?.outcome || "no result"}`);
   });

@@ -130,6 +130,7 @@ func registerRoutes(mux *http.ServeMux, r *Router) {
 	mux.HandleFunc("POST /acp/runners/{runner}/probe", acp(r.handleACPRunnerProbe))
 	mux.HandleFunc("POST /acp/runners/{runner}/reconcile", acp(r.handleACPRunnerReconcile))
 	mux.HandleFunc("GET /acp/providers/{key}/credential", acp(r.handleACPProviderCredential))
+	mux.HandleFunc("POST /acp/providers/{key}/probe", acp(r.handleACPProviderProbe))
 	mux.HandleFunc("POST /acp/providers/{key}/enroll", acp(r.handleACPProviderEnroll))
 	mux.HandleFunc("POST /acp/providers/{key}/bind", acp(r.handleACPProviderBind))
 	mux.HandleFunc("POST /acp/providers/{key}/rotate", acp(r.handleACPProviderRotate))

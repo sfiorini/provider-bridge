@@ -405,7 +405,9 @@ order from the RPC contract. With the management token configured
    commits at the expected revision, then the runner binds the stage. A failed
    bind keeps the previous version serving and reconcile recovers it
    automatically; a losing stage is reclaimed by reconciliation.
-3. Discover models: `POST /api/v1/acp/runners/{runner}/probe` - the response
+3. Discover models: `POST /api/v1/acp/providers/{key}/probe` with an optional
+   `prompt` - this selects the provider's own pinned transport and credential,
+   including when providers share a runner. The response
    lists the exact advertised options and flags previously enabled offers
    whose selection disappeared upstream.
 4. Enable offers: `POST /api/v1/acp/providers/{key}/offers` with the exact
