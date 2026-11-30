@@ -953,7 +953,7 @@ test("ACP discovery refresh retains enabled offers and flags disappeared selecti
   const base = configGraphFixture();
   const provider = base.resources.find(r => r.kind === "provider")!;
   const offer = base.resources.find(r => r.kind === "provider_offer")!;
-  const graph = configGraphFixture({ resources: [...base.resources, { ...provider, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner", profile_id: "opencode", credential_instance: "agent", credential_version: 1 } } }, { ...offer, id: "agent/model", value: { model: "model", upstream_name: "model", enabled: true } }] });
+  const graph = configGraphFixture({ resources: [...base.resources, { ...provider, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner", profile_id: "opencode", credential_instance: "agent", credential_version: "1" } } }, { ...offer, id: "agent/model", value: { model: "model", upstream_name: "model", enabled: true } }] });
   vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph);
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ probe: { modelOptions: [{ value: "new/model" }], prompt: { outcome: "success" } }, disappeared: ["model"] }), { status: 200, headers: { "Content-Type": "application/json" } }));
   renderWithConsoleProviders(<ModelsProvidersPage />);

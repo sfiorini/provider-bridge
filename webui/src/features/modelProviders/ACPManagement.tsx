@@ -37,7 +37,9 @@ export function ACPManagement({ graph }: { graph: ConfigGraph }) {
   const refreshGraph = async () => { const before = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); const fresh = await getConfigGraph(); const current = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); const newest = current && current !== before ? current : fresh; queryClient.setQueryData(queryKeys.configGraph, newest); setRevision(newest.revision); return newest; };
   const [refreshRequired, setRefreshRequired] = useState(false);
   const refreshAfterSuccess = async (success: string) => { try { await refreshGraph(); setRefreshRequired(false); setMessage(success); } catch { setRefreshRequired(true); setMessage(`${success} Graph refresh failed; refresh before making further changes.`); } };
-  const bound = typeof acp?.credential_instance === "string" && !!acp.credential_instance && typeof acp?.profile_id === "string" && !!acp.profile_id && typeof acp?.credential_version === "number" && acp.credential_version > 0;
+  const version = acp?.credential_version;
+  const hasVersion = typeof version === "number" ? Number.isSafeInteger(version) && version > 0 : typeof version === "string" && /^(?=.*[1-9])[0-9]+$/.test(version);
+  const bound = typeof acp?.credential_instance === "string" && !!acp.credential_instance && typeof acp?.profile_id === "string" && !!acp.profile_id && hasVersion;
   const run = async (action: () => Promise<void>) => {
     setBusy(true); setMessage("");
     try { await action(); } catch (error) { setMessage(error instanceof Error ? error.message : "Request failed."); }
