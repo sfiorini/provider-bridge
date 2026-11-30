@@ -650,6 +650,16 @@ func acpCoreIneligibility(core *format.CoreRequest) string {
 // option, which is a wire concern the Chat adapter renders itself.
 func acpUnsupportedExtension(extensions map[string]any) string {
 	for key, value := range extensions {
+		// The DeepSeek plugin injects this HTTP-upstream default during Chat
+		// conversion, even for an ACP candidate. The original Chat payload is
+		// checked first, so a client-supplied thinking field remains rejected.
+		if key == "thinking" {
+			if thinking, ok := value.(map[string]any); ok && len(thinking) == 1 {
+				if _, ok := thinking["budget_tokens"].(int); ok {
+					continue
+				}
+			}
+		}
 		if key == "chat" {
 			chatExt, ok := value.(map[string]any)
 			if !ok {

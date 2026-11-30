@@ -32,7 +32,9 @@ import (
 
 	"providerbridge/internal/acprunner"
 	"providerbridge/internal/config"
+	"providerbridge/internal/extension/deepseek_v4"
 	"providerbridge/internal/format"
+	"providerbridge/internal/protocol/chat"
 	"providerbridge/internal/protocol/openai"
 	"providerbridge/internal/service/provider"
 )
@@ -480,6 +482,44 @@ func TestOrderedACPResponsesRejectsUnsupportedFields(t *testing.T) {
 // TestOrderedACPChatStreamingAndCollected pins the Chat Completions contract:
 // collected message with finish_reason stop, streamed chunks with a stable model
 // identity, and one agent turn per request.
+func TestOrderedACPChatIgnoresInjectedThinkingDefault(t *testing.T) {
+	e := &acpMemberExecutor{}
+	core := &format.CoreRequest{Messages: []format.CoreMessage{{Role: "user", Content: []format.CoreContentBlock{{Type: "text", Text: "hello"}}}}, Extensions: map[string]any{"thinking": map[string]any{"budget_tokens": 4096}}}
+	req := orderedMemberRequest{Core: core, RawBody: []byte(`{"model":"x","messages":[{"role":"user","content":"hello"}]}`)}
+	if why := e.Ineligible(inboundChat, attemptMember{}, req); why != "" {
+		t.Fatalf("internal default made a plain request ineligible: %s", why)
+	}
+	req.RawBody = []byte(`{"model":"x","messages":[{"role":"user","content":"hello"}],"thinking":{"type":"enabled"}}`)
+	if why := e.Ineligible(inboundChat, attemptMember{}, req); why == "" {
+		t.Fatal("accepted explicit thinking")
+	}
+}
+
+func TestOrderedACPChatWithDeepSeekPluginEnabled(t *testing.T) {
+	runner := &orderedFakeRunner{}
+	env := newACPEnv(t, orderedEnvConfig{Providers: []orderedProviderSpec{acpProviderSpec("acp")}, Routes: orderedWrapperRoutes("qualified", []config.RouteMember{{Provider: "acp", Model: "glm-5"}})}, runner)
+	hooks := format.CorePluginHooks{}.WithDefaults()
+	hooks.MutateCoreRequest = (&deepseekv4.DSPlugin{}).MutateCoreRequest
+	adapter := chat.NewChatClientAdapter(hooks)
+	registry := format.NewRegistry()
+	if err := registry.RegisterClient(adapter); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.RegisterClientStream(adapter); err != nil {
+		t.Fatal(err)
+	}
+	env.srv.adapterRegistry = registry
+	for _, stream := range []bool{false, true} {
+		resp := env.doChat(context.Background(), orderedChatBody("qualified", stream, nil))
+		if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "OK") {
+			t.Fatalf("stream=%v: status=%d body=%s", stream, resp.Code, resp.Body.String())
+		}
+	}
+	if _, _, _, starts := runner.snapshot(); len(starts) != 2 {
+		t.Fatalf("got %d turns, want 2", len(starts))
+	}
+}
+
 func TestOrderedACPChatStreamingAndCollected(t *testing.T) {
 	runner := &orderedFakeRunner{}
 	env := newACPEnv(t, orderedEnvConfig{
