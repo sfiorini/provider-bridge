@@ -54,6 +54,7 @@
 #   descendants that outlive their process group.
 
 ARG GO_BUILDER_IMAGE
+ARG AGENT_IMAGE=providerbridge/opencode-acp:2.4.2-amd64
 
 FROM ${GO_BUILDER_IMAGE} AS builder
 
@@ -86,7 +87,6 @@ RUN set -eu; \
 # ---------------------------------------------------------------------------
 # Runtime: the qualified agent artifact plus the runner binary.
 # ---------------------------------------------------------------------------
-ARG AGENT_IMAGE=providerbridge/opencode-acp:2.4.2-amd64
 FROM ${AGENT_IMAGE} AS runtime
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

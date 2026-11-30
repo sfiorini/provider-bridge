@@ -462,6 +462,11 @@ func TestRunnerDockerfileIsolation(t *testing.T) {
 		t.Fatalf("read %s: %v", runnerDockerfile, err)
 	}
 	text := string(raw)
+	firstFrom := strings.Index(text, "\nFROM ")
+	globalAgent := strings.Index(text, "\nARG AGENT_IMAGE=")
+	if firstFrom < 0 || globalAgent < 0 || globalAgent > firstFrom {
+		t.Fatal("AGENT_IMAGE must be declared globally before the first FROM")
+	}
 
 	for _, want := range []struct{ needle, why string }{
 		{"ARG GO_BUILDER_IMAGE", "the Go builder must be an explicit build argument"},
