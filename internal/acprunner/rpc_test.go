@@ -1127,6 +1127,9 @@ func TestTurnStartErrorIsNotRetried(t *testing.T) {
 
 func TestClientRejectsBadSequencesAndMalformedFrames(t *testing.T) {
 	t.Run("sequence regression", func(t *testing.T) {
+		release := make(chan struct{})
+		releasePeer := sync.OnceFunc(func() { close(release) })
+		defer releasePeer()
 		peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
 			switch f.Method {
 			case MethodInitialize:
@@ -1136,6 +1139,7 @@ func TestClientRejectsBadSequencesAndMalformedFrames(t *testing.T) {
 				_ = json.Unmarshal(f.Params, &req)
 				result, _ := json.Marshal(TurnStart{TurnID: req.TurnID, RunnerGeneration: 5})
 				_ = writeFrame(conn, 1<<20, frame{Kind: frameKindResponse, ID: f.ID, Result: result})
+				<-release
 				update, _ := json.Marshal(TurnUpdate{TurnID: req.TurnID, Seq: 1, Kind: UpdateText, Text: "a"})
 				_ = writeFrame(conn, 1<<20, frame{Kind: frameKindNotification, Method: NotifyTurnUpdate, Params: update})
 				// Repeating a sequence number is a protocol violation.
@@ -1157,6 +1161,7 @@ func TestClientRejectsBadSequencesAndMalformedFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("start: %v", err)
 		}
+		releasePeer()
 		result, err := stream.Wait(ctx)
 		if err != nil {
 			t.Fatalf("wait: %v", err)
@@ -1167,9 +1172,13 @@ func TestClientRejectsBadSequencesAndMalformedFrames(t *testing.T) {
 	})
 
 	t.Run("notification for an unknown turn", func(t *testing.T) {
+		release := make(chan struct{})
+		releasePeer := sync.OnceFunc(func() { close(release) })
+		defer releasePeer()
 		peer := startFakePeer(t, func(p *fakePeer, conn *tls.Conn, f frame) bool {
 			if f.Method == MethodInitialize {
 				fakeInitialize(t, conn, f)
+				<-release
 				update, _ := json.Marshal(TurnUpdate{TurnID: "ghost", Seq: 1, Kind: UpdateText, Text: "a"})
 				_ = writeFrame(conn, 1<<20, frame{Kind: frameKindNotification, Method: NotifyTurnUpdate, Params: update})
 			}
@@ -1185,6 +1194,7 @@ func TestClientRejectsBadSequencesAndMalformedFrames(t *testing.T) {
 			t.Fatalf("dial: %v", err)
 		}
 		defer client.Close()
+		releasePeer()
 		deadline := time.Now().Add(5 * time.Second)
 		for {
 			_, err := client.Health(ctx)

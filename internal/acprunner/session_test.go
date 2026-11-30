@@ -861,8 +861,17 @@ func TestAgentStderrSecretIsRedacted(t *testing.T) {
 	if strings.Contains(err.Error(), testSecret) {
 		t.Fatalf("error leaked the credential: %v", err)
 	}
-	if !strings.Contains(err.Error(), "content omitted") {
-		t.Fatalf("error did not summarize agent stderr without content: %v", err)
+	// The agent's stdout can close before exec's stderr-copy goroutine drains.
+	// A summary is optional on that race; whenever present it must omit content.
+	if strings.Contains(err.Error(), "agent stderr:") && !strings.Contains(err.Error(), "content omitted") {
+		t.Fatalf("error exposed agent stderr rather than summarizing it: %v", err)
+	}
+	buffer := newRingBuffer(4096)
+	_, _ = buffer.Write([]byte("agent diagnostics: HELPER_API_KEY=" + testSecret + "\n"))
+	turn := &activeTurn{stderr: buffer}
+	summary := turn.diagnosticsSuffix()
+	if !strings.Contains(summary, "content omitted") || strings.Contains(summary, testSecret) {
+		t.Fatalf("diagnostics summary is not redacted: %q", summary)
 	}
 }
 
