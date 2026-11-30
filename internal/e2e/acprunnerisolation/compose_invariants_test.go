@@ -444,6 +444,9 @@ func TestRunnerConfigMatchesCompose(t *testing.T) {
 		t.Fatalf("%s must document at least one profile", exampleRunner)
 	}
 	for i, profile := range cfg.Profiles {
+		if profile.ID == "opencode" && profile.Executable != "/opt/opencode/opencode" {
+			t.Fatalf("profiles[%d] must use the executable installed by the pinned OpenCode image", i)
+		}
 		if profile.ID == "" || profile.Executable == "" || profile.ModelConfigID == "" {
 			t.Fatalf("profiles[%d] must declare id, executable and modelConfigId", i)
 		}

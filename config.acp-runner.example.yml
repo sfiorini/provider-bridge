@@ -53,7 +53,7 @@ profiles:
     # Pinned agent build; see packaging/opencode/ for the digest-verified
     # image recipe and internal/e2e/acpqualification for the evidence.
     agentVersion: "2.4.2"
-    executable: /usr/local/bin/opencode
+    executable: /opt/opencode/opencode
     args: ["acp"]
     # Only the staged provider key reaches the agent, as this variable.
     credentialEnv: OPENCODE_API_KEY
