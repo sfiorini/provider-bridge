@@ -22,12 +22,16 @@ type sseOutcomeSniffer struct {
 	sawSemantic bool
 	sawTerminal bool
 
-	id         string
-	messageEnd bool
-	chatFinish bool
-	blockIndex *int
-	blockType  string
+	id           string
+	messageEnd   bool
+	chatFinish   bool
+	blockIndex   *int
+	blockType    string
+	chatTools    map[int]*capturedTool
+	chatFunction *capturedTool
 }
+
+type capturedTool struct{ id, kind, name, arguments string }
 
 func (s *sseOutcomeSniffer) feed(p []byte) (string, bool) {
 	for len(p) != 0 {
@@ -164,6 +168,25 @@ func (s *sseOutcomeSniffer) observe(data []byte) string {
 			if !s.matchesBlock(p.Index) || !decodeGeneration(p.Delta, &delta) || delta.Type == "" {
 				return "invalid Messages content delta"
 			}
+			var raw map[string]json.RawMessage
+			_ = json.Unmarshal(p.Delta, &raw)
+			field := ""
+			switch {
+			case s.blockType == "text" && delta.Type == "text_delta":
+				field = "text"
+			case s.blockType == "thinking" && delta.Type == "thinking_delta":
+				field = "thinking"
+			case s.blockType == "thinking" && delta.Type == "signature_delta":
+				field = "signature"
+			case (s.blockType == "tool_use" || s.blockType == "server_tool_use") && delta.Type == "input_json_delta":
+				field = "partial_json"
+			default:
+				return "Messages delta does not match content block"
+			}
+			var value string
+			if len(raw[field]) == 0 || json.Unmarshal(raw[field], &value) != nil {
+				return "invalid Messages delta field"
+			}
 			s.sawSemantic = s.sawSemantic || (s.blockType == "text" && delta.Type == "text_delta" && delta.Text != "") ||
 				(s.blockType == "thinking" && delta.Type == "thinking_delta" && delta.Thinking != "")
 		case "content_block_stop":
@@ -208,12 +231,51 @@ func (s *sseOutcomeSniffer) observe(data []byte) string {
 		}
 		if isChatCompletions {
 			s.sawSemantic = s.sawSemantic || choice.Delta.hasContent()
+			if s.chatTools == nil {
+				s.chatTools = make(map[int]*capturedTool)
+			}
+			for _, call := range choice.Delta.ToolCalls {
+				if call.Index == nil || *call.Index < 0 {
+					return "invalid completion tool index"
+				}
+				t := s.chatTools[*call.Index]
+				if t == nil {
+					t = &capturedTool{}
+					s.chatTools[*call.Index] = t
+				}
+				t.id += call.ID
+				t.kind += call.Type
+				t.name += call.Function.Name
+				t.arguments += call.Function.Arguments
+			}
+			if f := choice.Delta.FunctionCall; f != nil {
+				if s.chatFunction == nil {
+					s.chatFunction = &capturedTool{}
+				}
+				s.chatFunction.name += f.Name
+				s.chatFunction.arguments += f.Arguments
+			}
 		} else {
 			s.sawSemantic = s.sawSemantic || choice.Text != ""
 		}
 		if choice.FinishReason != "" {
 			if !completionStop(choice.FinishReason) {
 				return "invalid completion finish reason"
+			}
+			for _, t := range s.chatTools {
+				if t.kind != "function" || strings.TrimSpace(t.id) == "" || strings.TrimSpace(t.name) == "" || !validArguments(t.arguments) {
+					return "invalid completion tool call"
+				}
+				s.sawSemantic = true
+			}
+			if s.chatFunction != nil {
+				if strings.TrimSpace(s.chatFunction.name) == "" || !validArguments(s.chatFunction.arguments) {
+					return "invalid completion function call"
+				}
+				s.sawSemantic = true
+			}
+			if choice.FinishReason == "tool_calls" && len(s.chatTools) == 0 || choice.FinishReason == "function_call" && s.chatFunction == nil {
+				return "missing completion tool call"
 			}
 			s.chatFinish = true
 		}
@@ -289,6 +351,7 @@ type completionContent struct {
 	Reasoning string `json:"reasoning_content"`
 	Refusal   string `json:"refusal"`
 	ToolCalls []struct {
+		Index    *int   `json:"index"`
 		ID       string `json:"id"`
 		Type     string `json:"type"`
 		Function struct {
@@ -307,15 +370,35 @@ func (c *completionContent) hasContent() bool {
 		return false
 	}
 	if c.Content != "" || c.Reasoning != "" || c.Refusal != "" ||
-		(c.FunctionCall != nil && strings.TrimSpace(c.FunctionCall.Name) != "") {
+		(c.FunctionCall != nil && strings.TrimSpace(c.FunctionCall.Name) != "" && validArguments(c.FunctionCall.Arguments)) {
 		return true
 	}
 	for _, call := range c.ToolCalls {
-		if call.Type == "function" && strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Function.Name) != "" {
+		if call.Type == "function" && strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Function.Name) != "" && validArguments(call.Function.Arguments) {
 			return true
 		}
 	}
 	return false
+}
+
+func (c *completionContent) validCalls(reason string) bool {
+	if c == nil {
+		return false
+	}
+	for _, call := range c.ToolCalls {
+		if call.Type != "function" || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Function.Name) == "" || !validArguments(call.Function.Arguments) {
+			return false
+		}
+	}
+	if c.FunctionCall != nil && (strings.TrimSpace(c.FunctionCall.Name) == "" || !validArguments(c.FunctionCall.Arguments)) {
+		return false
+	}
+	return (reason != "tool_calls" || len(c.ToolCalls) != 0) && (reason != "function_call" || c.FunctionCall != nil)
+}
+
+func validArguments(value string) bool {
+	var obj map[string]any
+	return decodeGeneration([]byte(value), &obj)
 }
 
 func decodeGeneration(data []byte, dst any) bool {
@@ -446,7 +529,7 @@ func collectedEvidence(path string, data []byte) string {
 					return ""
 				}
 				if p.Object == "chat.completion" && choice.Message != nil &&
-					choice.Message.Role == "assistant" && choice.Message.hasContent() {
+					choice.Message.Role == "assistant" && choice.Message.validCalls(choice.FinishReason) && choice.Message.hasContent() {
 					return ""
 				}
 			}

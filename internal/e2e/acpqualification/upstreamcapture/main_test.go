@@ -1074,8 +1074,8 @@ func TestSSEOutcomeSnifferRequiresContentAndTerminal(t *testing.T) {
 		{"Chat content and finish", "/chat/completions", sseData(chatChunk) + sseData(chatFinish) + sseData("[DONE]"), true, true, false},
 		{"Chat done without finish", "/chat/completions", sseData(chatChunk) + sseData("[DONE]"), true, false, true},
 		{"Chat finish without done", "/chat/completions", sseData(chatChunk) + sseData(chatFinish), true, false, false},
-		{"Chat empty tool call", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{}]`, 1)) + sseData(chatFinish) + sseData("[DONE]"), false, true, false},
-		{"Chat function invocation", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]`, 1)) + sseData(strings.Replace(chatFinish, "stop", "tool_calls", 1)) + sseData("[DONE]"), true, true, false},
+		{"Chat empty tool call", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{}]`, 1)) + sseData(chatFinish) + sseData("[DONE]"), false, false, true},
+		{"Chat function invocation", "/chat/completions", sseData(strings.Replace(chatChunk, `"content":"hi"`, `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]`, 1)) + sseData(strings.Replace(chatFinish, "stop", "tool_calls", 1)) + sseData("[DONE]"), true, true, false},
 		{"Foreign terminal", "/messages", sseData(messagesStart) + sseData(messagesTextStart) + sseData(messagesDelta) + sseData(messagesBlockStop) + sseData(chatFinish), true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
