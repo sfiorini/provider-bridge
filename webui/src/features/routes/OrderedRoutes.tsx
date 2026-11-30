@@ -52,7 +52,7 @@ export function OrderedRoutes({ graph }: { graph: ConfigGraph }) {
   });
   const refreshLatest = async () => {
     setLatest(null);
-    try { const fresh = await getConfigGraph(); queryClient.setQueryData(queryKeys.configGraph, fresh); setLatest(fresh); return true; }
+    try { const before = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); const fresh = await getConfigGraph(); const current = queryClient.getQueryData<ConfigGraph>(queryKeys.configGraph); const newest = current && current !== before ? current : fresh; queryClient.setQueryData(queryKeys.configGraph, newest); setLatest(newest); return true; }
     catch { setMessage("Could not refresh the graph. Retry the refresh before reviewing or saving."); return false; }
   };
   const save = async () => {

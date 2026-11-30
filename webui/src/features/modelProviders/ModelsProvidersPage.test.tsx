@@ -1030,6 +1030,28 @@ test("unbound provider sharing a runner cannot probe another credential", async 
   vi.restoreAllMocks();
 });
 
+test("bound providers sharing a runner cannot probe the wrong transport", async () => {
+  const base = configGraphFixture(); const p = base.resources.find(r => r.kind === "provider")!;
+  const graph = configGraphFixture({ resources: [...base.resources, ...["one", "two"].map(id => ({ ...p, id, value: { protocol: "acp", acp: { runner_id: "shared", profile_id: "opencode", credential_instance: id, credential_version: 1 } } }))] });
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValue(graph); const fetchMock = vi.spyOn(globalThis, "fetch");
+  renderWithConsoleProviders(<ModelsProvidersPage />); await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" }); const select = getMaterialSelect(region, "ACP provider");
+  act(() => { Object.defineProperty(select, "value", { configurable: true, writable: true, value: "two" }); select.dispatchEvent(new Event("change")); });
+  fireEvent.click(getMaterialButton(region, "Test and discover"));
+  expect(await screen.findByText(/Cannot safely test providers sharing a runner/)).toBeInTheDocument(); expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("confirmed enrollment stays confirmed if graph refresh fails", async () => {
+  vi.spyOn(configGraph, "getConfigGraph").mockResolvedValueOnce(configGraphFixture()).mockRejectedValue(new Error("offline"));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ status: "bound" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  renderWithConsoleProviders(<ModelsProvidersPage />); await screen.findByText("ACP management");
+  const region = screen.getByRole("region", { name: "ACP management" });
+  setMaterialTextFieldValue(getMaterialTextField(region, "Provider ID"), "agent"); setMaterialTextFieldValue(getMaterialTextField(region, "API key"), "key");
+  fireEvent.click(getMaterialButton(region, "Enroll and test key"));
+  expect(await screen.findByText(/Credential verified and saved.*Graph refresh failed/)).toBeInTheDocument();
+  expect(getMaterialButton(region, "Refresh graph")).toBeInTheDocument();
+});
+
 test("unknown enrollment outcome selects a confirmed new provider and warns before retry", async () => {
   const base = configGraphFixture(); const p = base.resources.find(r => r.kind === "provider")!;
   const fresh = configGraphFixture({ revision: "rev-2", resources: [...base.resources, { ...p, id: "agent", value: { protocol: "acp", acp: { runner_id: "runner" } } }] });
