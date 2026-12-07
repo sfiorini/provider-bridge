@@ -3,7 +3,7 @@ module providerbridge
 go 1.25.0
 
 require (
-	github.com/coder/acp-go-sdk v0.13.5
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/invopop/jsonschema v0.14.0
 	github.com/syumai/workers v0.32.0
 	golang.org/x/sys v0.42.0
